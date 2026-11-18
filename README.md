@@ -21,7 +21,7 @@ The vault assumes the origin logs Reactive delivers will not be reorganized. Rea
 
 ### v1 scope
 
-A configured set of base assets (WETH is the only one populated today), ERC20 to ERC20 only (native ETH legs are invisible to `Transfer` logs), hookless v4 pools, one curated leader per vault and watcher, an owner allowlist of mirrorable tokens, capped buys and proportional, uncapped exits. Multi-hop leader swaps are not mirrored.
+A configured set of base assets (the live deployment populates one mock base, SUB on Unichain mirrored as SBB on Base; the set is extensible, and WETH or another base can be added per vault by the owner), ERC20 to ERC20 only (native ETH legs are invisible to `Transfer` logs), hookless v4 pools, one curated leader per vault and watcher, an owner allowlist of mirrorable tokens, capped buys and proportional, uncapped exits. Multi-hop leader swaps are not mirrored.
 
 Every token must be gas-probed before it is allowlisted. A mirrored swap runs inside a callback whose gas is fixed by the watcher's request, and the callback proxy withholds part of it before the vault runs (130,000 gas on Base Sepolia at the time of writing, read from the proxy), so a 650,000 request delivers about 520,000. The vault keeps 200,000 of that for its own bookkeeping, which leaves roughly 300,000 for the swap itself. Allowlist a token only if its worst-case buy and exit, measured against the real pool on a fork or the real chain, fit well inside that. Measured on Base Sepolia, ordinary ERC20 tokens need about 140,000 to 265,000 gas for a whole first buy; tokens with transfer hooks, compliance checks or vote checkpoints can need far more (one real testnet token needs about 880,000 for a single buy), and a token whose transfer alone approaches the callback ceiling is unsupported in v1. If a token slips through, or its gas drifts upward later, the on-chain backstop is the capacity skip: a swap that uses up its gas allowance is reported as `CapacityExceeded`, nothing is bought, and it does not count toward the failure-streak breaker, so one heavy token cannot halt buys of the others. It is a report, not a fix: that token simply stops being mirrored until it is removed or the callback gas budget is raised.
 
@@ -41,7 +41,7 @@ src/libs/V4Swapper.sol        exact-input swap through the v4 PoolManager (unloc
 src/libs/SafeTransfer.sol     ERC20 transfer tolerant of tokens that return nothing
 test/                         unit and integration tests against a real v4 PoolManager
 test/utils/                   mock tokens, mock Reactive system contract, test router, fixtures
-script/                       product deployment scripts (to come)
+script/                       MoochDeploy.s.sol: deploy, bind, align and readiness check (`Live` entry points)
 lib/                          vendored dependencies, see below
 ```
 
@@ -74,4 +74,53 @@ Notes for the conversion:
 
 ## Network addresses
 
-Taken from Reactive's and Uniswap's official docs (re-verify before use): Lasna system contract `0x8888888888888888888888888888888888888888`; callback proxy on Base Sepolia `0x476F44b11F5C942c58f4c8E3d0300E5710743585`; Uniswap v4 PoolManager on Unichain Sepolia `0x00b036b58a818b1bc34d502d3fe730db729e62ac` and on Base Sepolia `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`. Deployment configuration lives in the scripts, which come in a later step.
+Taken from Reactive's and Uniswap's official docs (re-verify before use): Lasna system contract `0x8888888888888888888888888888888888888888`; callback proxy on Base Sepolia `0x476F44b11F5C942c58f4c8E3d0300E5710743585`; Uniswap v4 PoolManager on Unichain Sepolia `0x00b036b58a818b1bc34d502d3fe730db729e62ac` and on Base Sepolia `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`. Deployment configuration is read from the environment by `script/MoochDeploy.s.sol` (see `.env.example`).
+
+## Live testnet evidence
+
+A real leader swap on Unichain Sepolia was mirrored on Base Sepolia through the Reactive network, with no mock in the path. Limits, stated once: testnet; mock ERC20 tokens in private pools; one leader; three events, not a soak.
+
+### Deployment
+
+| What | Chain | Address |
+|---|---|---|
+| MoochWatcher | Reactive Lasna (5318007) | `0xCa8567C69db480b00Bc5D805acD03770F0cD0162` |
+| MoochVault | Base Sepolia (84532) | `0x49633c99C58952637fB551EF301ADC3E399b8a8C` |
+| Leader | Unichain Sepolia (1301) | `0x17a8DC98599cE1f18183EE40215BA8927b7218Cb` |
+| Base token SUB / traded token SUA | Unichain Sepolia | `0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213` / `0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2` |
+| Base token SBB / traded token SBA | Base Sepolia | `0x5E0D986Ea61693b394f16D2344F0d23bA25b697d` / `0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03` |
+| Leader router | Unichain Sepolia | `0xf587f73dd937EA4C0f1A1baB7Cc804dA52464c7A` |
+
+Both pools are hookless v4 pools at fee 3000 and tick spacing 60 on the PoolManagers listed above, price-aligned before binding. Watcher deploy tx `0xaf741b9b34c7e786dde4066dd6b27fd50d027f0f80d6bee729036418885fa4b8` (Lasna); bind tx `0x341662dcd202dc2409bb3c01685c5c7cce0dd4c0f0656d0402e03c04eb4822e7`.
+
+### Proof of life
+
+| Event | Unichain Sepolia | Reactive Lasna | Base Sepolia |
+|---|---|---|---|
+| Mirrored buy | leader swap `0x367c96a9d8e34d09f94972357f3d7896d9f34bfd339f1a68058b014261e331a5` (block 68181155) | watcher reaction `0x87b8121f3538b65585431be0c0d8c3b870811687fbef2dc432aa10910b5d8755` (block 8678908) | vault mirror `0x5a35b4cffa440f4094eef35a4ae9719781ff6707d5ea04c3eef193540724ec06` (block 60558580) |
+| Proportional exit | leader sell `0xd7af627eea361c87e458f154362eb827dd44f19c0fb06eeac25ff08d53901b5d` (block 68181372) | watcher reaction `0x9c792cdf22d470515dd093e851e5b8553d189247471682936325af1af3948398` (block 8679113) | vault mirror `0x255d7e194b0f0471e84867853555f5ef6ade21b8f7ca2ab951aec5167351fd8f` (block 60559664) |
+| Dust, no reaction | transfer of 1,000 wei SUA to the leader from a non-PoolManager sender `0x531205b92e36e771dc77d375852e47ce2f3578a5858f844f49ec6411107f77f5` (block 68181552) | none; watcher reserve unchanged | none; no vault event, balances unchanged |
+
+- **Buy:** the leader put in 0.005 SUB and received 4,670,330,586,767,229 SUA. The vault spent 0.005 SBB and received the same SBA amount.
+- **Exit:** the leader sold 2,335,165,293,383,614 SUA, half of its tracked position. The vault sold 2,335,165,293,383,613 SBA, the same fraction (0.4999999999999997) of its own inventory, released 2,499,999,999,999,998 of 5e15 cost basis and struck a realized PnL of -8,964,246,193,825 wei.
+- **Dust:** over about 100 seconds the watcher reserve stayed at exactly 886,081,800,000,000,000 wei, with no `SwapDetected` and no vault event. The Reactive network never delivered the transfer, because it matches no pinned subscription.
+
+### Headline metrics
+
+- End-to-end latency from leader swap to vault mirror: 1 to 2 seconds (block timestamps, one-second resolution).
+- Minimum-output margin: the buy cleared its floor (the leader's fill ratio less 3%) by 3.1%; the exit cleared its floor (95% of the local pre-trade mid) by 4.7%.
+- Reactive cost: about 0.057 lREACT per leader swap (watcher reserve 1.000 to 0.943 for the buy, 0.943 to 0.886 for the exit).
+- Callback cost: about 2.5e-6 ETH for the buy and 1.7e-6 ETH for the exit, paid from the vault's balance; proxy debt stayed 0. Delivery used 367,942 gas of a 650,000 limit.
+
+### Verify it yourself
+
+Read-only commands, public RPCs only (Base Sepolia `https://sepolia.base.org`; use the Lasna and Unichain Sepolia RPCs from their official docs):
+
+```
+cast call 0xCa8567C69db480b00Bc5D805acD03770F0cD0162 "vault()(address)" --rpc-url $LASNA_RPC
+cast call 0x49633c99C58952637fB551EF301ADC3E399b8a8C "leaderPosition(address)(uint256)" 0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2 --rpc-url https://sepolia.base.org
+cast receipt 0x5a35b4cffa440f4094eef35a4ae9719781ff6707d5ea04c3eef193540724ec06 --rpc-url https://sepolia.base.org
+cast receipt 0x255d7e194b0f0471e84867853555f5ef6ade21b8f7ca2ab951aec5167351fd8f --rpc-url https://sepolia.base.org
+```
+
+The `Mirrored` event in each Base receipt carries the leader's Unichain transaction hash, which links the mirror back to the swap above. The Base RPC limits `eth_getLogs` to 200 blocks per query.
