@@ -2,6 +2,7 @@
 pragma solidity ^0.8.29;
 
 import {Vm} from "forge-std/Test.sol";
+import {IReactive} from "reactive-lib-omni/interfaces/IReactive.sol";
 import {console2} from "forge-std/console2.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
@@ -647,19 +648,7 @@ contract MoochWatcherTest is V4Fixture {
         view
         returns (address, address, bool, bool, bool, bool, bool, uint128, uint128, bytes32)
     {
-        (
-            address tokenOut,
-            bool hasOut,
-            bool hasIn,
-            bool amb,
-            bool done,
-            bool skipE,
-            address tokenIn,
-            uint128 aOut,
-            uint128 aIn,
-            bytes32 fp
-        ) = w.txs(txHash);
-        return (tokenOut, tokenIn, hasOut, hasIn, amb, done, skipE, aOut, aIn, fp);
+        return w.txState(txHash);
     }
 
     function test_noVault_noCallback() public {
@@ -868,6 +857,7 @@ contract MoochWatcherTest is V4Fixture {
         assertFalse(w.paused());
         _deliver(a, t); // the stale swap is not replayed (it was marked done)
         assertEq(sys.cbCount(), 0, "a swap confirmed while paused is never mirrored later");
+        vm.roll(block.number + 1); // later origin blocks are above the pause floor
         Vm.Log[] memory b = _swap(leader, kXY, address(X), 1e18);
         _deliver(b, _nextTx());
         assertEq(sys.cbCount(), 1, "new swaps are mirrored again");
@@ -930,5 +920,346 @@ contract MoochWatcherTest is V4Fixture {
         w.retire();
         w.withdrawReserve(3 ether); // available after retiring, which is the point
         assertEq(address(w).balance, 0);
+    }
+
+    // ------------------------------------------------------------------ build 9: bounded accumulation table
+
+    struct Parts {
+        Vm.Log sw;
+        Vm.Log out_;
+        Vm.Log in_;
+        uint256 swI;
+        uint256 outI;
+        uint256 inI;
+    }
+
+    /// @dev Split a recorded leader swap into the three logs the watcher needs, with their original log indices.
+    function _parts(Vm.Log[] memory logs) internal view returns (Parts memory p) {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (!_subscribed(sys, ORIGIN, logs[i])) continue;
+            if (logs[i].topics[0] == SWAP_SIG) {
+                p.sw = logs[i];
+                p.swI = i;
+            } else if (address(uint160(uint256(logs[i].topics[1]))) == leader) {
+                p.out_ = logs[i];
+                p.outI = i;
+            } else {
+                p.in_ = logs[i];
+                p.inI = i;
+            }
+        }
+    }
+
+    /// @dev Deliver one log with a chosen log index and block hash (the harness's `_record` uses block hash 0).
+    function _one(Vm.Log memory l, uint256 txHash, uint256 logIndex, uint256 blockHash) internal {
+        IReactive.LogRecord memory r = _record(l, ORIGIN, txHash, logIndex);
+        r.blockHash = blockHash;
+        vm.prank(SYSTEM);
+        w.react(r);
+    }
+
+    function _cbAmounts(uint256 i) internal view returns (uint256 sold, uint256 bought) {
+        (,,,, sold, bought,) = _lastCallbackAt(i);
+    }
+
+    function _lastCallbackAt(uint256 i)
+        internal
+        view
+        returns (address reactive, bytes32 txh, address ld, address ts, uint256 aSold, uint256 aBought, uint8 prov)
+    {
+        bytes memory a = _args(sys.cbAt(i).payload);
+        address tb;
+        (reactive, txh, ld, ts, tb, aSold, aBought, prov) =
+            abi.decode(a, (address, bytes32, address, address, address, uint256, uint256, uint8));
+    }
+
+    function test_acc_aPlainDuplicateLegDoesNotDoubleTheAmount() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.out_, t, p.outI, 7);
+        _one(p.out_, t, p.outI, 7); // the same log again
+        _one(p.sw, t, p.swI, 7);
+        _one(p.sw, t, p.swI, 7);
+        _one(p.in_, t, p.inI, 7);
+        assertEq(sys.cbCount(), 1);
+        (uint256 sold,) = _cbAmounts(0);
+        assertEq(sold, 1e18);
+    }
+
+    function test_acc_theSameLogAtAnotherIndexInTheSameBlockIsAGenuineSecondLeg() public {
+        // A second transfer is a second leg: it counts, the sums no longer match the pool, and nothing is mirrored.
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.out_, t, p.outI, 7);
+        _one(p.out_, t, p.outI + 400, 7);
+        _one(p.sw, t, p.swI, 7);
+        _one(p.in_, t, p.inI, 7);
+        assertEq(sys.cbCount(), 0);
+    }
+
+    function test_acc_aReorgReInclusionResetsInsteadOfDoubling() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        // first inclusion (block hash 7): the Swap log and the OUT leg arrive...
+        _one(p.sw, t, p.swI, 7);
+        _one(p.out_, t, p.outI, 7);
+        // ...then the transaction is re-included in another block (hash 8), at different log indices
+        _one(p.sw, t, p.swI + 500, 8);
+        _one(p.out_, t, p.outI + 500, 8);
+        assertEq(sys.cbCount(), 0, "a leg of the superseded block does not combine with the new one");
+        _one(p.in_, t, p.inI + 500, 8);
+        assertEq(sys.cbCount(), 1);
+        (uint256 sold,) = _cbAmounts(0);
+        assertEq(sold, 1e18, "single amount, not doubled");
+    }
+
+    function test_acc_partialStateOfTheSupersededBlockIsDiscarded() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.sw, t, p.swI, 7);
+        _one(p.out_, t, p.outI, 7);
+        _one(p.in_, t, p.inI + 500, 8); // only the IN leg arrives from the new block
+        assertEq(sys.cbCount(), 0, "the Swap log and OUT leg of the old block are gone");
+    }
+
+    function _reactGas(Vm.Log memory l, uint256 txHash, uint256 logIndex, uint256 blockHash)
+        internal
+        returns (uint256)
+    {
+        IReactive.LogRecord memory r = _record(l, ORIGIN, txHash, logIndex);
+        r.blockHash = blockHash;
+        vm.prank(SYSTEM);
+        uint256 g = gasleft();
+        w.react(r);
+        return g - gasleft();
+    }
+
+    function test_acc_aCompletedEntryIgnoresALateDuplicateCheaply() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        uint256 gSwap = _reactGas(p.sw, t, p.swI, 7);
+        uint256 gOut = _reactGas(p.out_, t, p.outI, 7);
+        _one(p.in_, t, p.inI, 7);
+        assertEq(sys.cbCount(), 1);
+        uint256 late = _reactGas(p.out_, t, p.outI, 7);
+        emit log_named_uint("first Swap log, gas", gSwap);
+        emit log_named_uint("first OUT leg, gas", gOut);
+        emit log_named_uint("late duplicate on a completed entry, gas", late);
+        assertLt(late, gOut, "ignoring a completed entry is cheaper than counting a leg");
+        assertLt(late, 45_000);
+        // even the same transaction with a different block hash and index does not reopen a completed entry
+        assertEq(_reactGas(p.out_, t, p.outI + 900, 9) < gOut, true);
+        assertEq(sys.cbCount(), 1);
+    }
+
+    function test_acc_aCollisionOverwritesTheOlderEntryAndTheSurvivorConfirms() public {
+        uint256 slots = w.TABLE_SIZE();
+        Parts memory a = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 tA = _nextTx();
+        uint256 tB = tA + slots; // maps to the same slot
+        assertEq(tA % slots, tB % slots);
+        // A is partly built...
+        _one(a.sw, tA, a.swI, 7);
+        _one(a.out_, tA, a.outI, 7);
+        // ...B arrives completely and takes the slot
+        Parts memory b = _parts(_swap(leader, kXZ, address(X), 2e18));
+        _one(b.sw, tB, b.swI, 9);
+        _one(b.out_, tB, b.outI, 9);
+        _one(b.in_, tB, b.inI, 9);
+        assertEq(sys.cbCount(), 1);
+        (uint256 sold,) = _cbAmounts(0);
+        assertEq(sold, 2e18, "the surviving entry confirmed with its own amounts");
+        // A's remaining leg finds the slot owned by someone else, claims it, and cannot complete without its lost parts
+        _one(a.in_, tA, a.inI, 7);
+        assertEq(sys.cbCount(), 1, "the evicted transaction does not confirm");
+        (address tokenOut,, bool hasOut, bool hasIn,,,,,,) = w.txState(tA);
+        assertFalse(hasOut);
+        assertTrue(hasIn);
+        assertEq(tokenOut, address(0));
+        // and B's state is gone from the table, as it was overwritten in place
+        (,, bool bOut,,,,,,,) = w.txState(tB);
+        assertFalse(bOut);
+    }
+
+    function test_acc_everyArrivalOrderConfirmsOnceWithTheSameAmounts() public {
+        uint8[3][6] memory perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for (uint256 k = 0; k < 6; k++) {
+            Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+            uint256 t = _nextTx();
+            for (uint256 i = 0; i < 3; i++) {
+                uint8 which = perms[k][i];
+                if (which == 0) _one(p.sw, t, p.swI, 7);
+                else if (which == 1) _one(p.out_, t, p.outI, 7);
+                else _one(p.in_, t, p.inI, 7);
+            }
+            assertEq(sys.cbCount(), k + 1, "exactly one confirmation per ordering");
+            (uint256 sold,) = _cbAmounts(k);
+            assertEq(sold, 1e18);
+        }
+    }
+
+    function test_acc_logsOfDifferentTransactionsMayInterleave() public {
+        Parts memory a = _parts(_swap(leader, kXY, address(X), 1e18));
+        Parts memory b = _parts(_swap(leader, kXZ, address(X), 2e18));
+        uint256 tA = _nextTx();
+        uint256 tB = _nextTx();
+        require(tA % w.TABLE_SIZE() != tB % w.TABLE_SIZE(), "test needs different slots");
+        _one(a.out_, tA, a.outI, 7);
+        _one(b.in_, tB, b.inI, 9);
+        _one(a.sw, tA, a.swI, 7);
+        _one(b.sw, tB, b.swI, 9);
+        _one(b.out_, tB, b.outI, 9);
+        _one(a.in_, tA, a.inI, 7);
+        assertEq(sys.cbCount(), 2);
+        (uint256 s0,) = _cbAmounts(0);
+        (uint256 s1,) = _cbAmounts(1);
+        assertEq(s0, 2e18, "B completed first");
+        assertEq(s1, 1e18);
+    }
+
+    function test_acc_aLogAtOrBelowThePauseHighWaterMarkIsIgnoredAfterUnpause() public {
+        // normal running writes nothing for the pause machinery
+        _deliver(_swap(leader, kXY, address(X), 5e17), _nextTx());
+        assertEq(w.pausedHighBlock(), 0);
+        assertEq(w.pauseFloor(), 0);
+        uint256 cbs = sys.cbCount();
+
+        vm.roll(block.number + 10);
+        w.pause();
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.sw, t, p.swI, 7);
+        _one(p.out_, t, p.outI, 7);
+        _one(p.in_, t, p.inI, 7); // confirmed while paused: dropped
+        assertEq(sys.cbCount(), cbs);
+        uint256 high = block.number;
+        assertEq(w.pausedHighBlock(), high);
+        w.unpause();
+        assertEq(w.pauseFloor(), high);
+
+        // the same swap re-delivered under a new transaction hash and block hash, but from a block at or below the floor
+        Parts memory q = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t2 = _nextTx();
+        _one(q.sw, t2, q.swI, 11);
+        _one(q.out_, t2, q.outI, 11);
+        _one(q.in_, t2, q.inI, 11);
+        assertEq(sys.cbCount(), cbs, "ignored: the block is at or below the pause floor");
+
+        // a block above the floor is processed normally
+        vm.roll(block.number + 1);
+        Parts memory r = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t3 = _nextTx();
+        _one(r.sw, t3, r.swI, 12);
+        _one(r.out_, t3, r.outI, 12);
+        _one(r.in_, t3, r.inI, 12);
+        assertEq(sys.cbCount(), cbs + 1);
+    }
+
+    function test_acc_floorOnlyRisesAndSurvivesASecondPause() public {
+        vm.roll(block.number + 5);
+        w.pause();
+        _deliver(_swap(leader, kXY, address(X), 1e18), _nextTx());
+        w.unpause();
+        uint256 floor1 = w.pauseFloor();
+        assertGt(floor1, 0);
+        w.pause();
+        w.unpause(); // nothing seen while paused: the floor does not move
+        assertEq(w.pauseFloor(), floor1);
+    }
+
+    // ---- crafted logs, to pin down edge cases a real router does not produce on demand
+
+    function _tLog(address token, address from, address to, uint256 amount) internal pure returns (Vm.Log memory l) {
+        l.emitter = token;
+        l.topics = new bytes32[](3);
+        l.topics[0] = TRANSFER_SIG;
+        l.topics[1] = bytes32(uint256(uint160(from)));
+        l.topics[2] = bytes32(uint256(uint160(to)));
+        l.data = abi.encode(amount);
+    }
+
+    /// @dev A Swap log of `key` in which the swapper pays `paid` of `tokenIn` and receives `got` of the other token.
+    function _sLog(PoolKey memory key, address tokenIn, uint256 paid, uint256 got)
+        internal
+        view
+        returns (Vm.Log memory l)
+    {
+        l.emitter = address(pm);
+        l.topics = new bytes32[](3);
+        l.topics[0] = SWAP_SIG;
+        l.topics[1] = keccak256(abi.encode(key));
+        l.topics[2] = bytes32(uint256(uint160(address(router))));
+        bool in0 = Currency.unwrap(key.currency0) == tokenIn;
+        int128 a0 = in0 ? -int128(int256(paid)) : int128(int256(got));
+        int128 a1 = in0 ? int128(int256(got)) : -int128(int256(paid));
+        l.data = abi.encode(a0, a1, uint160(1), uint128(1), int24(0), uint24(3000));
+    }
+
+    function test_acc_aCompletedEntryIsNotReopenedByAReInclusionOfTheWholeTransaction() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.sw, t, p.swI, 7);
+        _one(p.out_, t, p.outI, 7);
+        _one(p.in_, t, p.inI, 7);
+        assertEq(sys.cbCount(), 1);
+        // the whole transaction again, in another block: a second callback would only be rejected by the vault as a duplicate
+        _one(p.sw, t, p.swI + 300, 9);
+        _one(p.out_, t, p.outI + 300, 9);
+        _one(p.in_, t, p.inI + 300, 9);
+        assertEq(sys.cbCount(), 1);
+    }
+
+    function test_acc_aReInclusionAtTheSameLogIndicesStartsFresh() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _one(p.sw, t, p.swI, 7);
+        _one(p.out_, t, p.outI, 7);
+        // re-included in another block at the very same positions: the old block's indices must not shadow the new ones
+        _one(p.sw, t, p.swI, 8);
+        _one(p.out_, t, p.outI, 8);
+        _one(p.in_, t, p.inI, 8);
+        assertEq(sys.cbCount(), 1);
+        (uint256 sold,) = _cbAmounts(0);
+        assertEq(sold, 1e18);
+    }
+
+    function test_acc_swapsOfTwoDifferentPairsInOneTransactionAreNotGuessed() public {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        Vm.Log memory other_ = _sLog(kXZ, address(X), 1e17, 9e16); // some other pair in the same transaction
+        uint256 t = _nextTx();
+        _one(p.sw, t, p.swI, 7);
+        _one(other_, t, 900, 7);
+        _one(p.out_, t, p.outI, 7);
+        _one(p.in_, t, p.inI, 7);
+        assertEq(sys.cbCount(), 0);
+        (,,,, bool amb,,,,,) = w.txState(t);
+        assertTrue(amb);
+    }
+
+    function test_acc_theFlowMustBeTheLeadersOrderedPairNotJustEqualAmounts() public {
+        // The leader sold 5 X and received 7 Y, but the only pool flow is a 5 X for 7 Z swap: same amounts, different pair.
+        uint256 t = _nextTx();
+        _one(_tLog(address(X), leader, address(pm), 5), t, 1, 7);
+        _one(_tLog(address(Y), address(pm), leader, 7), t, 2, 7);
+        _one(_sLog(kXZ, address(X), 5, 7), t, 3, 7);
+        assertEq(sys.cbCount(), 0);
+        // the right pool flow confirms the same legs
+        uint256 t2 = _nextTx();
+        _one(_tLog(address(X), leader, address(pm), 5), t2, 1, 7);
+        _one(_tLog(address(Y), address(pm), leader, 7), t2, 2, 7);
+        _one(_sLog(kXY, address(X), 5, 7), t2, 3, 7);
+        assertEq(sys.cbCount(), 1);
+    }
+
+    function test_acc_moreLegsThanTheEntryCanTrackIsAmbiguousNotTruncated() public {
+        uint256 t = _nextTx();
+        for (uint256 i = 0; i < 9; i++) {
+            _one(_tLog(address(X), leader, address(pm), 1), t, 10 + i, 7); // nine 1-wei OUT legs: sum 9
+        }
+        _one(_tLog(address(Y), address(pm), leader, 4), t, 30, 7);
+        _one(_sLog(kXY, address(X), 9, 4), t, 31, 7);
+        assertEq(sys.cbCount(), 0, "the ninth leg could not be recorded, so the entry refuses to confirm");
+        (,,,, bool amb,,,,,) = w.txState(t);
+        assertTrue(amb);
     }
 }

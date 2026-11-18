@@ -24,6 +24,20 @@ import {IMoochVault, PROVENANCE_DIRECT} from "./interfaces/IMoochVault.sol";
 ///      and receiving exactly the amount the leader took in, in the same tokens and direction. Swap logs from the pools
 ///      listed at construction are subscribed too. Cost: a reaction for every swap on those pools, whoever made it.
 ///
+///      Accumulation state. Everything held per transaction lives in one bounded, direct-mapped table of `TABLE_SIZE` entries
+///      (1024), indexed by transaction hash modulo the table size. An entry is valid for a transaction only if it names that
+///      transaction's hash; a log whose transaction maps to a slot owned by another transaction overwrites it in place.
+///      Nothing is deleted or zeroed, so a reused slot costs a dirty-slot write rather than a fresh one, and nothing grows
+///      without bound. 1024 is large against the number of transactions that can be mid-accumulation at once (logs of one
+///      transaction are delivered together, so normally one), unused entries cost nothing until written, and the size has
+///      no effect on an attacker, who can aim at a slot by choosing a transaction hash. Losing an entry (overwrite, reset)
+///      can only remove parts of a transaction's evidence, so it can make a swap fail to confirm but never confirm wrongly.
+///      A completed entry stays (marked done) until overwritten, so late duplicates are ignored cheaply; a full replay after
+///      that is rejected by the vault's own per-transaction dedup. Each entry records the log indices already counted, so
+///      an exact re-delivery is ignored, and the low bits of the block hash of its first log: a log for the same
+///      transaction from a different block is a reorg re-inclusion and restarts the entry (see `_load`). While paused the
+///      highest origin block seen is recorded, and after `unpause` logs at or below it are ignored.
+///
 ///      Ambiguity is rejected, never guessed. If one transaction shows more than one distinct token on either side, no
 ///      swap is reported. Multi-hop swaps (no single pool trades the leader's two tokens directly) are not confirmed in v1.
 ///
@@ -64,25 +78,36 @@ contract MoochWatcher is AbstractReactive {
         bool configured;
     }
 
-    /// @dev Per origin transaction. Legs accumulate across `react` calls.
-    struct TxState {
-        address tokenOut; // the leader's OUT token (sold)
-        bool hasOut;
-        bool hasIn;
-        bool ambiguous;
-        bool done;
-        bool skipEmitted;
-        address tokenIn; // the leader's IN token (bought)
+    /// @dev One slot of the accumulation table. A transaction owns the slot at `txHash % TABLE_SIZE` for as long as no other
+    ///      transaction that maps there writes over it. Fields after `flags` are meaningful only when their flag is set, so
+    ///      claiming or resetting an entry rewrites just `txHash`, `blockHash96`, `flags` and `nSeen` (two slots).
+    struct Entry {
+        uint256 txHash; // the owner of this slot; an entry is valid for a transaction only when this equals its hash
+        uint96 blockHash96; // low 96 bits of the block hash of the entry's first counted log: a re-inclusion detector
+        address tokenOut; // the leader's OUT token (sold); valid with HAS_OUT
+        address tokenIn; // the leader's IN token (bought); valid with HAS_IN
+        uint8 flags;
+        uint8 nSeen; // how many entries of `seen` are in use
         uint128 amountOut;
         uint128 amountIn;
-        bytes32 flaggedPool; // a configured pool in this tx that cannot be mirrored
+        uint128 paid; // the pool flow, valid with HAS_FLOW: what the pool took from the swapper...
+        uint128 got; // ...and what it paid out
+        bytes32 pairKey; // keccak(abi.encode(paid token, got token)) of the flow's ordered token pair
+        uint32[8] seen; // log indices already counted for this entry
+        bytes32 flaggedPool; // a configured pool in this tx that cannot be mirrored; valid with HAS_FLAGGED
     }
 
-    /// @dev Net amounts the pool's Swap logs show for one ordered token pair within one transaction.
-    struct Flow {
-        uint128 paid;
-        uint128 got;
-    }
+    uint8 private constant HAS_OUT = 1;
+    uint8 private constant HAS_IN = 2;
+    uint8 private constant AMBIGUOUS = 4; // more than one distinct token or flow pair, or a leg list too long to track
+    uint8 private constant DONE = 8; // confirmed (callback requested) or dropped while paused: ignore everything further
+    uint8 private constant SKIP_EMITTED = 16;
+    uint8 private constant HAS_FLOW = 32;
+    uint8 private constant HAS_FLAGGED = 64;
+    uint8 private constant MAX_SEEN = 8;
+
+    /// @notice Size of the accumulation table. See the contract notes.
+    uint256 public constant TABLE_SIZE = 1024;
 
     error NotOwner();
     error VaultAlreadySet();
@@ -134,12 +159,17 @@ contract MoochWatcher is AbstractReactive {
     bool public paused;
     /// @notice True once `retire` has run: every subscription is removed and the watcher cannot be reconfigured or resumed.
     bool public retired;
+    /// @notice Logs from origin blocks at or below this are ignored. Raised on `unpause` to the highest origin block seen
+    ///         while paused, so a swap dropped during a pause cannot be revived by a re-delivery. Shares a slot with `vault`,
+    ///         `paused` and `retired`, which the reaction path reads anyway.
+    uint40 public pauseFloor;
+    /// @notice The highest origin block seen while paused. Written only while paused.
+    uint40 public pausedHighBlock;
 
     mapping(address token => bool) public watched;
     mapping(bytes32 poolId => PoolInfo) public pools;
-    mapping(uint256 txHash => TxState) public txs;
-    mapping(uint256 txHash => mapping(bytes32 pairKey => Flow)) public flows;
-    mapping(bytes32 logKey => bool) public seenLog;
+    /// @dev The accumulation table, bounded at `TABLE_SIZE` entries. Nothing is ever deleted or zeroed.
+    Entry[TABLE_SIZE] private _table;
 
     // The parameters of every active subscription, kept so each one can be removed exactly as it was made.
     address[] private _tokens; // followed tokens: two subscriptions each (leader OUT and leader IN)
@@ -246,6 +276,7 @@ contract MoochWatcher is AbstractReactive {
     /// @notice Resume requesting callbacks. Not possible after `retire`.
     function unpause() external onlyOwner {
         if (retired) revert Retired();
+        if (pausedHighBlock > pauseFloor) pauseFloor = pausedHighBlock;
         paused = false;
         emit PausedChanged(false);
     }
@@ -346,8 +377,68 @@ contract MoochWatcher is AbstractReactive {
     /// @notice Entry point for subscribed logs, called by the Reactive system contract.
     function react(LogRecord calldata log_) external onlySystem {
         if (log_.chainId != ORIGIN_CHAIN_ID) return;
+        // One slot holds the pause state and the block floor; the swap path reads it for `vault` anyway.
+        uint256 bn = log_.blockNumber;
+        if (bn <= pauseFloor) return; // a re-delivery of something from before the last pause
+        if (paused) {
+            uint40 b40 = bn > type(uint40).max ? type(uint40).max : uint40(bn);
+            if (b40 > pausedHighBlock) pausedHighBlock = b40;
+        }
         if (log_.topic0 == TRANSFER_T) _onTransfer(log_);
         else if (log_.topic0 == SWAP_T) _onSwap(log_);
+    }
+
+    /// @dev Find the accumulation entry for this log's transaction, claiming or resetting it as needed, and record the log
+    ///      index. Returns `ignore` when the log must not be counted: the transaction is already done, or this exact log
+    ///      index was already counted for the entry.
+    ///
+    ///      Claim: the slot holds a different transaction (or nothing). The older entry is overwritten in place, whatever
+    ///      state it was in. If it was a live half-built entry its transaction simply loses its partial state, which can only
+    ///      make that transaction fail to confirm, never confirm wrongly (confirmation needs every part to be present).
+    ///
+    ///      Reset: the slot is this transaction's but the log's block hash differs from the one recorded. The same
+    ///      transaction hash in a different block is a re-inclusion after a reorg, so the partial state belongs to a
+    ///      superseded block and accumulation restarts from this log. This assumes the network delivers the superseding
+    ///      inclusion's logs after the superseded ones. If logs of an orphaned block arrived after the canonical ones the
+    ///      entry would restart on the orphaned logs; they could complete only if all of them arrive, so the cost is a
+    ///      missed follow or the same phantom exposure as before, not a new way to mis-size. Interleaved logs of two
+    ///      inclusions keep resetting each other and never confirm (fail safe). A DONE entry is never reset: a second
+    ///      confirmation would only produce a callback the vault rejects as a duplicate, and for an entry dropped while
+    ///      paused it must stay dropped.
+    function _load(LogRecord calldata log_) private returns (Entry storage e, bool ignore) {
+        uint256 h = log_.txHash;
+        e = _table[h % TABLE_SIZE];
+        uint96 bh = uint96(log_.blockHash);
+        if (e.txHash != h) {
+            e.txHash = h;
+            e.blockHash96 = bh;
+            e.flags = 0;
+            e.nSeen = 0;
+        } else {
+            uint8 f = e.flags;
+            if (f & DONE != 0) return (e, true);
+            if (e.blockHash96 != bh) {
+                e.blockHash96 = bh;
+                e.flags = 0;
+                e.nSeen = 0;
+            }
+        }
+        uint256 li = log_.logIndex;
+        uint8 n = e.nSeen;
+        if (li > type(uint32).max) {
+            e.flags |= AMBIGUOUS;
+            return (e, false);
+        }
+        for (uint256 i = 0; i < n; i++) {
+            if (e.seen[i] == li) return (e, true);
+        }
+        if (n < MAX_SEEN) {
+            e.seen[n] = uint32(li);
+            e.nSeen = n + 1;
+        } else {
+            e.flags |= AMBIGUOUS;
+        }
+        return (e, false);
     }
 
     // ------------------------------------------------------------------ leader transfers
@@ -355,7 +446,6 @@ contract MoochWatcher is AbstractReactive {
     function _onTransfer(LogRecord calldata log_) private {
         address token = log_.contractAddress;
         if (!watched[token] || log_.data.length != 32) return; // not followed, or an ERC721 transfer
-        if (_alreadySeen(log_)) return;
 
         bool isOut = address(uint160(log_.topic1)) == LEADER;
         bool isIn = address(uint160(log_.topic2)) == LEADER;
@@ -364,31 +454,37 @@ contract MoochWatcher is AbstractReactive {
         uint256 amount = abi.decode(log_.data, (uint256));
         if (amount == 0 || amount > type(uint128).max) return;
 
-        TxState storage s = txs[log_.txHash];
-        if (s.done) return;
+        (Entry storage e, bool ignore) = _load(log_);
+        if (ignore) return;
+        uint8 f = e.flags;
         if (isOut) {
-            if (!s.hasOut) {
-                s.hasOut = true;
-                s.tokenOut = token;
-                s.amountOut = uint128(amount);
-            } else if (s.tokenOut == token) {
-                s.amountOut += uint128(amount);
+            if (f & HAS_OUT == 0) {
+                f |= HAS_OUT;
+                e.tokenOut = token;
+                e.amountOut = uint128(amount);
+            } else if (e.tokenOut == token) {
+                uint256 sum = uint256(e.amountOut) + amount;
+                if (sum > type(uint128).max) f |= AMBIGUOUS;
+                else e.amountOut = uint128(sum);
             } else {
-                s.ambiguous = true;
+                f |= AMBIGUOUS;
             }
         } else {
-            if (!s.hasIn) {
-                s.hasIn = true;
-                s.tokenIn = token;
-                s.amountIn = uint128(amount);
-            } else if (s.tokenIn == token) {
-                s.amountIn += uint128(amount);
+            if (f & HAS_IN == 0) {
+                f |= HAS_IN;
+                e.tokenIn = token;
+                e.amountIn = uint128(amount);
+            } else if (e.tokenIn == token) {
+                uint256 sum = uint256(e.amountIn) + amount;
+                if (sum > type(uint128).max) f |= AMBIGUOUS;
+                else e.amountIn = uint128(sum);
             } else {
-                s.ambiguous = true;
+                f |= AMBIGUOUS;
             }
         }
-        _maybeEmitSkip(log_.txHash, s);
-        _tryConfirm(log_.txHash, s);
+        e.flags = f;
+        _maybeEmitSkip(e);
+        _tryConfirm(e);
     }
 
     // ------------------------------------------------------------------ pool swaps
@@ -399,15 +495,16 @@ contract MoochWatcher is AbstractReactive {
         PoolInfo memory p = pools[id];
         if (!p.configured) return;
         if (address(uint160(log_.topic2)) == vault) return; // reflexivity guard
-        if (_alreadySeen(log_)) return;
-
-        TxState storage s = txs[log_.txHash];
-        if (s.done) return;
 
         // A pool that cannot be mirrored is only remembered, so the matching leader leg can be explained.
         if (p.currency0 == address(0) || !watched[p.currency0] || !watched[p.currency1]) {
-            if (s.flaggedPool == 0) s.flaggedPool = id;
-            _maybeEmitSkip(log_.txHash, s);
+            (Entry storage fe, bool ign) = _load(log_);
+            if (ign) return;
+            if (fe.flags & HAS_FLAGGED == 0) {
+                fe.flags |= HAS_FLAGGED;
+                fe.flaggedPool = id;
+            }
+            _maybeEmitSkip(fe);
             return;
         }
 
@@ -424,33 +521,60 @@ contract MoochWatcher is AbstractReactive {
         } else {
             return;
         }
-        Flow storage f = flows[log_.txHash][keccak256(abi.encode(paidToken, gotToken))];
-        f.paid += paid;
-        f.got += got;
-        _tryConfirm(log_.txHash, s);
+        (Entry storage e, bool ignore) = _load(log_);
+        if (ignore) return;
+        uint8 f = e.flags;
+        bytes32 pk = keccak256(abi.encode(paidToken, gotToken));
+        if (f & HAS_FLOW == 0) {
+            f |= HAS_FLOW;
+            e.pairKey = pk;
+            e.paid = paid;
+            e.got = got;
+        } else if (e.pairKey == pk) {
+            uint256 sp = uint256(e.paid) + paid;
+            uint256 sg = uint256(e.got) + got;
+            if (sp > type(uint128).max || sg > type(uint128).max) {
+                f |= AMBIGUOUS;
+            } else {
+                e.paid = uint128(sp);
+                e.got = uint128(sg);
+            }
+        } else {
+            f |= AMBIGUOUS; // swaps of two different ordered pairs in one transaction: do not guess which is the leader's
+        }
+        e.flags = f;
+        _tryConfirm(e);
     }
 
     // ------------------------------------------------------------------ decisions
 
     /// @dev Confirm once both legs and a matching pool flow have been seen, in any order.
-    function _tryConfirm(uint256 txHash, TxState storage s) private {
-        if (s.done || !s.hasOut || !s.hasIn || s.ambiguous || s.tokenOut == s.tokenIn) return;
-        Flow storage f = flows[txHash][keccak256(abi.encode(s.tokenOut, s.tokenIn))];
-        if (f.paid != s.amountOut || f.got != s.amountIn) return;
+    function _tryConfirm(Entry storage e) private {
+        uint8 f = e.flags;
+        if (f & (DONE | AMBIGUOUS) != 0 || f & (HAS_OUT | HAS_IN | HAS_FLOW) != (HAS_OUT | HAS_IN | HAS_FLOW)) return;
+        address tokenOut = e.tokenOut;
+        address tokenIn = e.tokenIn;
+        if (tokenOut == tokenIn) return;
+        if (e.pairKey != keccak256(abi.encode(tokenOut, tokenIn))) return;
+        uint128 amountOut = e.amountOut;
+        uint128 amountIn = e.amountIn;
+        if (e.paid != amountOut || e.got != amountIn) return;
+        uint256 txHash = e.txHash;
         if (paused) {
             // Dropped on purpose and marked done: a stale swap must never be mirrored after an unpause.
-            s.done = true;
+            e.flags = f | DONE;
             emit Skipped(txHash, SkipReason.Paused, address(0));
             return;
         }
-        if (vault == address(0)) return;
+        address vault_ = vault;
+        if (vault_ == address(0)) return;
 
-        s.done = true;
-        emit SwapDetected(txHash, s.tokenOut, s.tokenIn, s.amountOut, s.amountIn);
+        e.flags = f | DONE;
+        emit SwapDetected(txHash, tokenOut, tokenIn, amountOut, amountIn);
         SYSTEM.requestCallbackV_1_0(
             ISystemContract.CallbackConfiguration_V_1_0({
                 chainId: DEST_CHAIN_ID,
-                recipient: vault,
+                recipient: vault_,
                 gasLimit: CALLBACK_GAS_LIMIT,
                 payload: abi.encodeCall(
                     IMoochVault.mirror,
@@ -458,10 +582,10 @@ contract MoochWatcher is AbstractReactive {
                         address(0),
                         bytes32(txHash),
                         LEADER,
-                        s.tokenOut,
-                        s.tokenIn,
-                        uint256(s.amountOut),
-                        uint256(s.amountIn),
+                        tokenOut,
+                        tokenIn,
+                        uint256(amountOut),
+                        uint256(amountIn),
                         PROVENANCE_DIRECT
                     )
                 )
@@ -473,12 +597,16 @@ contract MoochWatcher is AbstractReactive {
     ///      A transaction with both legs is a candidate swap, not a skip. A transaction that contains both a mirrorable swap
     ///      and a swap through a flagged pool involving the same token can still produce a spurious skip event if the legs
     ///      arrive one at a time; it does not affect the trade, which is confirmed independently.
-    function _maybeEmitSkip(uint256 txHash, TxState storage s) private {
-        if (s.flaggedPool == 0 || s.skipEmitted || s.hasOut == s.hasIn) return; // only when exactly one leader leg exists
-        PoolInfo memory p = pools[s.flaggedPool];
-        address leg = s.hasOut ? s.tokenOut : s.tokenIn;
+    function _maybeEmitSkip(Entry storage e) private {
+        uint8 f = e.flags;
+        if (f & HAS_FLAGGED == 0 || f & SKIP_EMITTED != 0) return;
+        bool hasOut = f & HAS_OUT != 0;
+        if (hasOut == (f & HAS_IN != 0)) return; // only when exactly one leader leg exists
+        PoolInfo memory p = pools[e.flaggedPool];
+        address leg = hasOut ? e.tokenOut : e.tokenIn;
         if (leg != p.currency0 && leg != p.currency1) return; // the leader's leg is not in this pool
-        s.skipEmitted = true;
+        e.flags = f | SKIP_EMITTED;
+        uint256 txHash = e.txHash;
         if (p.currency0 == address(0)) {
             emit Skipped(txHash, SkipReason.NativeLeg, address(0));
         } else {
@@ -486,10 +614,38 @@ contract MoochWatcher is AbstractReactive {
         }
     }
 
-    function _alreadySeen(LogRecord calldata log_) private returns (bool) {
-        bytes32 k = keccak256(abi.encode(log_.chainId, log_.txHash, log_.logIndex));
-        if (seenLog[k]) return true;
-        seenLog[k] = true;
-        return false;
+    /// @notice What the accumulation table currently holds for a transaction (zeros if the slot is empty or belongs to a
+    ///         different transaction). For observability; the layout is not an interface.
+    function txState(uint256 txHash)
+        external
+        view
+        returns (
+            address tokenOut,
+            address tokenIn,
+            bool hasOut,
+            bool hasIn,
+            bool ambiguous,
+            bool done,
+            bool skipEmitted,
+            uint128 amountOut,
+            uint128 amountIn,
+            bytes32 flaggedPool
+        )
+    {
+        Entry storage e = _table[txHash % TABLE_SIZE];
+        if (e.txHash != txHash) return (address(0), address(0), false, false, false, false, false, 0, 0, bytes32(0));
+        uint8 f = e.flags;
+        return (
+            f & HAS_OUT != 0 ? e.tokenOut : address(0),
+            f & HAS_IN != 0 ? e.tokenIn : address(0),
+            f & HAS_OUT != 0,
+            f & HAS_IN != 0,
+            f & AMBIGUOUS != 0,
+            f & DONE != 0,
+            f & SKIP_EMITTED != 0,
+            f & HAS_OUT != 0 ? e.amountOut : 0,
+            f & HAS_IN != 0 ? e.amountIn : 0,
+            f & HAS_FLAGGED != 0 ? e.flaggedPool : bytes32(0)
+        );
     }
 }
