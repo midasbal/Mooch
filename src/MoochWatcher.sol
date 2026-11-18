@@ -227,10 +227,10 @@ contract MoochWatcher is AbstractReactive {
     function setVault(address vault_) external onlyOwner {
         if (vault != address(0)) revert VaultAlreadySet();
         if (vault_ == address(0)) revert ZeroAddress();
-        // One-time and irreversible, so refuse what can never work: an address with no contract. The vault is deployed before
-        // this call (it needs the watcher's address in its constructor), so a real vault always has code here. This cannot
-        // prove the address is the right vault; the owner must still check it.
-        if (vault_.code.length == 0) revert VaultHasNoCode();
+        // One-time and irreversible. The vault lives on the DESTINATION chain, so its code can only be checked when this
+        // watcher runs on that same chain (a same-chain deployment); on the Reactive network the vault address has no code
+        // by definition and the check would reject every real deployment. The deploy script verifies the binding instead.
+        if (DEST_CHAIN_ID == block.chainid && vault_.code.length == 0) revert VaultHasNoCode();
         vault = vault_;
         emit VaultSet(vault_);
     }

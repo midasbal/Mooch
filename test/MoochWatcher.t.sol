@@ -335,6 +335,8 @@ contract MoochWatcherTest is V4Fixture {
         MoochWatcher fresh =
             new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), new PoolKey[](0), 650_000);
         address eoa = makeAddr("noCode");
+        // The code check applies only when the watcher runs on the vault's own chain (a same-chain deployment).
+        vm.chainId(DEST);
         vm.expectRevert(MoochWatcher.VaultHasNoCode.selector);
         fresh.setVault(eoa);
         assertEq(fresh.vault(), address(0), "a rejected address does not consume the one-time setting");
