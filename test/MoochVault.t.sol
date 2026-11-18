@@ -77,15 +77,15 @@ contract MoochVaultTest is V4Fixture {
     // ------------------------------------------------------------------ helpers
 
     function _limits(uint256 cap, uint16 slippage) internal pure returns (MoochVault.Limits memory) {
-        return MoochVault.Limits(slippage, 0, 0, cap, 0, 0, 0);
+        return MoochVault.Limits(slippage, 0, 0, 0, cap, 0, 0, 0, 0, 0);
     }
 
     function _cap() internal view returns (uint256 cap) {
-        (,,, cap,,,) = vault.limits(rWeth);
+        (,,,, cap,,,,,) = vault.limits(rWeth);
     }
 
     function _slip() internal view returns (uint16 bps) {
-        (bps,,,,,,) = vault.limits(rWeth);
+        (bps,,,,,,,,,) = vault.limits(rWeth);
     }
 
     function _tx() internal returns (bytes32) {
@@ -829,15 +829,18 @@ contract MoochVaultTest is V4Fixture {
 
     // ------------------------------------------------------------------ limits struct
 
-    function test_limits_structIsStoredInFullButOnlyCapAndSlippageAreEnforced() public {
+    function test_limits_structIsStoredInFull_perTokenFieldsAreStoredOnly() public {
         MoochVault.Limits memory l = MoochVault.Limits({
-            perTradeCap: 2e18,
             maxSlippageBps: 50,
-            perTokenCap: 5e17, // stored, not enforced yet
             perTokenMaxSlippageBps: 30,
-            maxOpenExposure: 1e17, // stored, not enforced yet (smaller than a single buy)
             rollingWindow: 3600,
-            rollingWindowBuyCap: 1e17 // stored, not enforced yet
+            failureStreakThreshold: 4,
+            perTradeCap: 2e18,
+            perTokenCap: 5e17, // stored, not enforced
+            maxOpenExposure: 9e18,
+            rollingWindowBuyCap: 8e18,
+            minBuySize: 1e15,
+            maxDrawdown: 3e18
         });
         vm.prank(owner);
         vault.setLimits(rWeth, l);
@@ -845,25 +848,29 @@ contract MoochVaultTest is V4Fixture {
             uint16 slip,
             uint16 tokenSlip,
             uint32 window,
+            uint16 threshold,
             uint256 cap,
             uint256 tokenCap,
             uint256 exposure,
-            uint256 windowCap
+            uint256 windowCap,
+            uint256 minBuy,
+            uint256 dd
         ) = vault.limits(rWeth);
-        assertEq(cap, 2e18);
         assertEq(slip, 50);
-        assertEq(tokenCap, 5e17);
         assertEq(tokenSlip, 30);
-        assertEq(exposure, 1e17);
         assertEq(window, 3600);
-        assertEq(windowCap, 1e17);
+        assertEq(threshold, 4);
+        assertEq(cap, 2e18);
+        assertEq(tokenCap, 5e17);
+        assertEq(exposure, 9e18);
+        assertEq(windowCap, 8e18);
+        assertEq(minBuy, 1e15);
+        assertEq(dd, 3e18);
 
-        // The per-trade cap is enforced...
+        // The per-trade cap is enforced, and the stored-only per-token cap changes nothing.
         (,, uint256 spent,,,) = _decode(_buy(5e18, 5e18));
         assertEq(spent, 2e18, "the new per-trade cap applies");
-        // ...and the stored-only fields change nothing: this buy exceeds the stored per-token cap, exposure and window cap.
         assertGt(spent, tokenCap);
-        assertGt(spent, exposure);
     }
 
     function test_limits_validation() public {
@@ -871,12 +878,12 @@ contract MoochVaultTest is V4Fixture {
         vm.expectRevert(MoochVault.UnknownBase.selector);
         vault.setLimits(rOther, _limits(1, 1));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 0, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 1e18, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 0, 1e18, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 1e18, 0, 0, 0));
-        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 1e18, 0, 0, 0)); // the bounds themselves are allowed
+        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 0, 1e18, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 0, 1e18, 0, 0, 0, 0, 0)); // the bounds themselves are allowed
         vm.stopPrank();
     }
 
@@ -1505,5 +1512,384 @@ contract MoochVaultTest is V4Fixture {
         assertEq(sold, inv * fraction / 1e18);
         assertFalse(clipped);
         assertEq(_pos(), pos - sale);
+    }
+
+    // ------------------------------------------------------------------ build 5: buy controls
+
+    function _lim() internal view returns (MoochVault.Limits memory l) {
+        (
+            l.maxSlippageBps,
+            l.perTokenMaxSlippageBps,
+            l.rollingWindow,
+            l.failureStreakThreshold,
+            l.perTradeCap,
+            l.perTokenCap,
+            l.maxOpenExposure,
+            l.rollingWindowBuyCap,
+            l.minBuySize,
+            l.maxDrawdown
+        ) = vault.limits(rWeth);
+    }
+
+    function _setLim(MoochVault.Limits memory l) internal {
+        vm.prank(owner);
+        vault.setLimits(rWeth, l);
+    }
+
+    function _controls() internal view returns (MoochVault.BuyControls memory) {
+        return vault.buyControls(rWeth);
+    }
+
+    function _resume() internal {
+        vm.prank(owner);
+        vault.resumeBuys(rWeth);
+    }
+
+    /// @dev A HARD swap failure: the base token refuses the transfer that settles the swap, so the swap reverts.
+    function _failingBuy() internal returns (Vm.Log[] memory ev) {
+        vm.mockCallRevert(address(weth), abi.encodeWithSelector(weth.transfer.selector), "frozen");
+        ev = _buy(1e17, 1e17);
+        vm.clearMockedCalls();
+    }
+
+    /// @dev A guard trip: the leader's fill price is far better than the pool's, so the minimum-out guard refuses.
+    function _guardBuy() internal returns (Vm.Log[] memory) {
+        return _buy(1e17, 1e30);
+    }
+
+    function _roundTripLoss() internal {
+        _mirrored(_buy(1e18, 1e18));
+        _mirrored(_sell(1e18, 1e18)); // the fee on both legs makes this a small realized loss
+    }
+
+    function test_b5_defaultsImposeNoRestriction() public {
+        MoochVault.BuyControls memory c = _controls();
+        assertEq(c.exposureRoom, type(uint256).max);
+        assertEq(c.windowRemaining, type(uint256).max);
+        for (uint256 i = 0; i < 6; i++) {
+            _failingBuy();
+        }
+        assertFalse(_controls().breakerTripped, "threshold 0 never trips");
+        _mirrored(_buy(1e17, 1e17));
+    }
+
+    function test_b5_exposureCap_clipsBlocksAndReopensAfterExit() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 15e17;
+        _setLim(l);
+        (, uint256 spent,, bool clipped) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 1e18);
+        assertFalse(clipped);
+        (, spent,, clipped) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 5e17, "clipped to the remaining room");
+        assertTrue(clipped);
+        assertEq(_total(), 15e17);
+        assertEq(uint256(_skipped(_buy(1e18, 1e18))), uint256(MoochVault.SkipReason.ExposureExceeded));
+        assertEq(_controls().exposureRoom, 0);
+        uint256 p = _pos();
+        _mirrored(_sell(p / 2, p / 2)); // the leader exits half; cost basis falls
+        assertLt(_total(), 15e17, "cost basis fell");
+        assertGt(_controls().exposureRoom, 0, "room reopens after an exit");
+        _mirrored(_buy(1e16, 1e16));
+    }
+
+    function test_b5_failureStreak_incrementsResetsTripsAndResumes() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 3;
+        _setLim(l);
+        assertEq(uint256(_skipped(_failingBuy())), uint256(MoochVault.SkipReason.SwapFailed));
+        _failingBuy();
+        assertEq(_controls().failureStreak, 2);
+        _mirrored(_buy(1e17, 1e17)); // a success before the threshold resets the streak
+        assertEq(_controls().failureStreak, 0);
+        _failingBuy();
+        _failingBuy();
+        assertFalse(_controls().breakerTripped);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit MoochVault.BuyBreakerTripped(address(weth), 3, 3);
+        _failingBuy();
+        assertTrue(_controls().breakerTripped);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.BreakerTripped));
+        _resume();
+        assertFalse(_controls().breakerTripped);
+        assertEq(_controls().failureStreak, 0);
+        _mirrored(_buy(1e17, 1e17));
+    }
+
+    function test_b5_aSkipBeforeExecutionIsNotAnExecutionFailure() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 1;
+        _setLim(l);
+        vm.prank(owner);
+        vault.removePool(rTok, rWeth); // leaves the allowlist: that is a skip, not a failure
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.UnsupportedToken));
+        assertEq(_controls().failureStreak, 0, "a skip before execution is not an execution failure");
+    }
+
+    function test_b5_drawdown_tripsOnCumulativeLossAndResumeRebases() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxDrawdown = 1e15;
+        _setLim(l);
+        _roundTripLoss();
+        assertLt(_pnl(), -1e15);
+        vm.expectEmit(true, false, false, false, address(vault));
+        emit MoochVault.DrawdownHaltTripped(address(weth), 0, 0, 0);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.DrawdownTripped));
+        assertTrue(_controls().drawdownTripped);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.DrawdownTripped));
+        _resume();
+        assertEq(_controls().realizedSinceResume, 0, "baseline rebased");
+        _mirrored(_buy(1e17, 1e17)); // does not re-trip at once
+        assertFalse(_controls().drawdownTripped);
+    }
+
+    function test_b5_drawdown_disabledNeverTrips() public {
+        _roundTripLoss();
+        _roundTripLoss();
+        assertLt(_pnl(), 0);
+        _mirrored(_buy(1e17, 1e17));
+        assertFalse(_controls().drawdownTripped);
+    }
+
+    function test_b5_window_accumulatesClipsBlocksResetsAndCountsOnlySuccess() public {
+        MoochVault.Limits memory l = _lim();
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 15e17;
+        _setLim(l);
+        vm.warp(10_000);
+        _mirrored(_buy(1e18, 1e18));
+        assertEq(_controls().windowSpent, 1e18);
+        _failingBuy();
+        assertEq(_controls().windowSpent, 1e18, "a failed buy spends no window");
+        (, uint256 spent,, bool clipped) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 5e17);
+        assertTrue(clipped);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.WindowCapExceeded));
+        assertEq(_controls().windowRemaining, 0);
+        vm.warp(10_000 + 999);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.WindowCapExceeded));
+        vm.warp(10_000 + 1000);
+        assertEq(_controls().windowRemaining, 15e17, "view shows the elapsed window as empty");
+        _mirrored(_buy(1e18, 1e18));
+        assertEq(_controls().windowSpent, 1e18);
+    }
+
+    function test_b5_minBuySize_turnsDustIntoSkip() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 1e18 + 1e14;
+        l.minBuySize = 1e15;
+        _setLim(l);
+        _mirrored(_buy(1e18, 1e18));
+        assertEq(
+            uint256(_skipped(_buy(1e18, 1e18))), uint256(MoochVault.SkipReason.ExposureExceeded), "room 1e14 < min"
+        );
+        assertEq(_total(), 1e18);
+        l.maxOpenExposure = 0;
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(5e14, 5e14))), uint256(MoochVault.SkipReason.BelowMinBuy), "leader's own size");
+    }
+
+    function test_b5_reasonPriority_tightestWinsTieGoesToEarlier() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 5e17;
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 5e17;
+        _setLim(l);
+        vm.warp(5000);
+        _mirrored(_buy(5e17, 5e17));
+        // both exposure and window are full (tie): the earlier in the order, exposure, is reported
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.ExposureExceeded));
+        l.maxOpenExposure = 0;
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.WindowCapExceeded));
+    }
+
+    function test_b5_clippedToZeroIsNotAnExecutionFailure() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 1e17;
+        l.failureStreakThreshold = 1;
+        _setLim(l);
+        _mirrored(_buy(1e17, 1e17));
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.ExposureExceeded));
+        }
+        assertEq(_controls().failureStreak, 0);
+        assertFalse(_controls().breakerTripped);
+    }
+
+    /// @dev The two latches cannot both be set through the public flow: the drawdown latch is set only by a buy that passes
+    ///      the breaker check, and the breaker is set only by a buy that passes the drawdown checks. So the invariant is
+    ///      checked with each latch in turn, together with a full exposure ceiling and a full window.
+    function _gatedState(bool viaBreaker) internal {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 2e18; // room for the failing buy; lowered below once the latch is set
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 2e18;
+        l.failureStreakThreshold = viaBreaker ? 1 : 0;
+        l.maxDrawdown = viaBreaker ? 0 : 1;
+        _setLim(l);
+        vm.warp(5000);
+        _mirrored(_buy(1e18, 1e18));
+        if (viaBreaker) {
+            _failingBuy();
+            assertTrue(_controls().breakerTripped);
+        } else {
+            _mirrored(_sell(1e18 / 4, 1e18 / 4)); // a realized loss (fees)
+            assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.DrawdownTripped));
+            assertTrue(_controls().drawdownTripped);
+        }
+        // exposure ceiling and window both at or below what is already used
+        l.maxOpenExposure = _total();
+        l.rollingWindowBuyCap = _controls().windowSpent;
+        _setLim(l);
+        assertEq(_controls().windowRemaining, 0);
+        assertEq(_controls().exposureRoom, 0);
+    }
+
+    function _assertProportionalExitWhileGated() internal {
+        uint256 invBefore = _inv();
+        uint256 posBefore = _pos();
+        uint256 sale = posBefore / 2;
+        (, uint256 sold,,) = _mirrored(_sell(sale, sale));
+        assertEq(sold, invBefore * (sale * 1e18 / posBefore) / 1e18, "proportional exit while gated");
+        assertEq(_pos(), posBefore - sale);
+        _mirrored(_sell(posBefore - sale, posBefore - sale));
+        assertEq(_inv(), 0);
+        assertEq(_total(), 0);
+    }
+
+    function test_b5_allGates_breakerLatched_aLeaderSellStillExitsProportionally() public {
+        _gatedState(true);
+        _assertProportionalExitWhileGated();
+    }
+
+    function test_b5_allGates_drawdownLatched_aLeaderSellStillExitsProportionally() public {
+        _gatedState(false);
+        _assertProportionalExitWhileGated();
+    }
+
+    function test_b5_leaderPositionAdvancesOnAGatedBuy() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 1;
+        _setLim(l);
+        _failingBuy();
+        assertTrue(_controls().breakerTripped);
+        uint256 p = _pos();
+        _skipped(_buy(1e17, 2e17));
+        assertEq(_pos(), p + 2e17);
+        _resume();
+        l.maxOpenExposure = 1; // clipped to zero too
+        _setLim(l);
+        _skipped(_buy(1e17, 3e17));
+        assertEq(_pos(), p + 5e17);
+    }
+
+    function test_b5_setLimitsValidation() public {
+        MoochVault.Limits memory l = _lim();
+        l.rollingWindow = 100; // a window without a cap
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+        l.rollingWindow = 0;
+        l.rollingWindowBuyCap = 1; // a cap without a window
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+        l.rollingWindowBuyCap = 0;
+        l.minBuySize = l.perTradeCap + 1; // a floor above the cap would skip everything
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+    }
+
+    function test_b5_resumeBuys_isOwnerOnlyAndNeedsAKnownBase() public {
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.resumeBuys(rWeth);
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.UnknownBase.selector);
+        vault.resumeBuys(rOther);
+    }
+
+    function test_b5_latchSurvivesLimitChange() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 1;
+        _setLim(l);
+        _failingBuy();
+        l.failureStreakThreshold = 0;
+        _setLim(l);
+        assertTrue(_controls().breakerTripped, "changing a limit never resumes buys");
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.BreakerTripped));
+    }
+
+    function test_b5_drawdown_boundaryIsInclusive() public {
+        _roundTripLoss();
+        uint256 loss = uint256(-_pnl());
+        MoochVault.Limits memory l = _lim();
+        l.maxDrawdown = loss + 1; // one unit more than the loss: not reached
+        _setLim(l);
+        _mirrored(_buy(1e15, 1e15));
+        assertFalse(_controls().drawdownTripped);
+        l.maxDrawdown = loss; // exactly the loss: reached
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(1e15, 1e15))), uint256(MoochVault.SkipReason.DrawdownTripped));
+    }
+
+    function test_b5_drawdownLatchStaysSetEvenIfTheLimitIsLaterRaised() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxDrawdown = 1e15;
+        _setLim(l);
+        _roundTripLoss();
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.DrawdownTripped));
+        l.maxDrawdown = 100e18; // the condition no longer holds, but only resumeBuys clears the latch
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.DrawdownTripped));
+        _resume();
+        _mirrored(_buy(1e17, 1e17));
+    }
+
+    function test_b5_gas_buyWithEveryControlEnabled() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 100e18;
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 100e18;
+        l.failureStreakThreshold = 3;
+        l.minBuySize = 1e12;
+        l.maxDrawdown = 50e18;
+        _setLim(l);
+        vm.warp(5000);
+        vm.prank(proxy);
+        uint256 g = gasleft();
+        vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e17, 1e17, PROV);
+        emit log_named_uint("first BUY gas, every control on", g - gasleft());
+        vm.prank(proxy);
+        g = gasleft();
+        vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e17, 1e17, PROV);
+        emit log_named_uint("steady BUY gas, every control on", g - gasleft());
+    }
+
+    function test_b5_guardTripsNeverTouchTheStreakOrTheBreaker() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 2;
+        _setLim(l);
+        for (uint256 i = 0; i < 5; i++) {
+            assertEq(uint256(_skipped(_guardBuy())), uint256(MoochVault.SkipReason.GuardTripped));
+        }
+        assertEq(_controls().failureStreak, 0);
+        assertFalse(_controls().breakerTripped);
+        _mirrored(_buy(1e17, 1e17)); // buys still run
+    }
+
+    function test_b5_guardTripLeavesAHardFailureStreakAsItWas() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 3;
+        _setLim(l);
+        _failingBuy();
+        _failingBuy();
+        _guardBuy(); // neither grows nor resets the streak
+        assertEq(_controls().failureStreak, 2);
+        assertFalse(_controls().breakerTripped);
+        _failingBuy(); // the third hard failure still trips it
+        assertTrue(_controls().breakerTripped);
     }
 }

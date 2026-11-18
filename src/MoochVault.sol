@@ -69,6 +69,18 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      `costBasis * executedInput / inventoryBefore` (average cost) and adds `baseReceived - costReleased` to realized PnL.
 ///      Owner withdrawals that shrink inventory release cost basis in the same proportion without touching PnL.
 ///
+/// @dev Buy controls (buys only)
+///      Every control below gates BUYS and nothing else. Exits are never gated, clipped, paused or halted by any of them,
+///      because exiting reduces risk. They sit after the leader-position update, so the leader position keeps advancing on
+///      every attributable fill whether or not a buy is gated. For every per-base limit, 0 means disabled.
+///      - Continuous clips reduce the size of a buy: the per-trade cap, the vault's balance, the exposure room
+///        (`maxOpenExposure - totalCostBasis`) and the rolling-window room (`rollingWindowBuyCap - windowSpent`). The buy
+///        spends the minimum of these and the leader's own notional. A result of zero, or below `minBuySize`, is skipped.
+///      - Latching circuit breakers halt buys until the owner calls `resumeBuys`: the failure-streak breaker (consecutive
+///        buy executions that failed hard, meaning the swap reverted; a minimum-out guard trip does not count) and the drawdown halt (cumulative realized loss since the last
+///        resume, `realizedPnl - drawdownBaseline <= -maxDrawdown`).
+///      A latch stays set until `resumeBuys`, even if its limit is later set to 0; changing a limit never resumes buys.
+///
 /// @dev Fan-out. One vault is bound to one watcher and one leader. Serving many followers from one watcher is deferred;
 ///      when added it will use direct callbacks from the watcher to a registry of vaults, each deployed in full. It will
 ///      never use minimal-proxy clones, because the callback sender is a Solidity immutable that every clone would share.
@@ -82,8 +94,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @notice Upper bound the owner can set for any slippage tolerance (10%).
     uint16 public constant MAX_SLIPPAGE_BPS = 1_000;
 
-    /// @dev Append only: existing values never change. The last four are reserved for the risk controls that store their
-    ///      parameters in `Limits` today and are enforced in a later step; nothing emits them yet.
+    /// @dev Append only: existing values never change. `TokenCapExceeded` is still reserved (the per-token cap is stored but
+    ///      not enforced yet); the others are emitted by the buy controls described in the contract notes.
     enum SkipReason {
         Duplicate, // this leader transaction was already handled
         Disabled, // the owner has switched mirroring off
@@ -96,10 +108,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         ZeroSize, // the computed trade rounds to nothing
         GuardTripped, // the swap would have returned less than the minimum output
         SwapFailed, // the swap reverted for another reason (for example no liquidity)
-        ExposureExceeded, // reserved: max open exposure per base
+        ExposureExceeded, // a buy is clipped to zero (or below `minBuySize`) because the base is at its max open exposure
         TokenCapExceeded, // reserved: per-token cap
-        WindowCapExceeded, // reserved: rolling-window buy cap
-        BreakerTripped // reserved: failure-streak breaker or realized-drawdown stop
+        WindowCapExceeded, // a buy is clipped to zero (or below `minBuySize`) because the rolling window is spent
+        BreakerTripped, // the failure-streak breaker is latched: buys are halted until `resumeBuys`
+        BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
+        DrawdownTripped // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
     }
 
     /// @notice A base asset: its local address and decimals. Keyed in `bases` by the origin-chain address.
@@ -122,20 +136,49 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         bool active;
     }
 
-    /// @notice All limits for one base asset. Amounts are in that base asset's units. Stored per base.
-    /// @dev ENFORCED today: `perTradeCap` (buys) and `maxSlippageBps`.
-    ///      STORED ONLY, ENFORCED IN THE NEXT STEP: `perTokenCap`, `perTokenMaxSlippageBps`, `maxOpenExposure`,
-    ///      `rollingWindow` and `rollingWindowBuyCap`. The per-token fields are defaults for every token; per-token
-    ///      overrides, if needed, will reuse this struct in a mapping. Limits apply to buys only: exits are never limited.
+    /// @notice All limits for one base asset. Amounts are in that base asset's units. Stored per base. Limits apply to buys
+    ///         only: exits are never limited. A value of 0 disables any limit except `perTradeCap` and `maxSlippageBps`.
+    /// @dev ENFORCED: `perTradeCap`, `maxSlippageBps`, `maxOpenExposure`, `rollingWindow` with `rollingWindowBuyCap` (the
+    ///      rolling-window buy cap: both must be set or both zero), `minBuySize`, `failureStreakThreshold`, `maxDrawdown`.
+    ///      STORED ONLY, NOT ENFORCED YET: `perTokenCap` and `perTokenMaxSlippageBps` (defaults for every token; per-token
+    ///      overrides, if needed, will reuse this struct in a mapping).
     struct Limits {
-        // Packed into one storage slot, so the two fields the callback reads cost two loads in total.
+        // The four small fields share one storage slot, so reading any of them costs one load in total.
         uint16 maxSlippageBps; // tolerance versus the leader's fill price (enforced)
-        uint16 perTokenMaxSlippageBps; // tighter tolerance for tokens, 0 = use maxSlippageBps (next step)
-        uint32 rollingWindow; // seconds (next step)
-        uint256 perTradeCap; // max base spent by one mirrored buy (enforced)
-        uint256 perTokenCap; // max base deployed into any one token (next step)
-        uint256 maxOpenExposure; // max base deployed across all open mirrored positions (next step)
-        uint256 rollingWindowBuyCap; // max base bought within the rolling window (next step)
+        uint16 perTokenMaxSlippageBps; // tighter tolerance for tokens, 0 = use maxSlippageBps (stored only)
+        uint32 rollingWindow; // window length in seconds; 0 disables the rolling-window cap (enforced)
+        uint16 failureStreakThreshold; // consecutive hard swap failures that latch the breaker; 0 disables (enforced)
+        uint256 perTradeCap; // max base spent by one mirrored buy; must be non-zero (enforced)
+        uint256 perTokenCap; // max base deployed into any one token (stored only)
+        uint256 maxOpenExposure; // ceiling on deployed capital (total cost basis) for this base; 0 disables (enforced)
+        uint256 rollingWindowBuyCap; // max base bought per window; 0 disables (enforced)
+        uint256 minBuySize; // a buy clipped below this is skipped instead of dust-bought; 0 disables (enforced)
+        uint256 maxDrawdown; // tolerable cumulative realized loss since the last resume; 0 disables (enforced)
+    }
+
+    /// @dev Per-base state of the buy controls, keyed by the LOCAL base like the accounting it reads. Current exposure and
+    ///      realized PnL are not copied here: they are `totalCostBasis` and `realizedPnl`.
+    struct BuyControl {
+        uint64 windowStart; // start of the current tumbling window (timestamp)
+        uint16 failureStreak; // consecutive hard swap failures, saturating
+        bool breakerTripped; // latch: set when `failureStreak` reaches the threshold
+        bool drawdownTripped; // latch: set when the drawdown halt fires
+        uint256 windowSpent; // base spent by successful buys in the current window
+        int256 drawdownBaseline; // realized PnL at the last resume (0 initially)
+    }
+
+    /// @notice A read-only snapshot of one base's buy controls. `type(uint256).max` means "unlimited" (the limit is off).
+    struct BuyControls {
+        uint256 currentExposure; // total cost basis
+        uint256 exposureRoom; // what a buy may still add before the max open exposure
+        int256 realizedPnl; // cumulative realized PnL
+        int256 realizedSinceResume; // realized PnL minus the drawdown baseline
+        uint16 failureStreak;
+        bool breakerTripped;
+        bool drawdownTripped;
+        uint64 windowStart;
+        uint256 windowSpent; // 0 once the current window has elapsed
+        uint256 windowRemaining; // what may still be bought before the window cap
     }
 
     error NotOwner();
@@ -171,6 +214,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     event Realized(
         bytes32 indexed leaderTx, address indexed token, address base, uint256 costReleased, int256 realizedPnl
     );
+    /// @notice The failure-streak breaker latched: `failureStreak` consecutive buy swaps failed hard.
+    event BuyBreakerTripped(address indexed base, uint16 failureStreak, uint16 threshold);
+    /// @notice The drawdown halt latched: realized loss since the last resume reached `maxDrawdown`.
+    event DrawdownHaltTripped(address indexed base, int256 realizedPnl, int256 baseline, uint256 maxDrawdown);
+    /// @notice The owner resumed buys for `base`: latches cleared, streak reset, drawdown baseline rebased.
+    event BuysResumed(address indexed base, int256 newBaseline);
     event BaseConfigured(address indexed remote, address indexed local, uint8 decimals);
     event BaseRemoved(address indexed remote);
     event TokenConfigured(
@@ -208,6 +257,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @notice Cumulative realized profit and loss from mirrored sells, per local base, in base units. Signed.
     mapping(address localBase => int256) public realizedPnl;
 
+    /// @dev Per local base state of the buy controls. `internal` so a test harness can force latch states.
+    mapping(address localBase => BuyControl) internal _control;
+
     address[] private _baseRemotes; // every base ever configured, for iteration
     mapping(address local => bool) private _isLocalBase;
     mapping(address local => bool) private _isLocalToken;
@@ -228,13 +280,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 leaderPosBefore; // the leader's tracked position in the token, before this fill was applied
     }
 
-    /// @dev The resolved route for a fill: which base, which token, which pool, and the limits that apply.
+    /// @dev The resolved route for a fill: which base, which token, which pool, and the slippage tolerance. Buy-only limits
+    ///      are read from `limits[remoteBase]` by the buy path alone, so a sell never pays for them.
     struct Route {
+        address remoteBase;
         address localBase;
         address localToken;
         uint24 fee;
         int24 tickSpacing;
-        uint256 perTradeCap;
         uint16 maxSlippageBps;
     }
 
@@ -342,6 +395,44 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         _setLimits(remoteBase, limits_);
     }
 
+    /// @notice Resume buys for a base after the breaker or the drawdown halt latched: clears both latches, resets the failure
+    ///         streak and rebases the drawdown baseline to the current realized PnL so the next buy does not re-trip at once.
+    ///         `remoteBase` is the base's origin-chain address, as in `setLimits`. Changing a limit never resumes buys.
+    function resumeBuys(address remoteBase) external onlyOwner {
+        address localBase = bases[remoteBase].local;
+        if (localBase == address(0)) revert UnknownBase();
+        BuyControl storage c = _control[localBase];
+        c.breakerTripped = false;
+        c.drawdownTripped = false;
+        c.failureStreak = 0;
+        c.drawdownBaseline = realizedPnl[localBase];
+        emit BuysResumed(localBase, c.drawdownBaseline);
+    }
+
+    /// @notice Snapshot of a base's buy controls, for observability. `remoteBase` is the base's origin-chain address.
+    function buyControls(address remoteBase) external view returns (BuyControls memory v) {
+        address localBase = bases[remoteBase].local;
+        BuyControl storage c = _control[localBase];
+        Limits storage lim = limits[remoteBase];
+        v.currentExposure = totalCostBasis[localBase];
+        uint256 maxExposure = lim.maxOpenExposure;
+        v.exposureRoom = maxExposure == 0
+            ? type(uint256).max
+            : (maxExposure > v.currentExposure ? maxExposure - v.currentExposure : 0);
+        v.realizedPnl = realizedPnl[localBase];
+        v.realizedSinceResume = v.realizedPnl - c.drawdownBaseline;
+        v.failureStreak = c.failureStreak;
+        v.breakerTripped = c.breakerTripped;
+        v.drawdownTripped = c.drawdownTripped;
+        v.windowStart = c.windowStart;
+        v.windowRemaining = type(uint256).max;
+        if (lim.rollingWindow != 0 && lim.rollingWindowBuyCap != 0) {
+            // a window that has elapsed is empty, whether or not a buy has restarted it yet
+            v.windowSpent = block.timestamp - c.windowStart >= lim.rollingWindow ? 0 : c.windowSpent;
+            v.windowRemaining = lim.rollingWindowBuyCap > v.windowSpent ? lim.rollingWindowBuyCap - v.windowSpent : 0;
+        }
+    }
+
     function setEnabled(bool enabled_) external onlyOwner {
         enabled = enabled_;
         emit EnabledChanged(enabled_);
@@ -444,37 +535,132 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.UnsupportedToken);
             return;
         }
-        Limits memory lim = limits[remoteBase];
-        Route memory r =
-            Route(bases[remoteBase].local, t.local, p.fee, p.tickSpacing, lim.perTradeCap, lim.maxSlippageBps);
+        Route memory r = Route(
+            remoteBase, bases[remoteBase].local, t.local, p.fee, p.tickSpacing, limits[remoteBase].maxSlippageBps
+        );
 
         if (soldIsBase) _mirrorBuy(f, r);
         else _mirrorSell(f, r);
     }
 
-    /// @dev The leader sold a base asset for a token. Spend base, clipped to the cap and to the vault's balance.
+    /// @dev The leader sold a base asset for a token. The buy path, in this exact order:
+    ///      1. Latching gates, checked first and skipping the buy without touching the swap: the failure-streak breaker is
+    ///         latched; the drawdown halt is latched; or the drawdown condition holds now (then the latch is set, the trip
+    ///         event emitted, and the buy skipped). A gated buy is not an execution failure and leaves the streak alone.
+    ///      2. Size: `spend` is the minimum of the leader's own notional, the vault's balance, the exposure room, the
+    ///         rolling-window room (after the tumbling reset) and the per-trade cap.
+    ///      3. A zero `spend`, or one below `minBuySize`, is skipped with the reason of the tightest binding limit.
+    ///      4. Otherwise the swap runs. On success the executed input is added to the window spend and the failure streak
+    ///         resets; on a hard swap failure the streak grows and may latch the breaker; a guard trip is skipped and leaves
+    ///         the streak unchanged. Nothing is spent on a failure, so no accounting or window spend changes then.
+    ///
+    ///      Reported reason when a buy is skipped for size. A limit binds if it is strictly below every limit before it, so
+    ///      the tightest wins and a tie goes to the earlier one. The order is (1) balance, `InsufficientFunds`; (2) exposure
+    ///      room, `ExposureExceeded`; (3) window room, `WindowCapExceeded`; (4) the per-trade cap, which has no reason of its
+    ///      own and reports `BelowMinBuy`. If nothing binds (the leader's own notional is below `minBuySize`) the reason is
+    ///      `BelowMinBuy` too. The order puts what is structural and long lived before what is transient or a configuration
+    ///      choice.
+    ///
+    ///      Rolling window: a TUMBLING window. When the window has elapsed it restarts at the next buy attempt that reaches
+    ///      sizing. It is O(1) and so cheap enough for the callback gas budget, but a buyer can spend a full cap just before
+    ///      a boundary and another just after, so up to two windows of volume can land close together. That is the accepted
+    ///      trade-off.
     function _mirrorBuy(Fill memory f, Route memory r) private {
-        uint256 spend = f.amountSold; // the leader's notional, in base asset units
-        bool clipped;
-        if (spend > r.perTradeCap) {
-            spend = r.perTradeCap;
-            clipped = true;
-        }
-        uint256 bal = IERC20Min(r.localBase).balanceOf(address(this));
-        if (bal == 0) {
-            _skip(f, SkipReason.InsufficientFunds);
+        Limits storage lim = limits[r.remoteBase];
+        BuyControl storage c = _control[r.localBase];
+
+        // 1. latching gates
+        if (c.breakerTripped) {
+            _skip(f, SkipReason.BreakerTripped);
             return;
         }
-        if (spend > bal) {
-            spend = bal;
-            clipped = true;
+        if (c.drawdownTripped) {
+            _skip(f, SkipReason.DrawdownTripped);
+            return;
+        }
+        uint256 maxDrawdown = lim.maxDrawdown;
+        if (maxDrawdown != 0) {
+            int256 pnl = realizedPnl[r.localBase];
+            // cumulative realized loss since the last resume, not a peak-to-trough drawdown
+            if (pnl - c.drawdownBaseline <= -SafeCast.toInt256(maxDrawdown)) {
+                c.drawdownTripped = true;
+                emit DrawdownHaltTripped(r.localBase, pnl, c.drawdownBaseline, maxDrawdown);
+                _skip(f, SkipReason.DrawdownTripped);
+                return;
+            }
+        }
+
+        // 2. size
+        uint256 windowSpent;
+        bool windowOn = lim.rollingWindow != 0 && lim.rollingWindowBuyCap != 0;
+        if (windowOn) {
+            if (block.timestamp - c.windowStart >= lim.rollingWindow) {
+                c.windowStart = uint64(block.timestamp); // a timestamp does not reach 2^64
+                c.windowSpent = 0;
+            }
+            windowSpent = c.windowSpent;
+        }
+        uint256 spend = f.amountSold; // the leader's notional, in base asset units
+        SkipReason binding = SkipReason.BelowMinBuy;
+        uint256 room = IERC20Min(r.localBase).balanceOf(address(this));
+        if (room < spend) {
+            spend = room;
+            binding = SkipReason.InsufficientFunds;
+        }
+        uint256 limit = lim.maxOpenExposure;
+        if (limit != 0) {
+            uint256 deployed = totalCostBasis[r.localBase];
+            room = limit > deployed ? limit - deployed : 0;
+            if (room < spend) {
+                spend = room;
+                binding = SkipReason.ExposureExceeded;
+            }
+        }
+        if (windowOn) {
+            limit = lim.rollingWindowBuyCap;
+            room = limit > windowSpent ? limit - windowSpent : 0;
+            if (room < spend) {
+                spend = room;
+                binding = SkipReason.WindowCapExceeded;
+            }
+        }
+        room = lim.perTradeCap;
+        if (room < spend) {
+            spend = room;
+            binding = SkipReason.BelowMinBuy;
+        }
+        bool clipped = spend < f.amountSold;
+
+        // 3. dust and zero
+        uint256 minBuy = lim.minBuySize;
+        if (spend == 0 || (minBuy != 0 && spend < minBuy)) {
+            _skip(f, binding);
+            return;
         }
         uint256 minOut = _minOut(spend, f.amountBought, f.amountSold, r.maxSlippageBps);
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
             return;
         }
-        _execute(f, r, true, spend, minOut, clipped, 0);
+
+        // 4. execute
+        (bool ok, uint256 spent, bool guardTripped) = _execute(f, r, true, spend, minOut, clipped, 0);
+        if (ok) {
+            if (windowOn) c.windowSpent += spent; // only a successful buy counts, and only what actually left the vault
+            if (c.failureStreak != 0) c.failureStreak = 0;
+        } else if (!guardTripped) {
+            // Only a hard swap failure counts. A guard trip is the vault refusing a price worse than the leader's by more
+            // than the tolerance, which is routine cross-chain price divergence: it is reported as a skip and leaves the
+            // streak alone, neither growing nor resetting it.
+            uint16 streak = c.failureStreak;
+            if (streak < type(uint16).max) streak++;
+            c.failureStreak = streak;
+            uint16 threshold = lim.failureStreakThreshold;
+            if (threshold != 0 && streak >= threshold) {
+                c.breakerTripped = true;
+                emit BuyBreakerTripped(r.localBase, streak, threshold);
+            }
+        }
     }
 
     /// @dev The leader sold a token for a base asset. The exit is proportional: with `leaderPosBefore` the leader's tracked
@@ -536,6 +722,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     }
 
     /// @param invBefore The inventory held before a sell (unused for buys); the average-cost release is taken over it.
+    /// @return ok Whether the swap executed.
+    /// @return spent The input that actually left the vault (0 when it failed).
+    /// @return guardTripped True when the minimum-out guard refused the swap, as opposed to a hard swap failure.
     function _execute(
         Fill memory f,
         Route memory r,
@@ -544,11 +733,13 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 minOut,
         bool clipped,
         uint256 invBefore
-    ) private {
+    ) private returns (bool ok, uint256 spent, bool guardTripped) {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
         try this.executeSwap(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (
-            uint256 out, uint256 spent
+            uint256 out, uint256 used
         ) {
+            ok = true;
+            spent = used;
             // `spent` is what actually left the vault, which can be less than `amountIn` if the pool filled only part of it.
             if (isBuy) {
                 inventory[r.localBase][r.localToken] += out;
@@ -559,8 +750,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             }
             emit Mirrored(f.leaderTx, isBuy, r.localToken, r.localBase, spent, out, clipped, f.provenance);
         } catch (bytes memory reason) {
-            bool guard = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
-            _skip(f, guard ? SkipReason.GuardTripped : SkipReason.SwapFailed);
+            guardTripped = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
+            _skip(f, guardTripped ? SkipReason.GuardTripped : SkipReason.SwapFailed);
         }
     }
 
@@ -649,6 +840,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (l.perTradeCap == 0 || l.maxSlippageBps > MAX_SLIPPAGE_BPS || l.perTokenMaxSlippageBps > MAX_SLIPPAGE_BPS) {
             revert InvalidLimits();
         }
+        // the window needs both a length and a cap, or neither: one without the other would silently do nothing
+        if ((l.rollingWindow == 0) != (l.rollingWindowBuyCap == 0)) revert InvalidLimits();
+        // a floor above the cap would skip every buy
+        if (l.minBuySize > l.perTradeCap) revert InvalidLimits();
         limits[remoteBase] = l;
         emit LimitsUpdated(remoteBase, l);
     }
