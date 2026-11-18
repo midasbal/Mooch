@@ -101,6 +101,16 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     using StateLibrary for IPoolManager;
 
     uint16 public constant BPS = 10_000;
+    /// @dev Gas kept back from the swap so the mirror can always finish its bookkeeping and emit its event. The work after
+    ///      the swap is a handful of storage writes (inventory, cost basis, total cost basis, realized PnL or window spend
+    ///      and failure streak, each up to a fresh 22k) and one or two events: measured at no more than about 150k in the
+    ///      worst case (the first ever sell, with every slot fresh). 200k leaves a third on top. It is also far above 1/64
+    ///      of any realistic callback gas (a 650k request forwards 520k, whose 1/64 is about 8k), so the cap, not the 63/64
+    ///      rule, decides how much the swap gets.
+    uint256 internal constant SWAP_GAS_RESERVE = 200_000;
+    /// @dev Below this much gas for the swap itself a swap cannot be attempted usefully (the cheapest real swaps need over
+    ///      100k), so the mirror reports a capacity skip instead of calling.
+    uint256 internal constant MIN_SWAP_GAS = 50_000;
     /// @dev Fixed-point scale for the exit fraction.
     uint256 internal constant WAD = 1e18;
     /// @notice Upper bound the owner can set for any slippage tolerance (10%).
@@ -125,7 +135,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         WindowCapExceeded, // a buy is clipped to zero (or below `minBuySize`) because the rolling window is spent
         BreakerTripped, // the failure-streak breaker is latched: buys are halted until `resumeBuys`
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
-        DrawdownTripped // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
+        DrawdownTripped, // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
+        CapacityExceeded // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
     }
 
     /// @notice A base asset: its local address and decimals. Keyed in `bases` by the origin-chain address.
@@ -669,14 +680,15 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         }
 
         // 4. execute
-        (bool ok, uint256 spent, bool guardTripped) = _execute(f, r, true, spend, minOut, clipped, 0);
+        (bool ok, uint256 spent, bool guardTripped, bool capacitySkip) = _execute(f, r, true, spend, minOut, clipped, 0);
         if (ok) {
             if (windowOn) c.windowSpent += spent; // only a successful buy counts, and only what actually left the vault
             if (c.failureStreak != 0) c.failureStreak = 0;
-        } else if (!guardTripped) {
+        } else if (!guardTripped && !capacitySkip) {
             // Only a hard swap failure counts. A guard trip is the vault refusing a price worse than the leader's by more
             // than the tolerance, which is routine cross-chain price divergence: it is reported as a skip and leaves the
-            // streak alone, neither growing nor resetting it.
+            // streak alone, neither growing nor resetting it. A capacity skip (the swap ran out of its gas allowance, a
+            // heavy token) is a sizing problem with one token, not a malfunction, and also leaves the streak alone.
             uint16 streak = c.failureStreak;
             if (streak < type(uint16).max) streak++;
             c.failureStreak = streak;
@@ -791,9 +803,23 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 minOut,
         bool clipped,
         uint256 invBefore
-    ) private returns (bool ok, uint256 spent, bool guardTripped) {
+    ) private returns (bool ok, uint256 spent, bool guardTripped, bool capacitySkip) {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
-        try this.executeSwap(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (
+        // Gas capping. The swap gets everything except `SWAP_GAS_RESERVE`, which stays with this function so that, whatever
+        // the swap does (including running out of gas), the bookkeeping and the event below always complete and nothing is
+        // left half written. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
+        // would exceed it, so `cap` is always the gas the swap really receives, and the reserve always exceeds the 1/64
+        // that would otherwise bind unless the caller supplied more than 12.8M gas (then 1/64 itself exceeds the reserve).
+        uint256 gasBefore = gasleft();
+        if (gasBefore < SWAP_GAS_RESERVE + MIN_SWAP_GAS) {
+            // The callback was provisioned with too little gas to run a swap and still finish: report, do not attempt.
+            _skip(f, SkipReason.CapacityExceeded);
+            return (false, 0, false, true);
+        }
+        uint256 cap = gasBefore - SWAP_GAS_RESERVE;
+        uint256 maxForward = gasBefore - gasBefore / 64;
+        if (cap > maxForward) cap = maxForward;
+        try this.executeSwap{gas: cap}(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (
             uint256 out, uint256 used
         ) {
             ok = true;
@@ -809,7 +835,22 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             emit Mirrored(f.leaderTx, isBuy, r.localToken, r.localBase, spent, out, clipped, f.provenance);
         } catch (bytes memory reason) {
             guardTripped = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
-            _skip(f, guardTripped ? SkipReason.GuardTripped : SkipReason.SwapFailed);
+            if (guardTripped) {
+                _skip(f, SkipReason.GuardTripped);
+                return (false, 0, true, false);
+            }
+            // A failure that consumed most of the gas it was given is the swap running out of gas, not a malfunction. It
+            // cannot be told apart by the revert data: a plain out of gas inside the swap often surfaces as an empty or
+            // wrapped error from an outer frame, which then returns the 1/64 it kept at each call level to us. With
+            // roughly eight nested frames between this call and a token's transfer, an exhausted swap hands back about
+            // 12% of the cap, so the line is drawn at 75% consumed: far above what a genuine early revert (a frozen
+            // token, no liquidity) uses, and well below an exhausted swap.
+            uint256 used = gasBefore - gasleft();
+            if (used * 4 >= cap * 3) {
+                _skip(f, SkipReason.CapacityExceeded);
+                return (false, 0, false, true);
+            }
+            _skip(f, SkipReason.SwapFailed);
         }
     }
 

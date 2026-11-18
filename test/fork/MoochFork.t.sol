@@ -427,7 +427,7 @@ contract MoochForkTest is Test, MoochDeploy {
         assertLt(g + 100_000, 650_000 - 130_000);
     }
 
-    function test_F4_aHeavyTokenBlowsThroughTheCallbackGas() public {
+    function test_F4_aHeavyTokenIsACapacitySkipNotABreakerFailure() public {
         // MEME is a compliance and vote-checkpoint token: its transfer costs about 600k gas inside the PoolManager's take.
         tok = MEME;
         poolFee = 3000;
@@ -437,12 +437,25 @@ contract MoochForkTest is Test, MoochDeploy {
         Relayed memory buy = _relayToWatcher(_leaderSwapOnBase(router, true, 0.005 ether));
         assertEq(buy.requests, 1);
         // the gas the vault really receives from the proxy at the watcher's 650k request: 650k less the 130k withheld
+        vm.recordLogs();
         (bool ok, uint256 g) = _deliverToVault(buy.cb.payload, buy.cb.gasLimit - 130_000);
-        assertTrue(ok, "mirror itself does not revert: the swap failure is caught and reported");
-        console2.log("gas used when the swap ran out of gas", g);
+        assertTrue(ok, "mirror itself does not revert: the swap's out of gas is caught and reported");
+        console2.log("gas used when the swap ran out of its allowance", g);
         assertEq(vault.inventory(BASE_WETH, tok), 0, "nothing was bought");
+        Vm.Log[] memory vl = vm.getRecordedLogs();
+        bool capacity;
+        for (uint256 i = 0; i < vl.length; i++) {
+            if (
+                vl[i].emitter == address(vault)
+                    && vl[i].topics[0] == keccak256("Skipped(bytes32,uint8,address,address,uint8)")
+            ) {
+                capacity = uint256(vl[i].topics[2]) == uint256(MoochVault.SkipReason.CapacityExceeded);
+            }
+        }
+        assertTrue(capacity, "reported as a capacity skip, on the real PoolManager and the real heavy token");
         MoochVault.BuyControls memory c = vault.buyControls(BASE_WETH);
-        assertEq(c.failureStreak, 1, "an out-of-gas swap counts as a HARD failure toward the breaker");
+        assertEq(c.failureStreak, 0, "an out-of-gas swap no longer counts toward the breaker");
+        assertFalse(c.breakerTripped);
         // with unlimited gas the same buy needs more than the proxy would ever forward
         vm.selectFork(baseFork);
         Relayed memory buy2 = _relayToWatcher(_leaderSwapOnBase(router, true, 0.004 ether));

@@ -14,6 +14,7 @@ import {MoochVault} from "../src/MoochVault.sol";
 import {V4Swapper} from "../src/libs/V4Swapper.sol";
 import {PROVENANCE_DIRECT} from "../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
+import {GasHogERC20} from "./utils/GasHogERC20.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
 import {V4Fixture} from "./utils/V4Fixture.sol";
 
@@ -2236,5 +2237,136 @@ contract MoochVaultTest is V4Fixture {
         vault.configureToken(rTok, address(tok), 6, rUsdc, 3000, 60); // rTok is already configured with 18
         vault.configureToken(rTok, address(tok), 18, rUsdc, 3000, 60);
         vm.stopPrank();
+    }
+
+    // ------------------------------------------------------------------ build 12: out-of-gas is a capacity skip
+
+    /// @dev Deliver a mirror callback with a fixed gas allowance, as the callback proxy does, and return the outcome events.
+    function _mirrorWithGas(
+        bytes32 txh,
+        address sold,
+        address bought,
+        uint256 amtSold,
+        uint256 amtBought,
+        uint256 gasLimit
+    ) internal returns (Vm.Log[] memory mine, bool ok) {
+        vm.recordLogs();
+        vm.prank(proxy);
+        (ok,) = address(vault).call{gas: gasLimit}(
+            abi.encodeCall(vault.mirror, (watcher, txh, leader, sold, bought, amtSold, amtBought, PROV))
+        );
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        uint256 n;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (_isOutcome(all[i])) n++;
+        }
+        mine = new Vm.Log[](n);
+        n = 0;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (_isOutcome(all[i])) mine[n++] = all[i];
+        }
+    }
+
+    /// @dev A token whose transfer burns 400k gas, with a real pool against the base, allowlisted.
+    function _hogToken() internal returns (GasHogERC20 hog, address rHog) {
+        hog = new GasHogERC20("HOG", "HOG", 18, 400_000);
+        rHog = makeAddr("rHog");
+        _fund(hog, lp, address(router), 1e30);
+        _seed(pm, router, _key(address(weth), address(hog), 3000, 60), lp, 1e24, 0);
+        vm.prank(owner);
+        vault.configureToken(rHog, address(hog), 18, rWeth, 3000, 60);
+    }
+
+    uint256 internal constant CALLBACK_GAS = 520_000; // 650k requested less the 130k the proxy withholds
+
+    function test_capacity_aSwapThatRunsOutOfGasIsACapacitySkipAndNeverFeedsTheBreaker() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 2;
+        _setLim(l);
+        (GasHogERC20 hog, address rHog) = _hogToken();
+        uint256 wethBefore = weth.balanceOf(address(vault));
+        for (uint256 i = 0; i < 5; i++) {
+            (Vm.Log[] memory ev, bool ok) = _mirrorWithGas(_tx(), rWeth, rHog, 1e17, 1e17, CALLBACK_GAS);
+            assertTrue(ok, "the mirror itself never runs out of gas");
+            assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.CapacityExceeded));
+        }
+        assertEq(_controls().failureStreak, 0, "capacity skips do not count");
+        assertFalse(_controls().breakerTripped, "five of them with a threshold of two: still not latched");
+        assertEq(weth.balanceOf(address(vault)), wethBefore, "nothing was spent");
+        assertEq(vault.inventory(address(weth), address(hog)), 0);
+        assertEq(_total(), 0);
+        // every other token on the base still works
+        _mirrored(_buy(1e17, 1e17));
+    }
+
+    function test_capacity_theMirrorFinishesItsBookkeepingWhenTheSwapRunsOutOfGas() public {
+        (, address rHog) = _hogToken();
+        bytes32 txh = _tx();
+        (Vm.Log[] memory ev, bool ok) = _mirrorWithGas(txh, rWeth, rHog, 1e17, 1e17, CALLBACK_GAS);
+        assertTrue(ok);
+        assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.CapacityExceeded), "the event was emitted");
+        assertTrue(vault.processed(txh), "the leader transaction is marked handled");
+        assertEq(vault.leaderPosition(rHog), 1e17, "the leader position still advanced");
+        assertEq(_controls().windowSpent, 0, "no window spend");
+        assertEq(_total(), 0, "no cost basis");
+        // a replay is a duplicate, not a second attempt
+        (Vm.Log[] memory again,) = _mirrorWithGas(txh, rWeth, rHog, 1e17, 1e17, CALLBACK_GAS);
+        assertEq(uint256(_skipped(again)), uint256(MoochVault.SkipReason.Duplicate));
+    }
+
+    function test_capacity_aCallbackWithTooLittleGasIsReportedNotAttempted() public {
+        // 250k leaves under 50k for the swap after the reserve and the checks: the vault reports instead of calling
+        (Vm.Log[] memory ev, bool ok) = _mirrorWithGas(_tx(), rWeth, rTok, 1e17, 1e17, 250_000);
+        assertTrue(ok);
+        assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.CapacityExceeded));
+        assertEq(_controls().failureStreak, 0);
+        assertEq(_inv(), 0);
+    }
+
+    function test_capacity_aGenuineRevertUnderTheSameGasCapStillCountsAndLatches() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 2;
+        _setLim(l);
+        vm.mockCallRevert(address(weth), abi.encodeWithSelector(weth.transfer.selector), "frozen");
+        for (uint256 i = 0; i < 2; i++) {
+            (Vm.Log[] memory ev,) = _mirrorWithGas(_tx(), rWeth, rTok, 1e17, 1e17, CALLBACK_GAS);
+            assertEq(
+                uint256(_skipped(ev)), uint256(MoochVault.SkipReason.SwapFailed), "an early revert is not capacity"
+            );
+        }
+        vm.clearMockedCalls();
+        assertEq(_controls().failureStreak, 2);
+        assertTrue(_controls().breakerTripped, "latched at the threshold, as before");
+    }
+
+    function test_capacity_anOrdinaryBuyIsUnaffectedAndFitsTheDeliverableGas() public {
+        uint256 g = gasleft();
+        (Vm.Log[] memory ev, bool ok) = _mirrorWithGas(_tx(), rWeth, rTok, 1e17, 1e17, CALLBACK_GAS);
+        g = g - gasleft();
+        assertTrue(ok);
+        (, uint256 spent,,) = _mirrored(ev);
+        assertEq(spent, 1e17);
+        assertLt(
+            g, 400_000, "comparable to the uncapped first buy (this figure includes the log recording of the helper)"
+        );
+        // and an exit under the same allowance
+        (Vm.Log[] memory ev2,) = _mirrorWithGas(_tx(), rTok, rWeth, 5e16, 5e16, CALLBACK_GAS);
+        _mirrored(ev2);
+    }
+
+    /// @dev The case the reserve exists for. The swap would FINISH if it were handed everything the EVM allows (63/64 of the
+    ///      gas left), but then too little would remain for the bookkeeping, and the whole mirror would run out of gas and
+    ///      revert, losing the report and the leader position. With the cap the swap is stopped first, and the mirror
+    ///      completes.
+    function test_capacity_aSwapThatWouldFinishButStarveTheBookkeepingIsStoppedByTheCap() public {
+        (GasHogERC20 hog, address rHog) = _hogToken();
+        hog.setBurn(250_000);
+        bytes32 txh = _tx();
+        (Vm.Log[] memory ev, bool ok) = _mirrorWithGas(txh, rWeth, rHog, 1e17, 1e17, CALLBACK_GAS);
+        assertTrue(ok, "the mirror completed instead of running out of gas itself");
+        assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.CapacityExceeded));
+        assertTrue(vault.processed(txh));
+        assertEq(vault.leaderPosition(rHog), 1e17);
+        assertEq(vault.inventory(address(weth), address(hog)), 0, "and nothing was half written");
     }
 }
