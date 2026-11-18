@@ -5,6 +5,7 @@ import {Vm} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
+import {TickMath} from "v4-core/libraries/TickMath.sol";
 import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
 import {AbstractCallback} from "reactive-lib-omni/base/AbstractCallback.sol";
 import {AbstractPayer} from "reactive-lib-omni/base/AbstractPayer.sol";
@@ -77,15 +78,15 @@ contract MoochVaultTest is V4Fixture {
     // ------------------------------------------------------------------ helpers
 
     function _limits(uint256 cap, uint16 slippage) internal pure returns (MoochVault.Limits memory) {
-        return MoochVault.Limits(slippage, 0, 0, 0, cap, 0, 0, 0, 0, 0);
+        return MoochVault.Limits(slippage, 0, 0, 0, slippage < 500 ? 500 : slippage, cap, 0, 0, 0, 0, 0);
     }
 
     function _cap() internal view returns (uint256 cap) {
-        (,,,, cap,,,,,) = vault.limits(rWeth);
+        (,,,,, cap,,,,,) = vault.limits(rWeth);
     }
 
     function _slip() internal view returns (uint16 bps) {
-        (bps,,,,,,,,,) = vault.limits(rWeth);
+        (bps,,,,,,,,,,) = vault.limits(rWeth);
     }
 
     function _tx() internal returns (bytes32) {
@@ -457,16 +458,47 @@ contract MoochVaultTest is V4Fixture {
 
     // ------------------------------------------------------------------ price safety
 
-    function test_guard_skipsWhenTheLeadersPriceIsFarFromThePool() public {
-        // The leader claims 1 base bought 2 tokens; this pool gives about 1. Minimum output is far above the pool's.
+    /// @dev A front-run that pushes this pool's price against the buy before the callback lands (a mempool sandwich of the
+    ///      callback). The buy's floor comes from the leader's price, which the attacker cannot move, so the swap misses it
+    ///      and the buy is skipped as a guard trip. It does not touch the failure streak.
+    function test_guard_aSandwichThatMovesThePoolAgainstABuyTripsTheGuardAndNotTheBreaker() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 1;
+        _setLim(l);
         (uint256 w0, uint256 t0, uint256 i0) = (
             weth.balanceOf(address(vault)), tok.balanceOf(address(vault)), vault.inventory(address(weth), address(tok))
         );
+        _frontRun(5e22); // the attacker buys the token first: its price rises about 10% against the vault's buy
         bytes32 txh = _tx();
-        Vm.Log[] memory ev = _mirror(txh, rWeth, rTok, 1e18, 2e18);
+        Vm.Log[] memory ev = _mirror(txh, rWeth, rTok, 1e18, 1e18); // the leader's price is 1 token per base
         assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.GuardTripped));
         _unchanged(w0, t0, i0);
         assertTrue(vault.processed(txh), "a guarded trade is not retried");
+        assertEq(_controls().failureStreak, 0);
+        assertFalse(_controls().breakerTripped);
+    }
+
+    function _frontRun(uint256 baseIn) internal {
+        _fund(weth, trader, address(router), baseIn);
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(kPool, address(weth) < address(tok), baseIn);
+        vm.prank(trader);
+        router.swapPath(h);
+    }
+
+    /// @dev Basis: the leader's market and this one differ. A buy whose local price is somewhat worse than the leader's,
+    ///      within the tolerance, executes; beyond it, it is not followed.
+    function test_basis_aBuyUpToTheToleranceWorseThanTheLeadersExecutesAndBeyondItDoesNot() public {
+        vm.prank(owner);
+        vault.setLimits(rWeth, _limits(CAP, 300)); // the recommended 3% buy tolerance
+        // the leader got 1.01 tokens per base, this pool gives about 0.997: about 1.3% worse, inside 3%
+        (, uint256 spent, uint256 out,) = _mirrored(_mirror(_tx(), rWeth, rTok, 1e18, 1.01e18));
+        assertEq(spent, 1e18);
+        assertGt(out, 0.99e18);
+        // the leader got 2 per base: this pool is about 50% worse, far outside 3%
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rWeth, rTok, 1e18, 2e18))), uint256(MoochVault.SkipReason.GuardTripped)
+        );
     }
 
     function test_minimumOut_isEnforcedAtTheToleranceBoundary() public {
@@ -493,7 +525,7 @@ contract MoochVaultTest is V4Fixture {
     function test_guard_appliesToSellsToo() public {
         _buy(1e18, 1e18);
         uint256 inv = vault.inventory(address(weth), address(tok));
-        Vm.Log[] memory ev = _sell(1e18, 2e18); // the leader got 2 base per token; the pool pays about 1
+        Vm.Log[] memory ev = _guardSell(1e18, 1e18); // the pre-trade read is 4x better than the swap then gives
         assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.GuardTripped));
         assertEq(vault.inventory(address(weth), address(tok)), inv, "a rejected sell leaves inventory alone");
     }
@@ -835,6 +867,7 @@ contract MoochVaultTest is V4Fixture {
             perTokenMaxSlippageBps: 30,
             rollingWindow: 3600,
             failureStreakThreshold: 4,
+            exitSlippageBps: 400,
             perTradeCap: 2e18,
             perTokenCap: 5e17, // stored, not enforced
             maxOpenExposure: 9e18,
@@ -849,6 +882,7 @@ contract MoochVaultTest is V4Fixture {
             uint16 tokenSlip,
             uint32 window,
             uint16 threshold,
+            uint16 exitSlip,
             uint256 cap,
             uint256 tokenCap,
             uint256 exposure,
@@ -860,6 +894,7 @@ contract MoochVaultTest is V4Fixture {
         assertEq(tokenSlip, 30);
         assertEq(window, 3600);
         assertEq(threshold, 4);
+        assertEq(exitSlip, 400);
         assertEq(cap, 2e18);
         assertEq(tokenCap, 5e17);
         assertEq(exposure, 9e18);
@@ -878,12 +913,12 @@ contract MoochVaultTest is V4Fixture {
         vm.expectRevert(MoochVault.UnknownBase.selector);
         vault.setLimits(rOther, _limits(1, 1));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 500, 0, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 0, 1e18, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 0, 1001, 1e18, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 0, 1e18, 0, 0, 0, 0, 0));
-        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 0, 1e18, 0, 0, 0, 0, 0)); // the bounds themselves are allowed
+        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 0, 500, 1e18, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 0, 1000, 1e18, 0, 0, 0, 0, 0)); // the bounds themselves are allowed
         vm.stopPrank();
     }
 
@@ -1160,7 +1195,7 @@ contract MoochVaultTest is V4Fixture {
         (,, uint256 got,) = _mirrored(_buy(1e18, 1e18)); // position 1e18, inventory `got`
         // The leader's entire tracked position is sold at a fill price the pool cannot honour, so the follower's exit trips
         // the guard. The leader position is now zero while the follower still holds its inventory.
-        assertEq(uint256(_skipped(_sell(1e18, 2e18))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(uint256(_skipped(_guardSell(1e18, 1e18))), uint256(MoochVault.SkipReason.GuardTripped));
         assertEq(_pos(), 0);
         assertEq(_inv(), got, "the follower is still holding");
 
@@ -1303,7 +1338,7 @@ contract MoochVaultTest is V4Fixture {
         uint256 cb = _cb();
         uint256 total = _total();
         uint256 inv = _inv();
-        assertEq(uint256(_skipped(_sell(5e17, 1e18))), uint256(MoochVault.SkipReason.GuardTripped)); // fill claimed at 2.0
+        assertEq(uint256(_skipped(_guardSell(5e17, 5e17))), uint256(MoochVault.SkipReason.GuardTripped));
         assertEq(_cb(), cb);
         assertEq(_total(), total);
         assertEq(_inv(), inv);
@@ -1482,7 +1517,7 @@ contract MoochVaultTest is V4Fixture {
     function test_fraction_aSaleOfTheLargestPossibleAmountAgainstATinyPositionIsAFullExitNotARevert() public {
         _mirrored(_buy(1e18, 1e18)); // position 1e18, inventory about 0.997e18
         // reduce the tracked position to exactly 1 without touching inventory (a sale the guard rejects)
-        assertEq(uint256(_skipped(_sell(1e18 - 1, 2 * (1e18 - 1)))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(uint256(_skipped(_guardSell(1e18 - 1, 1e18 - 1))), uint256(MoochVault.SkipReason.GuardTripped));
         assertEq(_pos(), 1);
         uint256 inv = _inv();
         assertGt(inv, 0);
@@ -1498,7 +1533,7 @@ contract MoochVaultTest is V4Fixture {
     ///      same scale: the fraction is exact to the last digit and nothing overflows.
     function test_fraction_isExactAtTheLargestAmountsTheWatcherCanForward() public {
         _mirrored(_buy(1e18, 1e18));
-        // a huge leader buy the pool cannot honour: skipped, but the position is recorded
+        // a huge leader buy the vault does not follow (guard tripped): skipped, but the position is recorded
         assertEq(
             uint256(_skipped(_mirror(_tx(), rWeth, rTok, 1e18, type(uint128).max))),
             uint256(MoochVault.SkipReason.GuardTripped)
@@ -1522,6 +1557,7 @@ contract MoochVaultTest is V4Fixture {
             l.perTokenMaxSlippageBps,
             l.rollingWindow,
             l.failureStreakThreshold,
+            l.exitSlippageBps,
             l.perTradeCap,
             l.perTokenCap,
             l.maxOpenExposure,
@@ -1552,9 +1588,22 @@ contract MoochVaultTest is V4Fixture {
         vm.clearMockedCalls();
     }
 
-    /// @dev A guard trip: the leader's fill price is far better than the pool's, so the minimum-out guard refuses.
+    /// @dev EXIT side only: the pool as the vault reads it just before the swap looks 4x better than what the swap then gets,
+    ///      the effect of a price that moved between the read and the swap. `isBuy` selects the direction of the swap.
+    function _inflatePreTradeQuote(bool isBuy) internal {
+        bool inputIsToken0 = isBuy ? address(weth) < address(tok) : address(tok) < address(weth);
+        _mockReportedSqrtPrice(pm, kPool, 2, inputIsToken0); // sqrt x2 is price x4; for the other direction, /2 gives 1/price x4
+    }
+
+    /// @dev A buy guard trip: the leader's fill price is far better than the pool's, so the swap misses the floor.
     function _guardBuy() internal returns (Vm.Log[] memory) {
-        return _buy(1e17, 1e30);
+        return _buy(1e17, 1e30); // the leader's price is far better than the pool's
+    }
+
+    function _guardSell(uint256 tokens, uint256 base) internal returns (Vm.Log[] memory ev) {
+        _inflatePreTradeQuote(false);
+        ev = _sell(tokens, base);
+        vm.clearMockedCalls();
     }
 
     function _roundTripLoss() internal {
@@ -1891,5 +1940,200 @@ contract MoochVaultTest is V4Fixture {
         assertFalse(_controls().breakerTripped);
         _failingBuy(); // the third hard failure still trips it
         assertTrue(_controls().breakerTripped);
+    }
+
+    // ------------------------------------------------------------------ build 6: local execution price
+
+    function _setSlips(uint16 buy, uint16 exit_) internal {
+        MoochVault.Limits memory l = _lim();
+        l.maxSlippageBps = buy;
+        l.exitSlippageBps = exit_;
+        _setLim(l);
+    }
+
+    /// @dev A token with `decimals_` whose address is below (`below`) or above the base's, so both pool orderings are hit.
+    function _tokenOnSide(uint8 decimals_, bool below) internal returns (MockERC20 t) {
+        for (uint256 i = 0; i < 64; i++) {
+            t = _token("T", decimals_);
+            if ((address(t) < address(weth)) == below) return t;
+        }
+        revert("no token on the requested side");
+    }
+
+    /// @dev A pool of `t` against the base, initialized exactly at `sqrtP` with liquidity around the price, and configured.
+    function _poolAt(MockERC20 t, address remote, uint160 sqrtP) internal returns (PoolKey memory k) {
+        k = _key(address(weth), address(t), 3000, 60);
+        pm.initialize(k, sqrtP);
+        int24 tick = TickMath.getTickAtSqrtPrice(sqrtP);
+        int24 lo = (tick / 60 - 20) * 60;
+        _fund(t, lp, address(router), 1e45);
+        _fund(weth, lp, address(router), 1e45);
+        vm.prank(lp);
+        router.modify(k, lo, lo + 2400, int256(1e22));
+        uint8 d = t.decimals();
+        vm.prank(owner);
+        vault.configureToken(remote, address(t), d, rWeth, 3000, 60);
+    }
+
+    /// @dev The minimum output the vault must pass to the swap, hand computed from an exact rational price. The pool price
+    ///      is token1/token0 in raw units. `num2/den2` is that price (a square of the sqrt ratio). The vault's tolerance is
+    ///      applied with the same two floors as the contract: the expected output, then the tolerance.
+    function _handMinOut(uint256 amountIn, bool inputIsToken0, uint256 num2, uint256 den2, uint256 slip)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 expected = inputIsToken0 ? amountIn * num2 / den2 : amountIn * den2 / num2;
+        return expected * (10_000 - slip) / 10_000;
+    }
+
+    struct PricePoint {
+        uint8 decimals;
+        bool below; // the token's address is below the base's, so the token is token0
+        uint160 sqrtP;
+        uint256 num2; // price = num2 / den2 exactly
+        uint256 den2;
+    }
+
+    function _checkPricePoint(PricePoint memory pp, uint256 idx) internal {
+        MockERC20 t = _tokenOnSide(pp.decimals, pp.below);
+        address remote = makeAddr(string.concat("rPoint", vm.toString(idx)));
+        PoolKey memory k = _poolAt(t, remote, pp.sqrtP);
+        // Whether the base is token0 decides the direction of each leg.
+        bool baseIsToken0 = !pp.below;
+        // BUY leg: the floor comes from the LEADER's fill ratio, not from the pool price. The leader here got `leaderOut`
+        // for `spend`; the vault must pass that times (10000 - 100) / 10000. The pool is pinned to a wildly different price
+        // to show the pool does not enter into the buy floor at all.
+        uint256 spend = 1e15;
+        uint256 leaderOut = _handMinOut(spend, baseIsToken0, pp.num2, pp.den2, 0) + 12_345;
+        _mockExactSqrtPrice(pm, k, pp.sqrtP * 3);
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(
+                vault.executeSwap, (address(weth), address(t), 3000, 60, spend, leaderOut * (10_000 - 100) / 10_000)
+            )
+        );
+        _mirror(_tx(), rWeth, remote, spend, leaderOut);
+        vm.clearMockedCalls();
+
+        // The sell: first acquire inventory with a tolerant buy at the real price, then pin the read and exit it all.
+        _setSlips(1000, 1000);
+        _mirror(_tx(), rWeth, remote, 1e17, _handMinOut(1e17, baseIsToken0, pp.num2, pp.den2, 0));
+        _setSlips(100, 500);
+        uint256 inv = vault.inventory(address(weth), address(t));
+        if (inv == 0) return; // a price so low the buy bought nothing: nothing to exit
+        _mockExactSqrtPrice(pm, k, pp.sqrtP);
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(
+                vault.executeSwap,
+                (address(t), address(weth), 3000, 60, inv, _handMinOut(inv, !baseIsToken0, pp.num2, pp.den2, 500))
+            )
+        );
+        _mirror(_tx(), remote, rWeth, type(uint128).max, 1);
+        vm.clearMockedCalls();
+    }
+
+    /// @dev The minimum output is computed from the pool's own slot0 for both legs, with the buy and exit tolerances, at
+    ///      several sqrt prices, both token orderings, and 6, 8 and 18 decimals. Prices are exact squares of rational sqrt
+    ///      ratios so the expectation is independent integer arithmetic, not the contract's formula.
+    function test_price_minOutMatchesHandComputedValuesAcrossPricesOrderingsAndDecimals() public {
+        uint160 q = SQRT_1_1;
+        PricePoint[8] memory pts = [
+            PricePoint(18, true, q * 2, 4, 1), // price 4
+            PricePoint(18, false, q * 2, 4, 1),
+            PricePoint(18, true, q / 2, 1, 4), // price 1/4
+            PricePoint(18, false, q / 2, 1, 4),
+            PricePoint(6, true, q / 1024 / 1024, 1, 2 ** 40), // 18-decimal base against a 6-decimal token: raw price 2^-40
+            PricePoint(6, false, q / 1024 / 1024, 1, 2 ** 40),
+            PricePoint(8, true, q * 1024, 2 ** 20, 1), // raw price 2^20
+            PricePoint(8, false, q * 1024, 2 ** 20, 1)
+        ];
+        for (uint256 i = 0; i < pts.length; i++) {
+            _checkPricePoint(pts[i], i);
+        }
+    }
+
+    function test_price_theExitQuoteIsExactAboveTheX128Threshold() public {
+        // A sqrt price above 2^128 takes the X128 branch; the exit floor must still be exact for a power of two price.
+        uint160 hi = uint160(uint256(SQRT_1_1) << 40); // price 2^80, above the 2^128 sqrt threshold
+        MockERC20 t = _tokenOnSide(18, false); // the base is token0, the token is token1: price is token1 per base
+        address remote = makeAddr("rHigh");
+        PoolKey memory k = _poolAt(t, remote, hi);
+        _setSlips(1000, 1000);
+        _mirror(_tx(), rWeth, remote, 1e6, 1e6 * 2 ** 80); // the leader's price equals the pool's: the buy executes
+        uint256 inv = vault.inventory(address(weth), address(t));
+        assertGt(inv, 0);
+        _setSlips(100, 500);
+        _mockExactSqrtPrice(pm, k, hi);
+        // the exit sells token1 for base (token0): out = in / 2^80
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(
+                vault.executeSwap, (address(t), address(weth), 3000, 60, inv, (inv / 2 ** 80) * 9500 / 10_000)
+            )
+        );
+        _mirror(_tx(), remote, rWeth, type(uint128).max, 1);
+        vm.clearMockedCalls();
+    }
+
+    function test_exit_aSellThatFailsUnderTheBuyToleranceCompletesUnderTheExitTolerance() public {
+        // Make the pool thin enough that a 2e22 trade moves the price a couple of percent.
+        weth.mint(address(vault), 1e23);
+        MoochVault.Limits memory l = _lim();
+        l.perTradeCap = 1e23;
+        l.maxSlippageBps = 500;
+        l.exitSlippageBps = 500;
+        _setLim(l);
+        _mirrored(_buy(2e22, 2e22)); // acquired under a tolerance wide enough for the impact
+        uint256 inv = _inv();
+        // a sell of everything: impact plus fee is above 1%
+        l.maxSlippageBps = 100;
+        l.exitSlippageBps = 100;
+        _setLim(l);
+        assertEq(uint256(_skipped(_sell(2e22, 2e22))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(_inv(), inv, "nothing sold");
+        // the same exit under the wider exit tolerance completes
+        l.exitSlippageBps = 500;
+        _setLim(l);
+        (, uint256 sold,,) = _mirrored(_sell(2e22, 2e22));
+        assertEq(sold, inv);
+        assertEq(_inv(), 0);
+    }
+
+    function test_exit_isNeverBlockedByTheLeadersPrice() public {
+        _setSlips(100, 500);
+        _mirrored(_buy(1e18, 1e18));
+        // the leader's sale price is absurd in either direction; the exit uses only the local price
+        (, uint256 sold,,) = _mirrored(_sell(2e17, 1));
+        assertGt(sold, 0);
+        (, sold,,) = _mirrored(_sell(2e17, type(uint128).max));
+        assertGt(sold, 0);
+    }
+
+    function test_exit_failuresNeverTouchTheBreaker() public {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 1;
+        _setLim(l);
+        _mirrored(_buy(1e18, 1e18));
+        _guardSell(1e17, 1e17); // guard trip on an exit
+        vm.mockCallRevert(address(tok), abi.encodeWithSelector(tok.transfer.selector), "frozen");
+        assertEq(uint256(_skipped(_sell(1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed)); // hard failure on an exit
+        vm.clearMockedCalls();
+        assertEq(_controls().failureStreak, 0);
+        assertFalse(_controls().breakerTripped);
+    }
+
+    function test_limits_exitMustNotBeTighterThanBuy() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxSlippageBps = 300;
+        l.exitSlippageBps = 299;
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+        l.exitSlippageBps = 1001;
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
     }
 }

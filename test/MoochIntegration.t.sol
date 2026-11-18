@@ -90,7 +90,7 @@ contract MoochIntegrationTest is V4Fixture {
             address(bWeth),
             address(uWeth),
             18,
-            MoochVault.Limits(100, 0, 0, 0, 1e18, 0, 0, 0, 0, 0)
+            MoochVault.Limits(100, 0, 0, 0, 500, 1e18, 0, 0, 0, 0, 0)
         );
         watcher.setVault(address(vault));
         vm.startPrank(owner);
@@ -237,14 +237,19 @@ contract MoochIntegrationTest is V4Fixture {
         assertEq(bTok.balanceOf(address(vault)), 0);
     }
 
-    function test_theDestinationPoolMovesAwayFromTheLeadersPrice_vaultStandsAside() public {
+    function _pushDestinationPool() internal {
         // Someone pushes the destination pool's price well away from the leader's fill before the callback lands.
         _fund(bWeth, other, address(routerB), 1e30);
         TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
         h[0] = TestRouter.Hop(kB, Currency.unwrap(kB.currency0) == address(bWeth), 2e23); // a very large buy of bTok
         vm.prank(other);
         routerB.swapPath(h);
+    }
 
+    /// @dev The destination pool is pushed far from the leader's price before the callback lands (a front-run or a stale
+    ///      pool). Buys are priced against the leader's fill, so the vault stands aside.
+    function test_theDestinationPoolMovesAwayFromTheLeadersPrice_vaultStandsAside() public {
+        _pushDestinationPool();
         Vm.Log[] memory a = _leaderSwap(address(uWeth), 5e17);
         _deliverToWatcher(a, _tx());
         Vm.Log[] memory ev = _runCallback(0);

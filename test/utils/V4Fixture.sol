@@ -19,6 +19,34 @@ abstract contract V4Fixture is Test {
     address internal constant SYSTEM = 0x8888888888888888888888888888888888888888;
     uint256 internal constant IGNORE = 0xa65f96fc951c35ead38878e0f0b7a3c744a6f5ccc1476b313353ce31712313ad;
 
+    /// @dev Make the PoolManager report a slot0 sqrt price multiplied (`up`) or divided by `factor`, for reads only (the
+    ///      real pool state is untouched). The vault reads the pre-trade price from slot0 and then really swaps, so this
+    ///      stands in for a price that moved between the read and the swap, which is what an in-transaction sandwich is.
+    ///      Output per input is `price` when the input is token0 and `1 / price` when it is token1, so the reported
+    ///      expected output is inflated when (inputIsToken0 == up) and `factor` is above 1. Call `vm.clearMockedCalls()`
+    ///      to undo.
+    function _mockReportedSqrtPrice(IPoolManager pm_, PoolKey memory key, uint256 factor, bool up) internal {
+        bytes32 id = keccak256(abi.encode(key));
+        bytes32 slot = keccak256(abi.encodePacked(id, bytes32(uint256(6))));
+        bytes32 word = pm_.extsload(slot);
+        uint256 sqrtP = uint256(word) & ((1 << 160) - 1);
+        uint256 scaled = up ? sqrtP * factor : sqrtP / factor;
+        bytes32 patched = bytes32((uint256(word) & ~uint256((1 << 160) - 1)) | scaled);
+        vm.mockCall(
+            address(pm_), abi.encodeWithSelector(bytes4(keccak256("extsload(bytes32)")), slot), abi.encode(patched)
+        );
+    }
+
+    /// @dev Make the PoolManager report exactly `sqrtPriceX96` for reads of the pool's slot0 (the real state is untouched).
+    function _mockExactSqrtPrice(IPoolManager pm_, PoolKey memory key, uint160 sqrtPriceX96) internal {
+        bytes32 slot = keccak256(abi.encodePacked(keccak256(abi.encode(key)), bytes32(uint256(6))));
+        bytes32 word = pm_.extsload(slot);
+        bytes32 patched = bytes32((uint256(word) & ~uint256((1 << 160) - 1)) | uint256(sqrtPriceX96));
+        vm.mockCall(
+            address(pm_), abi.encodeWithSelector(bytes4(keccak256("extsload(bytes32)")), slot), abi.encode(patched)
+        );
+    }
+
     function _deployPoolManager() internal returns (IPoolManager) {
         return IPoolManager(deployCode("PoolManager.sol:PoolManager", abi.encode(address(this))));
     }
