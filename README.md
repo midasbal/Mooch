@@ -15,6 +15,10 @@ The vault mirrors the leader's positions on your chain at your chain's prices, w
 
 What remains to trust is the Reactive network that delivers the callback (if it is down, mirroring stops and you can still withdraw) and the vault's code. There is no signer, relayer or server operated by the user or by us.
 
+### Origin finality, a pending question
+
+The vault assumes the origin logs Reactive delivers will not be reorganized. Reactive documents no finality or confirmation rule for origin chains (it documents instant finality only for its own chain), and our measurements show it reacting about a second after the origin block, which points to reacting near the origin head. If a leader swap is reorganized away after the vault has mirrored it, the vault can be left holding a phantom position on your chain for a trade that did not happen. The per-trade cap and the exposure ceiling bound how large that position can be; they do not remove it. Confirming Reactive's actual finality behavior is pending, and until it is confirmed this is an open risk, not a solved one.
+
 ### v1 scope
 
 A configured set of base assets (WETH is the only one populated today), ERC20 to ERC20 only (native ETH legs are invisible to `Transfer` logs), hookless v4 pools, one curated leader per vault and watcher, an owner allowlist of mirrorable tokens, capped buys and proportional, uncapped exits. Multi-hop leader swaps are not mirrored.

@@ -6,6 +6,7 @@ import {console2} from "forge-std/console2.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {Currency} from "v4-core/types/Currency.sol";
+import {IHooks} from "v4-core/interfaces/IHooks.sol";
 
 import {MoochWatcher} from "../src/MoochWatcher.sol";
 import {IMoochVault} from "../src/interfaces/IMoochVault.sol";
@@ -85,7 +86,8 @@ contract MoochWatcherTest is V4Fixture {
         pools[2] = kZY;
         pools[3] = kXQ;
         pools[4] = kNat;
-        w = new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 500_000);
+        w = new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 650_000);
+        vm.etch(vaultAddr, hex"fe"); // a contract at the vault address, as in a real deployment (setVault requires code)
         w.setVault(vaultAddr);
     }
 
@@ -311,22 +313,52 @@ contract MoochWatcherTest is V4Fixture {
         tokens[0] = address(X);
         PoolKey[] memory pools = new PoolKey[](0);
         vm.expectRevert(MoochWatcher.ZeroAddress.selector);
-        new MoochWatcher(ORIGIN, DEST, address(0), address(pm), tokens, pools, 500_000);
+        new MoochWatcher(ORIGIN, DEST, address(0), address(pm), tokens, pools, 650_000);
         vm.expectRevert(MoochWatcher.ZeroAddress.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(0), tokens, pools, 500_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(0), tokens, pools, 650_000);
         vm.expectRevert(MoochWatcher.EmptyTokenList.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), new address[](0), pools, 500_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), new address[](0), pools, 650_000);
         vm.expectRevert(MoochWatcher.GasLimitTooLow.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 499_999);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 500_000); // the minimum is accepted
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 649_999);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 650_000); // the minimum is accepted
         new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 900_000); // and so is the maximum
         vm.expectRevert(MoochWatcher.GasLimitTooHigh.selector);
         new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, pools, 900_001);
     }
 
+    function test_setVault_rejectsAnAddressWithNoCodeButKeepsTheOneTimeSemantics() public {
+        MoochWatcher fresh =
+            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), new PoolKey[](0), 650_000);
+        address eoa = makeAddr("noCode");
+        vm.expectRevert(MoochWatcher.VaultHasNoCode.selector);
+        fresh.setVault(eoa);
+        assertEq(fresh.vault(), address(0), "a rejected address does not consume the one-time setting");
+        fresh.setVault(address(pm)); // any contract is accepted: this checks code, not identity
+        assertEq(fresh.vault(), address(pm));
+        vm.expectRevert(MoochWatcher.VaultAlreadySet.selector);
+        fresh.setVault(vaultAddr);
+    }
+
+    function test_pools_aHookedPoolIsRejectedAtConstructionAndByAddPool() public {
+        PoolKey memory hooked = PoolKey(kXY.currency0, kXY.currency1, 10_000, 200, IHooks(address(0xBEEF)));
+        PoolKey[] memory one = new PoolKey[](1);
+        one[0] = hooked;
+        vm.expectRevert(MoochWatcher.HookedPool.selector);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), one, 650_000);
+        vm.expectRevert(MoochWatcher.HookedPool.selector);
+        w.addPool(hooked);
+        // the same pool without a hook is accepted
+        PoolKey memory plain = PoolKey(kXY.currency0, kXY.currency1, 10_000, 200, IHooks(address(0)));
+        uint256 before_ = w.listedPools().length;
+        uint256 subs = sys.subCount();
+        w.addPool(plain);
+        assertEq(w.listedPools().length, before_ + 1);
+        assertEq(sys.subCount(), subs + 1, "one Swap subscription added, and none by the rejected attempts");
+    }
+
     function test_setVault_ownerOnlyAndOnce() public {
         MoochWatcher fresh =
-            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), new PoolKey[](0), 500_000);
+            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), new PoolKey[](0), 650_000);
         vm.prank(other);
         vm.expectRevert(MoochWatcher.NotOwner.selector);
         fresh.setVault(vaultAddr);
@@ -448,7 +480,8 @@ contract MoochWatcherTest is V4Fixture {
         MockSystem.Cb memory c = sys.cbAt(0);
         assertEq(c.chainId, DEST);
         assertEq(c.recipient, vaultAddr);
-        assertEq(c.gasLimit, 500_000);
+        assertEq(c.gasLimit, 650_000);
+        assertEq(w.MIN_CALLBACK_GAS(), 650_000, "the vault gas test assumes this minimum");
         assertGe(c.gasLimit, w.MIN_CALLBACK_GAS());
         assertLe(c.gasLimit, w.MAX_CALLBACK_GAS());
         (address reactive,,,,,,) = _lastCallback();
@@ -631,7 +664,7 @@ contract MoochWatcherTest is V4Fixture {
 
     function test_noVault_noCallback() public {
         MoochWatcher fresh =
-            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _two(address(X), address(Y)), _pools1(kXY), 500_000);
+            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _two(address(X), address(Y)), _pools1(kXY), 650_000);
         // Re-etch is not needed: the mock records for any subscriber. Deliver to the fresh watcher.
         Vm.Log[] memory a = _swap(leader, kXY, address(X), 1e18);
         uint256 before = sys.cbCount();
@@ -727,12 +760,12 @@ contract MoochWatcherTest is V4Fixture {
         dup[0] = address(X);
         dup[1] = address(X);
         vm.expectRevert(MoochWatcher.AlreadyWatched.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), dup, new PoolKey[](0), 500_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), dup, new PoolKey[](0), 650_000);
         PoolKey[] memory pdup = new PoolKey[](2);
         pdup[0] = kXY;
         pdup[1] = kXY;
         vm.expectRevert(MoochWatcher.PoolAlreadyListed.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), pdup, 500_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), pdup, 650_000);
     }
 
     // ------------------------------------------------------------------ lifecycle: dynamic tokens and pools

@@ -41,10 +41,14 @@ contract MoochWatcher is AbstractReactive {
     uint256 public constant TRANSFER_T = uint256(keccak256("Transfer(address,address,uint256)"));
     uint256 public constant SWAP_T =
         uint256(keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"));
-    /// @notice Minimum callback gas limit. The costliest measured vault callback is the first-ever buy, which writes every
-    ///         ledger slot for the first time (289k in the unit environment); 500k leaves room for the risk-control writes
-    ///         that come next. Reactive bills on gas used, not gas requested, so the ceiling costs nothing at steady state.
-    uint64 public constant MIN_CALLBACK_GAS = 500_000;
+    /// @notice Minimum callback gas limit. The callback proxy withholds gas before it calls the vault: on Base Sepolia it
+    ///         sets aside `_extraGas` (80,000) for its own accounting and `_maxChargeGas` (50,000) for settling payment, 130k
+    ///         in all (read from the proxy on 2026-11-18; the values are per-proxy and owner-changeable, so re-read them
+    ///         before deployment). A request of 650,000 therefore forwards 520,000 to the vault. The costliest measured vault
+    ///         callback is the first-ever buy with every buy control enabled, 367k in the unit environment, which leaves
+    ///         about 150k of margin. Reactive bills on gas used plus a fixed surcharge, not gas requested, so the higher
+    ///         ceiling costs nothing at steady state.
+    uint64 public constant MIN_CALLBACK_GAS = 650_000;
     /// @notice Maximum callback gas limit, kept at the 900k react cap.
     uint64 public constant MAX_CALLBACK_GAS = 900_000;
 
@@ -90,6 +94,11 @@ contract MoochWatcher is AbstractReactive {
     error AlreadyWatched();
     error NotWatched();
     error PoolAlreadyListed();
+    /// @notice v1 follows hookless pools only: a hook can run code inside the leader's transaction and so distort or
+    ///         suppress detection.
+    error HookedPool();
+    /// @notice The vault address holds no contract code, so callbacks to it could never be received.
+    error VaultHasNoCode();
     error PoolNotListed();
     error InsufficientReserve();
     error WithdrawFailed();
@@ -184,6 +193,10 @@ contract MoochWatcher is AbstractReactive {
     function setVault(address vault_) external onlyOwner {
         if (vault != address(0)) revert VaultAlreadySet();
         if (vault_ == address(0)) revert ZeroAddress();
+        // One-time and irreversible, so refuse what can never work: an address with no contract. The vault is deployed before
+        // this call (it needs the watcher's address in its constructor), so a real vault always has code here. This cannot
+        // prove the address is the right vault; the owner must still check it.
+        if (vault_.code.length == 0) revert VaultHasNoCode();
         vault = vault_;
         emit VaultSet(vault_);
     }
@@ -296,6 +309,7 @@ contract MoochWatcher is AbstractReactive {
     }
 
     function _addPool(PoolKey memory key) private {
+        if (address(key.hooks) != address(0)) revert HookedPool();
         bytes32 id = keccak256(abi.encode(key));
         if (pools[id].configured) revert PoolAlreadyListed();
         pools[id] = PoolInfo(Currency.unwrap(key.currency0), Currency.unwrap(key.currency1), true);

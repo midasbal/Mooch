@@ -19,6 +19,8 @@ import {V4Fixture} from "./utils/V4Fixture.sol";
 
 /// @dev The vault against a real Uniswap v4 PoolManager. The callback proxy and the watcher are plain addresses here;
 ///      the watcher-to-vault path is covered in MoochIntegration.t.sol.
+uint256 constant WATCHER_MIN_CALLBACK_GAS = 650_000;
+
 contract MoochVaultTest is V4Fixture {
     bytes32 internal constant MIRRORED_SIG =
         keccak256("Mirrored(bytes32,bool,address,address,uint256,uint256,bool,uint8)");
@@ -1910,7 +1912,14 @@ contract MoochVaultTest is V4Fixture {
         vm.prank(proxy);
         uint256 g = gasleft();
         vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e17, 1e17, PROV);
-        emit log_named_uint("first BUY gas, every control on", g - gasleft());
+        uint256 firstGas = g - gasleft();
+        emit log_named_uint("first BUY gas, every control on", firstGas);
+        // The watcher's minimum request less what the Base Sepolia callback proxy withholds (80,000 + 50,000, read from the
+        // proxy on 2026-11-18) is what the vault actually receives. Keep 100k of margin over the worst measured callback.
+        uint256 effective = WATCHER_MIN_CALLBACK_GAS - 130_000; // tied to the watcher by its own test
+        assertLt(
+            firstGas + 100_000, effective, "the worst measured callback keeps 100k of margin under the effective gas"
+        );
         vm.prank(proxy);
         g = gasleft();
         vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e17, 1e17, PROV);
@@ -2217,7 +2226,6 @@ contract MoochVaultTest is V4Fixture {
     }
 
     function test_decimals_theGuardAlsoRunsWhenAnAlreadyConfiguredTokenGetsASecondPool() public {
-        address rUsdc = makeAddr("rUsdc");
         PoolKey memory k = _key(address(six), address(tok), 3000, 60);
         _fund(six, lp, address(router), 1e30);
         _fund(tok, lp, address(router), 1e30);

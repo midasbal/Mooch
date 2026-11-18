@@ -19,6 +19,8 @@ import {V4Fixture} from "./utils/V4Fixture.sol";
 /// @dev The full loop in one process: a leader swaps on an "origin" PoolManager, the watcher turns the logs into a callback
 ///      request, and that exact payload (with the reactive address injected, as the Reactive system does) drives a vault that
 ///      trades on a second "destination" PoolManager. Two PoolManagers, two sets of tokens, one price level.
+uint256 constant PROXY_SKIM = 130_000;
+
 contract MoochIntegrationTest is V4Fixture {
     uint256 internal constant ORIGIN = 1301;
     uint256 internal constant DEST = 84532;
@@ -80,7 +82,7 @@ contract MoochIntegrationTest is V4Fixture {
         tokens[1] = address(uTok);
         PoolKey[] memory pools = new PoolKey[](1);
         pools[0] = kU;
-        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, pools, 500_000);
+        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, pools, 650_000);
         vault = new MoochVault(
             IPayable(payable(proxy)),
             address(watcher),
@@ -163,7 +165,7 @@ contract MoochIntegrationTest is V4Fixture {
         _deliverToWatcher(a, t1);
         assertEq(sys.cbCount(), 1, "the watcher requested one callback");
         MockSystem.Cb memory cb = sys.cbAt(0);
-        assertEq(cb.gasLimit, 500_000);
+        assertEq(cb.gasLimit, 650_000);
 
         uint256 wethBefore = bWeth.balanceOf(address(vault));
         Vm.Log[] memory ev = _runCallback(0);
@@ -308,11 +310,14 @@ contract MoochIntegrationTest is V4Fixture {
         // The callback gas the watcher requests must clear the worst case with real margin: the first-ever buy writes every
         // ledger slot for the first time, and the risk-control writes still to come add to it.
         uint256 requested = watcher.CALLBACK_GAS_LIMIT();
-        assertEq(requested, 500_000);
-        assertLt(firstBuyGas, requested, "the first buy fits within the requested callback gas");
-        assertLt(buyGas, requested, "a buy fits within the requested callback gas");
-        assertLt(sellGas, requested, "a sell fits within the requested callback gas");
-        assertGe(requested - firstBuyGas, 150_000, "at least 150k of headroom over the worst measured callback");
+        assertEq(requested, 650_000);
+        // The callback proxy withholds gas before calling the vault: on Base Sepolia `_extraGas` 80,000 plus `_maxChargeGas`
+        // 50,000 (read from the proxy, 2026-11-18). Only the remainder reaches the vault.
+        uint256 effective = requested - PROXY_SKIM;
+        assertLt(firstBuyGas, effective, "the first buy fits within the gas the vault actually receives");
+        assertLt(buyGas, effective, "a buy fits within the gas the vault actually receives");
+        assertLt(sellGas, effective, "a sell fits within the gas the vault actually receives");
+        assertGe(effective - firstBuyGas, 150_000, "at least 150k of headroom over the worst measured callback");
         assertLt(maxReact, 900_000);
     }
 }
