@@ -13,8 +13,12 @@ import {IMoochVault, PROVENANCE_DIRECT} from "./interfaces/IMoochVault.sol";
 ///         a MoochVault on the destination chain to mirror them.
 ///
 /// @dev Detection. Uniswap v4's Swap event names the router, not the trader, so a wallet's swaps cannot be filtered from
-///      Swap logs. Instead the leader's ERC20 Transfer logs are subscribed (OUT: topic1 = leader, IN: topic2 = leader) for
-///      an allowlist of tokens. A swap is reconstructed as a Transfer OUT of one token and a Transfer IN of a different
+///      Swap logs. Instead the leader's ERC20 Transfer logs against the PoolManager are subscribed (OUT: leader to
+///      PoolManager, IN: PoolManager to leader) for an allowlist of tokens. On the common path, the Universal Router with
+///      Permit2 into a v4 pool, the settle and the take move tokens directly between the wallet and the PoolManager, so
+///      pinning the PoolManager as the counterparty loses nothing there and stops anyone else from billing the watcher by
+///      sending the leader dust. A swap whose legs do not transfer directly against the PoolManager (a custody forwarder,
+///      a permissioned-token adapter) is not seen. A swap is reconstructed as a Transfer OUT of one token and a Transfer IN of a different
 ///      token with the same origin transaction hash. Each log reaches `react` as a separate call, in no guaranteed order,
 ///      so state is kept per transaction hash.
 ///
@@ -327,16 +331,20 @@ contract MoochWatcher is AbstractReactive {
         watched[token] = true;
         _tokens.push(token);
         uint256 me = uint256(uint160(LEADER));
-        // Transfer(from indexed, to indexed, value): topic1 = from (leader sells), topic2 = to (leader receives).
-        SYSTEM.subscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, me, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        SYSTEM.subscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, REACTIVE_IGNORE, me, REACTIVE_IGNORE);
+        uint256 pm = uint256(uint160(POOL_MANAGER));
+        // Transfer(from indexed, to indexed, value), with the PoolManager pinned as the counterparty on both legs. OUT: the
+        // leader to the PoolManager (the settle). IN: the PoolManager to the leader (the take). A transfer between the leader
+        // and anyone else, such as dust sent to the leader, matches nothing, is never delivered and is never billed.
+        SYSTEM.subscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, me, pm, REACTIVE_IGNORE);
+        SYSTEM.subscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, pm, me, REACTIVE_IGNORE);
         emit TokenAdded(token);
     }
 
     function _unsubscribeToken(address token) private {
         uint256 me = uint256(uint160(LEADER));
-        SYSTEM.unsubscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, me, REACTIVE_IGNORE, REACTIVE_IGNORE);
-        SYSTEM.unsubscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, REACTIVE_IGNORE, me, REACTIVE_IGNORE);
+        uint256 pm = uint256(uint160(POOL_MANAGER));
+        SYSTEM.unsubscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, me, pm, REACTIVE_IGNORE);
+        SYSTEM.unsubscribe(ORIGIN_CHAIN_ID, token, TRANSFER_T, pm, me, REACTIVE_IGNORE);
     }
 
     function _addPool(PoolKey memory key) private {
@@ -447,9 +455,13 @@ contract MoochWatcher is AbstractReactive {
         address token = log_.contractAddress;
         if (!watched[token] || log_.data.length != 32) return; // not followed, or an ERC721 transfer
 
-        bool isOut = address(uint160(log_.topic1)) == LEADER;
-        bool isIn = address(uint160(log_.topic2)) == LEADER;
-        if (isOut == isIn) return; // neither, or a transfer from the leader to itself
+        // Defense in depth for the subscription pin: only the leader's settle to the PoolManager (OUT) and the PoolManager's
+        // take to the leader (IN) count. A log with any other counterparty is ignored even if it reaches react().
+        address from = address(uint160(log_.topic1));
+        address to = address(uint160(log_.topic2));
+        bool isOut = from == LEADER && to == POOL_MANAGER;
+        bool isIn = from == POOL_MANAGER && to == LEADER;
+        if (!isOut && !isIn) return;
 
         uint256 amount = abi.decode(log_.data, (uint256));
         if (amount == 0 || amount > type(uint128).max) return;

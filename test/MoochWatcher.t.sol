@@ -297,10 +297,14 @@ contract MoochWatcherTest is V4Fixture {
         assertEq(out.chainId, ORIGIN);
         assertEq(out.contract_, address(X));
         assertEq(out.topic0, uint256(TRANSFER_SIG));
-        assertEq(out.topic1, uint256(uint160(leader)), "OUT: topic1 = leader");
-        assertEq(out.topic2, IGNORE);
-        assertEq(inn.topic1, IGNORE);
-        assertEq(inn.topic2, uint256(uint160(leader)), "IN: topic2 = leader");
+        assertEq(out.topic1, uint256(uint160(leader)), "OUT: from the leader");
+        assertEq(out.topic2, uint256(uint160(address(pm))), "OUT: to the PoolManager");
+        assertEq(out.topic3, IGNORE);
+        assertEq(inn.contract_, address(X));
+        assertEq(inn.topic0, uint256(TRANSFER_SIG));
+        assertEq(inn.topic1, uint256(uint160(address(pm))), "IN: from the PoolManager");
+        assertEq(inn.topic2, uint256(uint160(leader)), "IN: to the leader");
+        assertEq(inn.topic3, IGNORE);
         MockSystem.Sub memory pool0 = sys.subAt(6);
         assertEq(pool0.contract_, address(pm));
         assertEq(pool0.topic0, uint256(SWAP_SIG));
@@ -588,12 +592,12 @@ contract MoochWatcherTest is V4Fixture {
     }
 
     function test_extraDistinctToken_makesTheTransactionAmbiguous() public {
-        // A real X -> Y swap plus a fee leg in a third token in the same transaction.
-        Vm.Log[] memory swap = _swap(leader, kXY, address(X), 1e18);
-        Vm.Log[] memory fee = _send(Z, leader, other, 1e15);
-        uint256 t = _nextTx();
-        _deliver(fee, t);
-        _deliver(swap, t);
+        // Two real swaps in one transaction that sell two different tokens (X for Y and Z for Y): two OUT tokens.
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](2);
+        h[0] = _hop(kXY, address(X), 1e18);
+        h[1] = _hop(kZY, address(Z), 1e15);
+        Vm.Log[] memory both = _run(leader, h, 0);
+        _deliver(both, _nextTx());
         assertEq(sys.cbCount(), 0, "two distinct OUT tokens: rejected rather than guessed");
     }
 
@@ -760,16 +764,26 @@ contract MoochWatcherTest is V4Fixture {
     // ------------------------------------------------------------------ lifecycle: dynamic tokens and pools
 
     function test_addToken_subscribesAndStartsDelivering() public {
-        // Q is not followed: a leader leg of Q is not delivered
-        Vm.Log[] memory before_ = _send(Q, leader, other, 1e15);
-        assertEq(_deliver(before_, _nextTx()), 0);
+        // Q is not followed: the X to Q swap delivers its Swap log (kXQ is listed) and the X leg, but not the Q leg
+        Vm.Log[] memory before_ = _swap(leader, kXQ, address(X), 1e18);
+        assertEq(_deliver(before_, _nextTx()), 2, "Swap log and the X leg only");
+        assertEq(sys.cbCount(), 0, "Q is not watched, so nothing is mirrored");
         uint256 subs = sys.subCount();
         w.addToken(address(Q));
-        assertEq(sys.subCount(), subs + 2, "two subscriptions: leader out and leader in");
+        assertEq(sys.subCount(), subs + 2, "two subscriptions: leader out and leader in, against the PoolManager");
+        MockSystem.Sub memory sOut = sys.subAt(subs);
+        MockSystem.Sub memory sIn = sys.subAt(subs + 1);
+        assertEq(sOut.contract_, address(Q));
+        assertEq(sOut.topic1, uint256(uint160(leader)));
+        assertEq(sOut.topic2, uint256(uint160(address(pm))));
+        assertEq(sIn.contract_, address(Q));
+        assertEq(sIn.topic1, uint256(uint160(address(pm))));
+        assertEq(sIn.topic2, uint256(uint160(leader)));
         assertTrue(w.watched(address(Q)));
         assertEq(w.watchedTokens().length, 4);
-        Vm.Log[] memory after_ = _send(Q, leader, other, 1e15);
-        assertEq(_deliver(after_, _nextTx()), 1, "now delivered");
+        Vm.Log[] memory after_ = _swap(leader, kXQ, address(X), 1e18);
+        assertEq(_deliver(after_, _nextTx()), 3, "now the Q leg is delivered too");
+        assertEq(sys.cbCount(), 1, "and the swap is mirrored");
     }
 
     function test_removeToken_unsubscribesExactlyWhatWasSubscribed() public {
@@ -779,8 +793,9 @@ contract MoochWatcherTest is V4Fixture {
         assertEq(sys.unsubCount(), 2);
         assertFalse(w.watched(address(Z)));
         assertEq(w.watchedTokens().length, 2);
-        Vm.Log[] memory a = _send(Z, leader, other, 1e15);
-        assertEq(_deliver(a, _nextTx()), 0, "no longer delivered");
+        Vm.Log[] memory a = _swap(leader, kXZ, address(X), 1e18);
+        assertEq(_deliver(a, _nextTx()), 2, "the Z leg is no longer delivered");
+        assertEq(sys.cbCount(), 0);
         // the other tokens are untouched and a swap still works
         Vm.Log[] memory b = _swap(leader, kXY, address(X), 1e18);
         _deliver(b, _nextTx());
@@ -1261,5 +1276,75 @@ contract MoochWatcherTest is V4Fixture {
         assertEq(sys.cbCount(), 0, "the ninth leg could not be recorded, so the entry refuses to confirm");
         (,,,, bool amb,,,,,) = w.txState(t);
         assertTrue(amb);
+    }
+
+    // ------------------------------------------------------------------ build 10: PoolManager counterparty
+
+    function test_pin_aRealSwapAgainstThePoolManagerStillConfirmsAndMirrors() public {
+        Vm.Log[] memory logs = _swap(leader, kXY, address(X), 1e18);
+        // every leader leg of the real swap is against the PoolManager, so the pinned subscriptions deliver it
+        assertEq(_deliver(logs, _nextTx()), 3, "Swap log plus both legs are delivered");
+        assertEq(sys.cbCount(), 1);
+        (,,,, uint256 sold,,) = _lastCallbackAt(0);
+        assertEq(sold, 1e18);
+    }
+
+    function test_pin_dustToTheLeaderFromAnArbitrarySenderIsNeverDelivered() public {
+        // the network filter: a 1 wei transfer from anyone else to the leader matches no subscription
+        Vm.Log[] memory dust = _send(X, trader, leader, 1);
+        assertEq(_deliver(dust, _nextTx()), 0, "never delivered, so never billed");
+        Vm.Log[] memory dustOut = _send(X, leader, other, 1);
+        assertEq(
+            _deliver(dustOut, _nextTx()), 0, "and a leader transfer to anyone but the PoolManager is not delivered"
+        );
+    }
+
+    function test_pin_reactIgnoresATransferWithAnotherCounterpartyEvenIfItIsDelivered() public {
+        // the defensive check: bypass the network filter and hand react() the logs directly
+        uint256 t = _nextTx();
+        _one(_tLog(address(Y), trader, leader, 7), t, 1, 7); // dust IN from a non-PoolManager sender
+        _one(_tLog(address(X), leader, other, 5), t, 2, 7); // OUT to a non-PoolManager receiver
+        (,, bool hasOut, bool hasIn,,,,,,) = w.txState(t);
+        assertFalse(hasOut);
+        assertFalse(hasIn);
+        // the same transfers with the PoolManager as counterparty are counted
+        _one(_tLog(address(Y), address(pm), leader, 7), t, 3, 7);
+        _one(_tLog(address(X), leader, address(pm), 5), t, 4, 7);
+        (,, hasOut, hasIn,,,,,,) = w.txState(t);
+        assertTrue(hasOut);
+        assertTrue(hasIn);
+        // a transfer from the PoolManager to the leader is an IN leg only, and the leader to the PoolManager an OUT leg only
+        uint256 t2 = _nextTx();
+        _one(_tLog(address(X), address(pm), address(pm), 5), t2, 1, 7);
+        _one(_tLog(address(X), leader, leader, 5), t2, 2, 7);
+        (,, hasOut, hasIn,,,,,,) = w.txState(t2);
+        assertFalse(hasOut);
+        assertFalse(hasIn);
+    }
+
+    function test_pin_theCoInclusionPairingNeedsALegAgainstThePoolManager() public {
+        // review finding 1: an unrelated payment out of the leader, a third party's real swap of exactly that amount, and a
+        // payment to the leader of exactly its output, all in one transaction. With the pin none of those legs counts.
+        uint256 t = _nextTx();
+        Vm.Log[] memory pay = _send(X, leader, other, 1e18);
+        uint256 yBefore = Y.balanceOf(trader);
+        Vm.Log[] memory sw = _swap(trader, kXY, address(X), 1e18);
+        uint256 got = Y.balanceOf(trader) - yBefore;
+        Vm.Log[] memory gift = _send(Y, trader, leader, got);
+        uint256 idx;
+        for (uint256 i = 0; i < pay.length; i++) {
+            if (_isTransfer(pay[i])) _one(pay[i], t, idx++, 7);
+        }
+        for (uint256 i = 0; i < sw.length; i++) {
+            if (sw[i].topics[0] == SWAP_SIG) _one(sw[i], t, idx++, 7);
+        }
+        for (uint256 i = 0; i < gift.length; i++) {
+            if (_isTransfer(gift[i])) _one(gift[i], t, idx++, 7);
+        }
+        assertEq(sys.cbCount(), 0, "no leg against the PoolManager, so no swap");
+    }
+
+    function _isTransfer(Vm.Log memory l) internal pure returns (bool) {
+        return l.topics.length == 3 && l.topics[0] == TRANSFER_SIG;
     }
 }
