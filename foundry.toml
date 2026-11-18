@@ -1,0 +1,25 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["lib"]
+# v4-core's PoolManager pins 0.8.26 while reactive-lib-omni needs ^0.8.29, so compilers are chosen per file.
+auto_detect_solc = true
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+bytecode_hash = "none"
+remappings = [
+  "reactive-lib-omni/=lib/reactive-lib-omni/src/",
+  "v4-core/=lib/v4-core/src/",
+  "forge-std/=lib/forge-std/src/",
+  "solmate/=lib/solmate/",
+]
+# PoolManager is deployed in tests from its compiled artifact (see test/utils/PoolManagerImport.sol).
+fs_permissions = [{ access = "read", path = "./out" }]
+
+[lint]
+exclude_lints = ["unaliased-plain-import", "asm-keccak256"]
+lint_on_build = false
