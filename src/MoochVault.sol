@@ -202,7 +202,13 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     error InvalidToken();
     error InvalidBase();
     error UnknownBase();
+    /// @notice The local token's decimals differ from the leader-side token's. The buy floor applies the leader's raw fill
+    ///         ratio to local amounts, which is only correct when both chains use the same decimals, so such a pair is
+    ///         unsupported in v1.
     error DecimalsMismatch(uint8 local, uint8 remote);
+    /// @notice The local token has no readable `decimals()` (not a contract, does not implement it, or returns a value that
+    ///         is not a uint8).
+    error DecimalsUnavailable(address token);
     error PoolNotInitialized();
     error BelowMinimumOut(uint256 out, uint256 minOut);
 
@@ -369,7 +375,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (remote == address(0) || local == address(0) || bases[remote].active || _isLocalBase[local]) {
             revert InvalidToken();
         }
-        uint8 d = IERC20Min(local).decimals();
+        uint8 d = _localDecimals(local);
         if (d != remoteDecimals) revert DecimalsMismatch(d, remoteDecimals);
         TokenConfig memory t = tokens[remote];
         if (t.active) {
@@ -871,10 +877,20 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         emit Skipped(f.leaderTx, reason, f.tokenSold, f.tokenBought, f.provenance);
     }
 
+    /// @dev Reads `decimals()` without trusting the token: a plain staticcall, success and a full word required, and the word
+    ///      must fit a uint8. Used at configuration time only, never in the callback path.
+    function _localDecimals(address token) private view returns (uint8) {
+        (bool ok, bytes memory data) = token.staticcall(abi.encodeCall(IERC20Min.decimals, ()));
+        if (!ok || data.length < 32) revert DecimalsUnavailable(token);
+        uint256 d = abi.decode(data, (uint256));
+        if (d > type(uint8).max) revert DecimalsUnavailable(token);
+        return uint8(d);
+    }
+
     function _configureBase(address remote, address local, uint8 remoteDecimals, Limits memory limits_) private {
         if (remote == address(0) || local == address(0)) revert ZeroAddress();
         if (tokens[remote].active || _isLocalToken[local]) revert InvalidBase();
-        uint8 d = IERC20Min(local).decimals();
+        uint8 d = _localDecimals(local);
         if (d != remoteDecimals) revert DecimalsMismatch(d, remoteDecimals);
         BaseConfig memory existing = bases[remote];
         if (existing.local != address(0) && existing.local != local) revert InvalidBase(); // a remote keeps its local

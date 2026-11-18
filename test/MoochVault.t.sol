@@ -2136,4 +2136,97 @@ contract MoochVaultTest is V4Fixture {
         vm.expectRevert(MoochVault.InvalidLimits.selector);
         vault.setLimits(rWeth, l);
     }
+
+    // ------------------------------------------------------------------ build 7: decimals guard, window on a partial fill
+
+    function test_decimals_aMismatchedTokenIsRefusedAndAMatchingOneIsAccepted() public {
+        // a pool for the 6-decimal token against the base exists, so only the decimals decide
+        PoolKey memory k6 = _key(address(weth), address(six), 3000, 60);
+        _fund(six, lp, address(router), 1e30);
+        _fund(weth, lp, address(router), 1e30);
+        pm.initialize(k6, SQRT_1_1);
+        vm.startPrank(owner);
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsMismatch.selector, 6, 18));
+        vault.configureToken(rOther, address(six), 18, rWeth, 3000, 60); // stated 18 on the leader's chain, 6 here
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsMismatch.selector, 6, 8));
+        vault.configureToken(rOther, address(six), 8, rWeth, 3000, 60);
+        vault.configureToken(rOther, address(six), 6, rWeth, 3000, 60); // equal decimals: accepted
+        vm.stopPrank();
+        assertTrue(_isConfigured(rOther));
+    }
+
+    function _isConfigured(address remote) internal view returns (bool active) {
+        (, active) = vault.tokens(remote);
+    }
+
+    function test_decimals_aTokenWithoutReadableDecimalsRevertsWithAClearError() public {
+        vm.startPrank(owner);
+        address eoa = makeAddr("notAToken");
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsUnavailable.selector, eoa));
+        vault.configureToken(rOther, eoa, 18, rWeth, 3000, 60);
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsUnavailable.selector, address(router)));
+        vault.configureToken(rOther, address(router), 18, rWeth, 3000, 60); // a contract with no decimals()
+        // a token whose decimals() returns something that is not a uint8 must not be truncated into a match
+        MockERC20 odd = _token("ODD", 18);
+        vm.mockCall(address(odd), abi.encodeWithSelector(odd.decimals.selector), abi.encode(uint256(256 + 18)));
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsUnavailable.selector, address(odd)));
+        vault.configureToken(rOther, address(odd), 18, rWeth, 3000, 60);
+        vm.stopPrank();
+    }
+
+    function test_decimals_theSameGuardRunsForBaseAssets() public {
+        vm.startPrank(owner);
+        address rUsdc = makeAddr("rUsdc");
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsMismatch.selector, 6, 18));
+        vault.configureBase(rUsdc, address(six), 18, _limits(1, 1));
+        address eoa = makeAddr("notABase");
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsUnavailable.selector, eoa));
+        vault.configureBase(rUsdc, eoa, 6, _limits(1, 1));
+        vault.configureBase(rUsdc, address(six), 6, _limits(1, 1));
+        vm.stopPrank();
+    }
+
+    /// @dev Reachable partial fill: V4Swapper swaps with no price limit other than the pool's extreme sqrt price, so the full
+    ///      input is consumed only if the pool has liquidity to absorb it. A pool whose liquidity is concentrated in a narrow
+    ///      range consumes only part of a large input. The window spend and the cost basis must both use what actually
+    ///      left the vault, not the requested amount.
+    function test_window_aPartialFillCountsOnlyTheExecutedBaseAmount() public {
+        MockERC20 thin = _token("THIN", 18);
+        address rThin = makeAddr("rThin");
+        _fund(thin, lp, address(router), 1e30);
+        PoolKey memory kThin = _key(address(weth), address(thin), 3000, 60);
+        pm.initialize(kThin, SQRT_1_1);
+        vm.prank(lp);
+        router.modify(kThin, -60, 60, int256(1e18));
+        vm.prank(owner);
+        vault.configureToken(rThin, address(thin), 18, rWeth, 3000, 60);
+        MoochVault.Limits memory l = _lim();
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 5e18;
+        _setLim(l);
+        vm.warp(10_000);
+
+        uint256 wethBefore = weth.balanceOf(address(vault));
+        _mirror(_tx(), rWeth, rThin, 1e18, 1e12); // a low leader price keeps the guard out of the way
+        uint256 left = wethBefore - weth.balanceOf(address(vault));
+        assertGt(left, 0);
+        assertLt(left, 1e18, "the pool consumed only part of the requested input");
+        assertEq(_controls().windowSpent, left, "the window counts the executed amount");
+        assertEq(vault.costBasis(address(weth), address(thin)), left, "and so does the cost basis");
+        assertEq(_controls().windowRemaining, 5e18 - left);
+    }
+
+    function test_decimals_theGuardAlsoRunsWhenAnAlreadyConfiguredTokenGetsASecondPool() public {
+        address rUsdc = makeAddr("rUsdc");
+        PoolKey memory k = _key(address(six), address(tok), 3000, 60);
+        _fund(six, lp, address(router), 1e30);
+        _fund(tok, lp, address(router), 1e30);
+        pm.initialize(k, SQRT_1_1);
+        vm.startPrank(owner);
+        vault.configureBase(rUsdc, address(six), 6, _limits(1e12, 100));
+        vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsMismatch.selector, 18, 6));
+        vault.configureToken(rTok, address(tok), 6, rUsdc, 3000, 60); // rTok is already configured with 18
+        vault.configureToken(rTok, address(tok), 18, rUsdc, 3000, 60);
+        vm.stopPrank();
+    }
 }
