@@ -41,8 +41,12 @@ contract MoochWatcher is AbstractReactive {
     uint256 public constant TRANSFER_T = uint256(keccak256("Transfer(address,address,uint256)"));
     uint256 public constant SWAP_T =
         uint256(keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"));
-    /// @notice Minimum callback gas limit. A callback that performs a v4 swap used 160k to 178k gas in the spikes.
-    uint64 public constant MIN_CALLBACK_GAS = 250_000;
+    /// @notice Minimum callback gas limit. The costliest measured vault callback is the first-ever buy, which writes every
+    ///         ledger slot for the first time (289k in the unit environment); 500k leaves room for the risk-control writes
+    ///         that come next. Reactive bills on gas used, not gas requested, so the ceiling costs nothing at steady state.
+    uint64 public constant MIN_CALLBACK_GAS = 500_000;
+    /// @notice Maximum callback gas limit, kept at the 900k react cap.
+    uint64 public constant MAX_CALLBACK_GAS = 900_000;
 
     enum SkipReason {
         NativeLeg, // the swap used a native-currency pool; the native leg has no ERC20 Transfer, so it cannot be mirrored
@@ -80,6 +84,7 @@ contract MoochWatcher is AbstractReactive {
     error VaultAlreadySet();
     error ZeroAddress();
     error GasLimitTooLow();
+    error GasLimitTooHigh();
     error EmptyTokenList();
     error Retired();
     error AlreadyWatched();
@@ -142,7 +147,7 @@ contract MoochWatcher is AbstractReactive {
     /// @param poolManager_ The Uniswap v4 PoolManager on the origin chain.
     /// @param tokens_ Tokens the leader's swaps are followed for.
     /// @param pools_ Pools whose Swap logs corroborate (and, for native or unwatched-token pools, explain skipped) swaps.
-    /// @param callbackGasLimit_ Gas requested for each vault callback; at least `MIN_CALLBACK_GAS`.
+    /// @param callbackGasLimit_ Gas requested for each vault callback; between `MIN_CALLBACK_GAS` and `MAX_CALLBACK_GAS`.
     /// @dev The constructor subscribes on the Reactive system contract. On the Omni network that contract is always
     ///      present, so there is no separate "ReactVM" constructor path to skip; a deployment where it is absent reverts
     ///      rather than producing an inert watcher.
@@ -158,6 +163,7 @@ contract MoochWatcher is AbstractReactive {
         if (leader_ == address(0) || poolManager_ == address(0)) revert ZeroAddress();
         if (tokens_.length == 0) revert EmptyTokenList();
         if (callbackGasLimit_ < MIN_CALLBACK_GAS) revert GasLimitTooLow();
+        if (callbackGasLimit_ > MAX_CALLBACK_GAS) revert GasLimitTooHigh();
 
         OWNER = msg.sender;
         LEADER = leader_;

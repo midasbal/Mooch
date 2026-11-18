@@ -47,6 +47,13 @@ contract MoochIntegrationTest is V4Fixture {
     address internal other = makeAddr("other");
     uint256 internal nonce;
 
+    /// @dev The vault's outcome events only: `Mirrored` or `Skipped`. Bookkeeping events (`LeaderPositionUpdated`,
+    ///      `Realized`) are read separately where a test cares about them.
+    function _isOutcome(Vm.Log memory l) internal view returns (bool) {
+        return l.emitter == address(vault) && l.topics.length > 0
+            && (l.topics[0] == MIRRORED_SIG || l.topics[0] == SKIPPED_SIG);
+    }
+
     function setUp() public {
         sys = _etchSystem();
         pmU = _deployPoolManager();
@@ -73,7 +80,7 @@ contract MoochIntegrationTest is V4Fixture {
         tokens[1] = address(uTok);
         PoolKey[] memory pools = new PoolKey[](1);
         pools[0] = kU;
-        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, pools, 400_000);
+        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, pools, 500_000);
         vault = new MoochVault(
             IPayable(payable(proxy)),
             address(watcher),
@@ -134,12 +141,12 @@ contract MoochIntegrationTest is V4Fixture {
         Vm.Log[] memory all = vm.getRecordedLogs();
         uint256 n;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) n++;
+            if (_isOutcome(all[i])) n++;
         }
         mine = new Vm.Log[](n);
         n = 0;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) mine[n++] = all[i];
+            if (_isOutcome(all[i])) mine[n++] = all[i];
         }
     }
 
@@ -156,7 +163,7 @@ contract MoochIntegrationTest is V4Fixture {
         _deliverToWatcher(a, t1);
         assertEq(sys.cbCount(), 1, "the watcher requested one callback");
         MockSystem.Cb memory cb = sys.cbAt(0);
-        assertEq(cb.gasLimit, 400_000);
+        assertEq(cb.gasLimit, 500_000);
 
         uint256 wethBefore = bWeth.balanceOf(address(vault));
         Vm.Log[] memory ev = _runCallback(0);
@@ -268,13 +275,24 @@ contract MoochIntegrationTest is V4Fixture {
         vm.prank(proxy);
         uint256 g1 = gasleft();
         (bool ok,) = address(vault).call(data);
-        uint256 buyGas = g1 - gasleft();
+        uint256 firstBuyGas = g1 - gasleft();
         assertTrue(ok);
-        console2.log("vault.mirror() BUY gas", buyGas);
+        console2.log("vault.mirror() first BUY gas (every ledger slot is written for the first time)", firstBuyGas);
+
+        // a second buy: the ledgers already exist, so this is the steady-state cost
+        Vm.Log[] memory a2 = _leaderSwap(address(uWeth), 2e18);
+        _deliverToWatcher(a2, _tx());
+        bytes memory data1b = _inject(sys.cbAt(1).payload, address(watcher));
+        vm.prank(proxy);
+        uint256 g1b = gasleft();
+        (ok,) = address(vault).call(data1b);
+        uint256 buyGas = g1b - gasleft();
+        assertTrue(ok);
+        console2.log("vault.mirror() steady-state BUY gas", buyGas);
 
         Vm.Log[] memory b = _leaderSwap(address(uTok), 1e18);
         _deliverToWatcher(b, _tx());
-        bytes memory data2 = _inject(sys.cbAt(1).payload, address(watcher));
+        bytes memory data2 = _inject(sys.cbAt(2).payload, address(watcher));
         vm.prank(proxy);
         uint256 g2 = gasleft();
         (ok,) = address(vault).call(data2);
@@ -282,8 +300,14 @@ contract MoochIntegrationTest is V4Fixture {
         assertTrue(ok);
         console2.log("vault.mirror() SELL gas", sellGas);
 
-        assertLt(buyGas, 250_000, "a buy fits within the minimum callback gas");
-        assertLt(sellGas, 250_000, "a sell fits within the minimum callback gas");
+        // The callback gas the watcher requests must clear the worst case with real margin: the first-ever buy writes every
+        // ledger slot for the first time, and the risk-control writes still to come add to it.
+        uint256 requested = watcher.CALLBACK_GAS_LIMIT();
+        assertEq(requested, 500_000);
+        assertLt(firstBuyGas, requested, "the first buy fits within the requested callback gas");
+        assertLt(buyGas, requested, "a buy fits within the requested callback gas");
+        assertLt(sellGas, requested, "a sell fits within the requested callback gas");
+        assertGe(requested - firstBuyGas, 150_000, "at least 150k of headroom over the worst measured callback");
         assertLt(maxReact, 900_000);
     }
 }

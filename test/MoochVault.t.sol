@@ -46,6 +46,13 @@ contract MoochVaultTest is V4Fixture {
     uint8 internal constant PROV = PROVENANCE_DIRECT;
     uint256 internal nonce;
 
+    /// @dev The vault's outcome events only: `Mirrored` or `Skipped`. Bookkeeping events (`LeaderPositionUpdated`,
+    ///      `Realized`) are read separately where a test cares about them.
+    function _isOutcome(Vm.Log memory l) internal view returns (bool) {
+        return l.emitter == address(vault) && l.topics.length > 0
+            && (l.topics[0] == MIRRORED_SIG || l.topics[0] == SKIPPED_SIG);
+    }
+
     function setUp() public {
         pm = _deployPoolManager();
         router = new TestRouter(pm);
@@ -96,12 +103,12 @@ contract MoochVaultTest is V4Fixture {
         Vm.Log[] memory all = vm.getRecordedLogs();
         uint256 n;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) n++;
+            if (_isOutcome(all[i])) n++;
         }
         mine = new Vm.Log[](n);
         n = 0;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) mine[n++] = all[i];
+            if (_isOutcome(all[i])) mine[n++] = all[i];
         }
     }
 
@@ -119,12 +126,12 @@ contract MoochVaultTest is V4Fixture {
         Vm.Log[] memory all = vm.getRecordedLogs();
         uint256 n;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) n++;
+            if (_isOutcome(all[i])) n++;
         }
         mine = new Vm.Log[](n);
         n = 0;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) mine[n++] = all[i];
+            if (_isOutcome(all[i])) mine[n++] = all[i];
         }
     }
 
@@ -371,30 +378,32 @@ contract MoochVaultTest is V4Fixture {
         assertEq(vault.inventory(address(weth), address(tok)), got);
 
         uint256 wethBefore = weth.balanceOf(address(vault));
-        Vm.Log[] memory ev = _sell(5e17, 5e17); // the leader sells 0.5 token for 0.5 base: not clipped
+        // The leader bought 1e18 tokens (its tracked position) and now sells 5e17 of them: half. The follower sells half of
+        // its OWN inventory, which is a little under 5e17 because of the pool fee, not the leader's absolute 5e17.
+        Vm.Log[] memory ev = _sell(5e17, 5e17);
         (bool isBuy, uint256 amountIn, uint256 amountOut, bool clipped) = _mirrored(ev);
         assertFalse(isBuy);
-        assertEq(amountIn, 5e17);
+        assertEq(amountIn, got * 5e17 / 1e18, "half of the follower's inventory");
         assertFalse(clipped);
-        assertEq(vault.inventory(address(weth), address(tok)), got - 5e17);
+        assertEq(vault.inventory(address(weth), address(tok)), got - amountIn);
         assertEq(weth.balanceOf(address(vault)), wethBefore + amountOut);
-        assertEq(tok.balanceOf(address(vault)), got - 5e17);
+        assertEq(tok.balanceOf(address(vault)), got - amountIn);
     }
 
-    function test_sell_largerThanInventory_isClippedToInventory() public {
-        Vm.Log[] memory b = _buy(1e18, 1e18);
+    function test_sell_largerThanTrackedPosition_clampsToTheFullInventory() public {
+        Vm.Log[] memory b = _buy(1e18, 1e18); // the leader's tracked position is 1e18
         (,, uint256 got,) = _mirrored(b);
-        Vm.Log[] memory ev = _sell(1e18, 1e18); // the leader sells 1 token; inventory is about 0.997
+        Vm.Log[] memory ev = _sell(2e18, 2e18); // the leader sells 2: more than it was seen to buy
         (, uint256 amountIn,, bool clipped) = _mirrored(ev);
         assertEq(amountIn, got, "sells all of the inventory and no more");
-        assertTrue(clipped);
+        assertTrue(clipped, "the fraction was clamped to 1");
         assertEq(vault.inventory(address(weth), address(tok)), 0);
         assertEq(tok.balanceOf(address(vault)), 0);
     }
 
-    /// @dev Exits are bounded by inventory, never by the per-trade cap. With a tiny cap and several small mirrored buys,
-    ///      a leader sell larger than the cap (in either token or base terms) sells the leader's full token amount.
-    function test_sell_isBoundedByInventoryNotByThePerTradeCap() public {
+    /// @dev Exits are proportional and never limited by the per-trade cap. With a tiny cap and several small mirrored buys,
+    ///      a sale worth more than the cap still sells its full proportional share of the inventory.
+    function test_sell_isProportionalAndNotLimitedByThePerTradeCap() public {
         vm.prank(owner);
         vault.setLimits(rWeth, _limits(1e17, 100)); // cap 0.1 base per buy
         _buy(1e17, 1e17);
@@ -402,12 +411,14 @@ contract MoochVaultTest is V4Fixture {
         _buy(1e17, 1e17);
         uint256 inv = vault.inventory(address(weth), address(tok)); // about 0.299
         assertGt(inv, 2.9e17);
-        Vm.Log[] memory ev = _sell(2.5e17, 2.5e17); // the leader sells 0.25 tokens: above the 0.1 cap, below inventory
+        // The leader's tracked position is 3e17 (three buys of 1e17). It sells 2.5e17 of it: 5/6.
+        Vm.Log[] memory ev = _sell(2.5e17, 2.5e17);
         (, uint256 amountIn,, bool clipped) = _mirrored(ev);
-        assertEq(amountIn, 2.5e17, "the leader's full sell amount, not the cap");
+        uint256 fraction = uint256(2.5e17) * 1e18 / 3e17;
+        assertEq(amountIn, inv * fraction / 1e18, "the proportional share of the inventory, not the cap");
         assertGt(amountIn, _cap(), "larger than the cap");
-        assertFalse(clipped, "clipped only when clamped to inventory");
-        assertEq(vault.inventory(address(weth), address(tok)), inv - 2.5e17);
+        assertFalse(clipped, "the fraction was not clamped");
+        assertEq(vault.inventory(address(weth), address(tok)), inv - amountIn);
     }
 
     /// @dev A leader full exit larger than both the cap and the vault's inventory fully unwinds the mirrored position in a
@@ -576,12 +587,12 @@ contract MoochVaultTest is V4Fixture {
     function _vaultEvents(Vm.Log[] memory all) internal view returns (Vm.Log[] memory mine) {
         uint256 n;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) n++;
+            if (_isOutcome(all[i])) n++;
         }
         mine = new Vm.Log[](n);
         n = 0;
         for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault)) mine[n++] = all[i];
+            if (_isOutcome(all[i])) mine[n++] = all[i];
         }
     }
 
@@ -915,5 +926,584 @@ contract MoochVaultTest is V4Fixture {
         assertEq(ev[0].topics[0], SKIPPED_SIG);
         (,, uint8 prov) = abi.decode(ev[0].data, (address, address, uint8));
         assertEq(prov, 9, "a skip records the provenance too");
+    }
+
+    // ================================================================== leader position, proportional exits, accounting
+
+    bytes32 internal constant POSITION_SIG = keccak256("LeaderPositionUpdated(bytes32,address,uint256,uint256)");
+    bytes32 internal constant REALIZED_SIG = keccak256("Realized(bytes32,address,address,uint256,int256)");
+    address internal trader = makeAddr("trader");
+
+    function _pos() internal view returns (uint256) {
+        return vault.leaderPosition(rTok);
+    }
+
+    function _inv() internal view returns (uint256) {
+        return vault.inventory(address(weth), address(tok));
+    }
+
+    function _cb() internal view returns (uint256) {
+        return vault.costBasis(address(weth), address(tok));
+    }
+
+    function _total() internal view returns (uint256) {
+        return vault.totalCostBasis(address(weth));
+    }
+
+    function _pnl() internal view returns (int256) {
+        return vault.realizedPnl(address(weth));
+    }
+
+    /// @dev Move the vault's pool price by trading `amount` of `tokenIn` through it from a third party.
+    function _movePool(address tokenIn, uint256 amount) internal {
+        address other = tokenIn == address(weth) ? address(tok) : address(weth);
+        MockERC20(tokenIn).mint(trader, amount);
+        vm.startPrank(trader);
+        MockERC20(tokenIn).approve(address(router), type(uint256).max);
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(kPool, tokenIn < other, amount);
+        router.swapPath(h);
+        vm.stopPrank();
+    }
+
+    /// @dev Every event the vault emits for one mirror call (outcome and bookkeeping).
+    function _mirrorAll(bytes32 txh, address sold, address bought, uint256 amtSold, uint256 amtBought)
+        internal
+        returns (Vm.Log[] memory mine)
+    {
+        vm.recordLogs();
+        vm.prank(proxy);
+        vault.mirror(watcher, txh, leader, sold, bought, amtSold, amtBought, PROV);
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        uint256 n;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(vault)) n++;
+        }
+        mine = new Vm.Log[](n);
+        n = 0;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(vault)) mine[n++] = all[i];
+        }
+    }
+
+    function _realized(Vm.Log[] memory ev) internal pure returns (uint256 released, int256 pnl, uint256 count) {
+        for (uint256 i = 0; i < ev.length; i++) {
+            if (ev[i].topics[0] != REALIZED_SIG) continue;
+            (, released, pnl) = abi.decode(ev[i].data, (address, uint256, int256));
+            count++;
+        }
+    }
+
+    function _positionEvent(Vm.Log[] memory ev) internal pure returns (uint256 before_, uint256 after_, uint256 count) {
+        for (uint256 i = 0; i < ev.length; i++) {
+            if (ev[i].topics[0] != POSITION_SIG) continue;
+            (before_, after_) = abi.decode(ev[i].data, (uint256, uint256));
+            count++;
+        }
+    }
+
+    // ------------------------------------------------------------------ leader position
+
+    function test_leaderPosition_buyAddsAmountBoughtSellSubtractsAmountSoldFlooredAtZero() public {
+        assertEq(_pos(), 0);
+        _buy(4e17, 4e17);
+        assertEq(_pos(), 4e17);
+        _buy(2e17, 3e17);
+        assertEq(_pos(), 7e17, "adds the amount the leader received");
+        _sell(1e17, 1e17);
+        assertEq(_pos(), 6e17, "subtracts the amount the leader sold");
+        _sell(50e18, 50e18);
+        assertEq(_pos(), 0, "floored at zero when the leader sells more than it was seen to hold");
+    }
+
+    function test_leaderPosition_isKeyedByOriginTokenAndEmitsItsChange() public {
+        Vm.Log[] memory ev = _mirrorAll(_tx(), rWeth, rTok, 3e17, 5e17);
+        (uint256 before_, uint256 after_, uint256 count) = _positionEvent(ev);
+        assertEq(count, 1);
+        assertEq(before_, 0);
+        assertEq(after_, 5e17);
+        assertEq(vault.leaderPosition(rTok), 5e17);
+        assertEq(vault.leaderPosition(address(tok)), 0, "keyed by the origin-chain token, not the local one");
+    }
+
+    function test_leaderPosition_advancesEvenWhenTheFollowerDoesNotTrade() public {
+        // Disabled
+        vm.prank(owner);
+        vault.setEnabled(false);
+        assertEq(uint256(_skipped(_buy(3e17, 3e17))), uint256(MoochVault.SkipReason.Disabled));
+        assertEq(_pos(), 3e17, "disabled");
+        vm.prank(owner);
+        vault.setEnabled(true);
+
+        // GuardTripped
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rWeth, rTok, 1e18, 2e18))), uint256(MoochVault.SkipReason.GuardTripped)
+        );
+        assertEq(_pos(), 3e17 + 2e18, "guard tripped");
+
+        // ZeroSize (a leader price so low the minimum output rounds to zero)
+        assertEq(uint256(_skipped(_mirror(_tx(), rWeth, rTok, 1e18, 1))), uint256(MoochVault.SkipReason.ZeroSize));
+        assertEq(_pos(), 3e17 + 2e18 + 1, "zero size");
+
+        // SwapFailed
+        vm.mockCallRevert(address(weth), abi.encodeWithSelector(weth.transfer.selector), "frozen");
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed));
+        vm.clearMockedCalls();
+        assertEq(_pos(), 3e17 + 2e18 + 1 + 1e17, "swap failed");
+
+        // InsufficientFunds
+        uint256 allWeth = weth.balanceOf(address(vault));
+        vm.prank(owner);
+        vault.withdraw(address(weth), allWeth);
+        assertEq(uint256(_skipped(_buy(5e17, 5e17))), uint256(MoochVault.SkipReason.InsufficientFunds));
+        assertEq(_pos(), 3e17 + 2e18 + 1 + 1e17 + 5e17, "no funds");
+
+        // UnsupportedToken: a token that is not allowlisted is still attributed to the leader
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rWeth, rOther, 1e18, 7e17))),
+            uint256(MoochVault.SkipReason.UnsupportedToken)
+        );
+        assertEq(vault.leaderPosition(rOther), 7e17, "unsupported token");
+
+        // no inventory was ever created and nothing was accounted
+        assertEq(_inv(), 0);
+        assertEq(_cb(), 0);
+        assertEq(_total(), 0);
+    }
+
+    function test_leaderPosition_isNotAdvancedForFillsThatCannotBeAttributed() public {
+        // a different leader
+        vm.recordLogs();
+        vm.prank(proxy);
+        vault.mirror(watcher, _tx(), stranger, rWeth, rTok, 1e18, 1e18, PROV);
+        vm.getRecordedLogs();
+        assertEq(_pos(), 0, "wrong leader");
+        // zero amounts
+        _buy(0, 1e18);
+        _buy(1e18, 0);
+        assertEq(_pos(), 0, "invalid payload");
+        // neither or both sides a base
+        _mirror(_tx(), rTok, rOther, 1e18, 1e18);
+        assertEq(_pos(), 0, "no base");
+        assertEq(vault.leaderPosition(rOther), 0);
+        _addUsdcBase();
+        _mirror(_tx(), rWeth, rUsdc, 1e18, 1e18);
+        assertEq(vault.leaderPosition(rWeth), 0, "two bases");
+        assertEq(vault.leaderPosition(rUsdc), 0, "two bases");
+    }
+
+    function test_leaderPosition_isTrackedPerTokenAcrossBases() public {
+        _addUsdcBase();
+        _buy(3e17, 3e17); // against WETH
+        assertEq(_pos(), 3e17);
+        // the leader exits half into USDC: the follower holds nothing against USDC, but the leader's position still falls
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rTok, rUsdc, 1e17, 1e17))),
+            uint256(MoochVault.SkipReason.InsufficientInventory)
+        );
+        assertEq(_pos(), 2e17, "the leader's position is a fact about the leader, whichever base it exited into");
+        assertGt(_inv(), 0, "the WETH inventory is untouched");
+    }
+
+    // ------------------------------------------------------------------ proportional exits
+
+    function test_proportionalExit_followerSmallerThanLeader_leaderSellsHalf_followerSellsHalfOfItsOwn() public {
+        // The leader buys 10 tokens' worth; the follower's cap holds it to 1 base.
+        (, uint256 spent, uint256 got, bool clippedBuy) = _mirrored(_buy(10e18, 10e18));
+        assertEq(spent, 1e18);
+        assertTrue(clippedBuy);
+        assertEq(_pos(), 10e18);
+
+        // The leader sells half of its position. The leader's amount (5e18) is far more than the follower holds.
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(5e18, 5e18));
+        assertEq(sold, got * 5e17 / 1e18, "half of the follower's OWN inventory");
+        assertLt(sold, got, "not a full exit, which absolute sizing would have produced");
+        assertFalse(clipped);
+        assertEq(_inv(), got - sold);
+        assertEq(_pos(), 5e18);
+    }
+
+    function test_proportionalExit_leaderFullExit_clampsToAFullFollowerExit_everyLedgerReachesZero() public {
+        (,, uint256 got,) = _mirrored(_buy(10e18, 10e18));
+        _mirrored(_sell(5e18, 5e18)); // half
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(5e18, 5e18)); // the rest
+        assertFalse(clipped, "an exact full exit is f = 1, not a clamp");
+        assertEq(_pos(), 0, "leader position");
+        assertEq(_inv(), 0, "follower inventory");
+        assertEq(tok.balanceOf(address(vault)), 0);
+        assertEq(_cb(), 0, "this token's cost basis");
+        assertEq(_total(), 0, "total cost basis");
+        assertEq(got, got * 5e17 / 1e18 + sold, "the two exits sum to everything");
+    }
+
+    function test_proportionalExit_leaderSellsMoreThanTheTrackedPosition_clampsWithoutUnderflow() public {
+        (,, uint256 got,) = _mirrored(_buy(2e18, 2e18)); // tracked position 2e18
+        // The leader sells 5e18: part of it from a holding this vault never saw opened.
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(5e18, 5e18));
+        assertEq(sold, got, "a full exit of what the follower holds");
+        assertTrue(clipped, "the fraction was clamped to 1");
+        assertEq(_pos(), 0, "the leader position floors at zero");
+        assertEq(_inv(), 0);
+        assertEq(_cb(), 0);
+        assertEq(_total(), 0);
+    }
+
+    function test_proportionalExit_zeroLeaderPositionFallback_exitsTheWholeRemainingInventory() public {
+        tok.mint(address(vault), 50e18); // held but never mirrored in: it must stay untouched
+        (,, uint256 got,) = _mirrored(_buy(1e18, 1e18)); // position 1e18, inventory `got`
+        // The leader's entire tracked position is sold at a fill price the pool cannot honour, so the follower's exit trips
+        // the guard. The leader position is now zero while the follower still holds its inventory.
+        assertEq(uint256(_skipped(_sell(1e18, 2e18))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(_pos(), 0);
+        assertEq(_inv(), got, "the follower is still holding");
+
+        // A later leader sale of any size, with no tracked position to scale by, exits the entire remaining inventory.
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(1e12, 1e12));
+        assertEq(sold, got, "the whole remaining inventory, not 1e12");
+        assertTrue(clipped, "the zero-position branch is reported as clipped");
+        assertEq(_inv(), 0);
+        assertEq(_cb(), 0);
+        assertEq(tok.balanceOf(address(vault)), 50e18, "tokens that were never mirrored in are untouched");
+    }
+
+    function test_proportionalExit_zeroPositionAndNoInventory_isSkipped() public {
+        assertEq(uint256(_skipped(_sell(1e18, 1e18))), uint256(MoochVault.SkipReason.InsufficientInventory));
+        assertEq(_pos(), 0);
+        assertEq(_pnl(), 0);
+    }
+
+    // ------------------------------------------------------------------ dust and rounding
+
+    function test_dust_aFractionThatRoundsToNothingIsSkippedAndTheLedgersDoNotMove() public {
+        vm.prank(owner);
+        vault.setLimits(rWeth, _limits(1e6, 100));
+        _mirrored(_buy(1e6, 1e6)); // inventory about 997k, position 1e6
+        uint256 inv = _inv();
+        uint256 cb = _cb();
+        assertGt(inv, 0);
+        // The leader sells 1 of 1,000,000 units: f = 1e-6, and 997k * 1e-6 floors to 0
+        assertEq(uint256(_skipped(_sell(1, 1))), uint256(MoochVault.SkipReason.ZeroSize));
+        assertEq(_pos(), 1e6 - 1, "the leader's position still falls");
+        assertEq(_inv(), inv, "inventory unchanged");
+        assertEq(_cb(), cb, "cost basis unchanged");
+        assertEq(_pnl(), 0, "no PnL");
+        // the final exit still clears everything, so rounding does not strand a remainder
+        (, uint256 sold,,) = _mirrored(_sell(1e6 - 1, 1e6 - 1));
+        assertEq(sold, inv);
+        assertEq(_inv(), 0);
+        assertEq(_cb(), 0);
+    }
+
+    function test_dust_aSingleWeiOfInventoryBelowTheMinimumOutResolutionCannotBeSold_andNothingUnderflows() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 bal = tok.balanceOf(address(vault));
+        vm.prank(owner);
+        vault.withdraw(address(tok), bal - 1); // leave 1 wei
+        assertEq(_inv(), 1);
+        assertLe(_cb(), 2, "cost basis shrank in proportion");
+        assertEq(_total(), _cb());
+        // a full leader exit: f = 1, amountIn = 1, but a 1 wei sale has a minimum output that rounds to zero
+        assertEq(uint256(_skipped(_sell(1e18, 1e18))), uint256(MoochVault.SkipReason.ZeroSize));
+        assertEq(_inv(), 1, "the dust remains; it is the owner's to withdraw");
+        assertEq(_pos(), 0);
+        assertEq(_total(), _cb());
+    }
+
+    // ------------------------------------------------------------------ cost basis and realized PnL
+
+    function test_accounting_buyAddsTheBaseActuallySpentToTokenAndTotal() public {
+        (, uint256 s1,,) = _mirrored(_buy(1e18, 1e18));
+        (, uint256 s2,,) = _mirrored(_buy(5e17, 5e17));
+        assertEq(_cb(), s1 + s2);
+        assertEq(_total(), s1 + s2);
+        assertEq(_pnl(), 0);
+    }
+
+    function test_accounting_buyBuyPartialSellFullSell_profitableExit() public {
+        _mirrored(_buy(1e18, 1e18));
+        _mirrored(_buy(1e18, 1e18));
+        assertEq(_pos(), 2e18);
+        uint256 cb0 = _cb();
+        uint256 inv0 = _inv();
+        assertEq(cb0, 2e18);
+        assertEq(_total(), 2e18);
+
+        _movePool(address(weth), 8e22); // the token becomes more expensive in WETH
+
+        // partial exit: the leader sells half of its position (claimed fill price 1.0, the pool now pays more)
+        Vm.Log[] memory ev = _mirrorAll(_tx(), rTok, rWeth, 1e18, 1e18);
+        (, uint256 sold, uint256 out,) = _mirrored(_only(ev));
+        (uint256 released, int256 pnl1, uint256 n) = _realized(ev);
+        assertEq(n, 1);
+        assertEq(sold, inv0 * 5e17 / 1e18, "half of the follower's inventory");
+        assertEq(released, cb0 * sold / inv0, "average cost: cost basis x executed input / inventory before");
+        assertEq(pnl1, int256(out) - int256(released));
+        assertGt(pnl1, 0, "sold into a higher price: a profit");
+        assertEq(_cb(), cb0 - released);
+        assertEq(_total(), cb0 - released);
+        assertEq(_inv(), inv0 - sold);
+        assertEq(_pnl(), pnl1);
+        assertEq(_pos(), 1e18);
+
+        // full exit: the rest
+        ev = _mirrorAll(_tx(), rTok, rWeth, 1e18, 1e18);
+        (, uint256 sold2, uint256 out2,) = _mirrored(_only(ev));
+        (uint256 released2, int256 pnl2,) = _realized(ev);
+        assertEq(sold2, inv0 - sold, "everything that was left");
+        assertEq(released2, cb0 - released, "the last release takes all remaining cost basis");
+        assertEq(pnl2, int256(out2) - int256(released2));
+        assertEq(_pnl(), pnl1 + pnl2);
+        assertGt(_pnl(), 0, "profitable overall");
+        assertEq(_cb(), 0);
+        assertEq(_total(), 0);
+        assertEq(_inv(), 0);
+        assertEq(_pos(), 0);
+    }
+
+    function test_accounting_buyBuyPartialSellFullSell_losingExit() public {
+        _mirrored(_buy(1e18, 1e18));
+        _mirrored(_buy(1e18, 1e18));
+        uint256 cb0 = _cb();
+        uint256 inv0 = _inv();
+
+        _movePool(address(tok), 8e22); // the token becomes cheaper in WETH
+
+        // the leader's fill is claimed at 0.8 so the guard (relative to the leader's price) lets the follower exit
+        Vm.Log[] memory ev = _mirrorAll(_tx(), rTok, rWeth, 1e18, 8e17);
+        (, uint256 sold, uint256 out,) = _mirrored(_only(ev));
+        (uint256 released, int256 pnl1,) = _realized(ev);
+        assertEq(sold, inv0 / 2);
+        assertEq(released, cb0 * sold / inv0);
+        assertLt(out, released, "sold below cost");
+        assertLt(pnl1, 0, "a loss");
+        assertEq(_pnl(), pnl1);
+
+        ev = _mirrorAll(_tx(), rTok, rWeth, 1e18, 8e17);
+        (, uint256 sold2, uint256 out2,) = _mirrored(_only(ev));
+        (uint256 released2, int256 pnl2,) = _realized(ev);
+        assertEq(sold2, inv0 - sold);
+        assertEq(released + released2, cb0, "all cost basis released across the two exits");
+        assertEq(pnl2, int256(out2) - int256(released2));
+        assertLt(_pnl(), 0, "a loss overall");
+        assertEq(_pnl(), pnl1 + pnl2);
+        assertEq(_cb(), 0);
+        assertEq(_total(), 0);
+        assertEq(_inv(), 0);
+    }
+
+    function test_accounting_aSkippedSellChangesNoLedgerExceptTheLeaderPosition() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 cb = _cb();
+        uint256 total = _total();
+        uint256 inv = _inv();
+        assertEq(uint256(_skipped(_sell(5e17, 1e18))), uint256(MoochVault.SkipReason.GuardTripped)); // fill claimed at 2.0
+        assertEq(_cb(), cb);
+        assertEq(_total(), total);
+        assertEq(_inv(), inv);
+        assertEq(_pnl(), 0);
+        assertEq(_pos(), 5e17, "only the leader position moved");
+    }
+
+    function test_accounting_ownerWithdrawalReleasesCostBasisInProportionAndLeavesPnlAlone() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 cb0 = _cb();
+        uint256 inv0 = _inv();
+        uint256 bal = tok.balanceOf(address(vault));
+        vm.prank(owner);
+        vault.withdraw(address(tok), bal / 2);
+        uint256 kept = bal - bal / 2;
+        assertEq(_inv(), kept);
+        assertEq(_cb(), cb0 * kept / inv0, "cost basis scaled with the inventory");
+        assertEq(_total(), _cb());
+        assertEq(_pnl(), 0, "taking tokens out is not a gain or a loss");
+        // exiting what is left releases exactly what is left
+        Vm.Log[] memory ev = _mirrorAll(_tx(), rTok, rWeth, 1e18, 1e18);
+        (uint256 released,,) = _realized(ev);
+        assertEq(released, cb0 * kept / inv0);
+        assertEq(_cb(), 0);
+        assertEq(_total(), 0);
+    }
+
+    function test_accounting_partialFillUsesTheInputThatActuallyLeftTheVault() public {
+        // A pool with liquidity only within +-60 ticks: a large buy fills only the part the pool can absorb.
+        MockERC20 thin = _token("THIN", 18);
+        address rThin = makeAddr("rThin");
+        _fund(thin, lp, address(router), 1e30);
+        PoolKey memory kThin = _key(address(weth), address(thin), 3000, 60);
+        pm.initialize(kThin, SQRT_1_1);
+        vm.prank(lp);
+        router.modify(kThin, -60, 60, int256(1e18));
+        vm.prank(owner);
+        vault.configureToken(rThin, address(thin), 18, rWeth, 3000, 60);
+
+        uint256 wethBefore = weth.balanceOf(address(vault));
+        // a fill price so low that the minimum output is trivial: this isolates the accounting from the guard
+        Vm.Log[] memory ev = _mirror(_tx(), rWeth, rThin, 1e18, 1e12);
+        (, uint256 spent, uint256 out,) = _decodeLoose(ev);
+        uint256 left = wethBefore - weth.balanceOf(address(vault));
+        assertEq(spent, left, "the event and the ledgers use the input that actually left the vault");
+        assertLt(spent, 1e18, "only part of the requested 1e18 could be filled");
+        assertGt(spent, 0);
+        assertEq(vault.costBasis(address(weth), address(thin)), spent, "cost basis is what was actually spent");
+        assertEq(vault.totalCostBasis(address(weth)), spent);
+        assertEq(vault.inventory(address(weth), address(thin)), out);
+        assertEq(thin.balanceOf(address(vault)), out);
+    }
+
+    // ------------------------------------------------------------------ replay
+
+    function test_dedup_aReplayNeverDoubleUpdatesPositionOrCostBasis() public {
+        bytes32 buyTx = _tx();
+        _mirror(buyTx, rWeth, rTok, 5e17, 5e17);
+        uint256 pos = _pos();
+        uint256 cb = _cb();
+        uint256 total = _total();
+        uint256 inv = _inv();
+        assertEq(uint256(_skipped(_mirror(buyTx, rWeth, rTok, 5e17, 5e17))), uint256(MoochVault.SkipReason.Duplicate));
+        assertEq(_pos(), pos);
+        assertEq(_cb(), cb);
+        assertEq(_total(), total);
+        assertEq(_inv(), inv);
+
+        bytes32 sellTx = _tx();
+        _mirrored(_mirror(sellTx, rTok, rWeth, 2e17, 2e17));
+        uint256 pos2 = _pos();
+        uint256 cb2 = _cb();
+        int256 pnl = _pnl();
+        uint256 inv2 = _inv();
+        Vm.Log[] memory replay = _mirrorAll(sellTx, rTok, rWeth, 2e17, 2e17);
+        (,, uint256 posEvents) = _positionEvent(replay);
+        (,, uint256 realizedEvents) = _realized(replay);
+        assertEq(posEvents, 0, "no position event on a replay");
+        assertEq(realizedEvents, 0);
+        assertEq(_pos(), pos2);
+        assertEq(_cb(), cb2);
+        assertEq(_pnl(), pnl);
+        assertEq(_inv(), inv2);
+    }
+
+    // ------------------------------------------------------------------ stateful invariants
+
+    /// @dev A random sequence of buys, sells and owner withdrawals across two tokens. After every step: inventory never
+    ///      exceeds the balance, an empty inventory has no cost basis, total cost basis is exactly the sum of the tokens',
+    ///      and the leader position equals an independent shadow of the leader's fills.
+    function testFuzz_accountingInvariantsHoldAcrossRandomSequences(uint256 seed) public {
+        MockERC20 tok2 = _token("TOK2", 18);
+        address rTok2 = makeAddr("rTok2");
+        _fund(tok2, lp, address(router), 1e30);
+        _seed(pm, router, _key(address(weth), address(tok2), 3000, 60), lp, 1e24, 0);
+        vm.prank(owner);
+        vault.configureToken(rTok2, address(tok2), 18, rWeth, 3000, 60);
+        weth.mint(address(vault), 1000e18);
+
+        uint256 shadow1;
+        uint256 shadow2;
+        for (uint256 i = 0; i < 16; i++) {
+            uint256 h = uint256(keccak256(abi.encode(seed, i)));
+            uint256 op = h % 6;
+            uint256 amount = bound(h >> 8, 1e12, 5e18);
+            uint256 pct = 90 + ((h >> 40) % 21); // the leader's fill price, 0.90 to 1.10
+            if (op == 0 || op == 1) {
+                address t = op == 0 ? rTok : rTok2;
+                uint256 bought = amount * pct / 100;
+                _mirror(_tx(), rWeth, t, amount, bought);
+                if (op == 0) shadow1 += bought;
+                else shadow2 += bought;
+            } else if (op == 2 || op == 3) {
+                address t = op == 2 ? rTok : rTok2;
+                uint256 gotBase = amount * pct / 100;
+                _mirror(_tx(), t, rWeth, amount, gotBase);
+                if (op == 2) shadow1 = shadow1 > amount ? shadow1 - amount : 0;
+                else shadow2 = shadow2 > amount ? shadow2 - amount : 0;
+            } else {
+                MockERC20 t = op == 4 ? tok : tok2;
+                uint256 bal = t.balanceOf(address(vault));
+                if (bal > 0) {
+                    vm.prank(owner);
+                    vault.withdraw(address(t), bal * (1 + (h >> 60) % 99) / 100);
+                }
+            }
+            for (uint256 k = 0; k < 2; k++) {
+                address lt = k == 0 ? address(tok) : address(tok2);
+                assertLe(
+                    vault.inventory(address(weth), lt), MockERC20(lt).balanceOf(address(vault)), "inventory <= balance"
+                );
+                if (vault.inventory(address(weth), lt) == 0) {
+                    assertEq(vault.costBasis(address(weth), lt), 0, "empty inventory, no cost basis");
+                }
+            }
+            assertEq(
+                vault.totalCostBasis(address(weth)),
+                vault.costBasis(address(weth), address(tok)) + vault.costBasis(address(weth), address(tok2)),
+                "total = sum"
+            );
+            assertEq(vault.leaderPosition(rTok), shadow1, "leader position, token 1");
+            assertEq(vault.leaderPosition(rTok2), shadow2, "leader position, token 2");
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers for the section above
+
+    /// @dev The single outcome event out of a mixed event list.
+    function _only(Vm.Log[] memory all) internal view returns (Vm.Log[] memory one) {
+        uint256 n;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (_isOutcome(all[i])) n++;
+        }
+        one = new Vm.Log[](n);
+        n = 0;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (_isOutcome(all[i])) one[n++] = all[i];
+        }
+    }
+
+    /// @dev Like `_mirrored` but for any base and token (no assertions about which).
+    function _decodeLoose(Vm.Log[] memory ev)
+        internal
+        pure
+        returns (bool isBuy, uint256 amountIn, uint256 amountOut, bool clipped)
+    {
+        require(ev.length == 1 && ev[0].topics[0] == MIRRORED_SIG, "expected one Mirrored");
+        (isBuy,, amountIn, amountOut, clipped,) = abi.decode(ev[0].data, (bool, address, uint256, uint256, bool, uint8));
+    }
+
+    // ------------------------------------------------------------------ fraction on very large amounts
+
+    /// @dev The tracked position is 1 and the leader's sale is `type(uint256).max`. Computing the fraction as
+    ///      mulDiv(amountSold, 1e18, 1) would not fit in 256 bits and would revert the whole callback; the vault saturates
+    ///      to a full exit first, so the largest possible amount cannot make a callback fail.
+    function test_fraction_aSaleOfTheLargestPossibleAmountAgainstATinyPositionIsAFullExitNotARevert() public {
+        _mirrored(_buy(1e18, 1e18)); // position 1e18, inventory about 0.997e18
+        // reduce the tracked position to exactly 1 without touching inventory (a sale the guard rejects)
+        assertEq(uint256(_skipped(_sell(1e18 - 1, 2 * (1e18 - 1)))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(_pos(), 1);
+        uint256 inv = _inv();
+        assertGt(inv, 0);
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(type(uint256).max, type(uint256).max));
+        assertEq(sold, inv, "a full exit");
+        assertTrue(clipped, "the leader sold more than its tracked position");
+        assertEq(_inv(), 0);
+        assertEq(_pos(), 0);
+        assertEq(_cb(), 0);
+    }
+
+    /// @dev Amounts at the largest size the watcher can forward (it drops any leg above uint128) against a position of the
+    ///      same scale: the fraction is exact to the last digit and nothing overflows.
+    function test_fraction_isExactAtTheLargestAmountsTheWatcherCanForward() public {
+        _mirrored(_buy(1e18, 1e18));
+        // a huge leader buy the pool cannot honour: skipped, but the position is recorded
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rWeth, rTok, 1e18, type(uint128).max))),
+            uint256(MoochVault.SkipReason.GuardTripped)
+        );
+        uint256 pos = _pos();
+        assertEq(pos, 1e18 + uint256(type(uint128).max));
+        uint256 inv = _inv();
+        uint256 sale = type(uint128).max / 2;
+        (, uint256 sold,, bool clipped) = _mirrored(_sell(sale, sale));
+        uint256 fraction = sale * 1e18 / pos; // fits in 256 bits here, so the plain expression is the reference
+        assertEq(sold, inv * fraction / 1e18);
+        assertFalse(clipped);
+        assertEq(_pos(), pos - sale);
     }
 }

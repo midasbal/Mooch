@@ -8,6 +8,7 @@ import {Currency} from "v4-core/types/Currency.sol";
 import {BalanceDelta} from "v4-core/types/BalanceDelta.sol";
 import {SwapParams} from "v4-core/types/PoolOperation.sol";
 import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {SafeCast} from "v4-core/libraries/SafeCast.sol";
 import {SafeTransfer} from "./SafeTransfer.sol";
 
 /// @title V4Swapper
@@ -45,7 +46,7 @@ abstract contract V4Swapper is IUnlockCallback {
         SwapRequest memory r = abi.decode(data, (SwapRequest));
 
         uint160 limit = r.zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
-        BalanceDelta d = POOL_MANAGER.swap(r.key, SwapParams(r.zeroForOne, -int256(r.amountIn), limit), "");
+        BalanceDelta d = POOL_MANAGER.swap(r.key, SwapParams(r.zeroForOne, -SafeCast.toInt256(r.amountIn), limit), "");
 
         (Currency cIn, Currency cOut, int128 owed, int128 got) = r.zeroForOne
             ? (r.key.currency0, r.key.currency1, d.amount0(), d.amount1())

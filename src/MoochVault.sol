@@ -8,6 +8,7 @@ import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {Currency} from "v4-core/types/Currency.sol";
 import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {FullMath} from "v4-core/libraries/FullMath.sol";
+import {SafeCast} from "v4-core/libraries/SafeCast.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
 
 import {IMoochVault} from "./interfaces/IMoochVault.sol";
@@ -44,13 +45,29 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        buy by mirroring, even if it holds more of that token.
 ///      - Size is never proportional to the leader (the leader's balance is not observable). A mirrored BUY uses the
 ///        leader's own notional in base-asset terms, clipped to the base's `perTradeCap` and to what the vault can afford,
-///        so a follower never buys more than the leader did nor more than the cap. A mirrored SELL sells the leader's
-///        token amount bounded only by mirrored inventory: the cap limits exposure, exits are never throttled.
+///        so a follower never buys more than the leader did nor more than the cap. A mirrored SELL is proportional: it sells
+///        the fraction of the follower's own inventory that the leader sold of the leader's tracked position (see
+///        "Leader position and proportional exits"). The cap limits exposure; exits are never throttled.
 ///      - Price safety: the leader's fill price (amountBought / amountSold, carried in the callback) sets the expected
 ///        output. The swap must return at least that minus the base's `maxSlippageBps`, otherwise it reverts and is
 ///        reported as a skipped trade. This is a guard relative to the leader's price, not an oracle.
 ///      - Idempotency: each leader transaction is handled at most once (`processed`).
 ///      - Every outcome that is not a trade is an event, so silent divergence from the leader is observable.
+///
+/// @dev Leader position and proportional exits
+///      `leaderPosition[remoteToken]` is a running record, in origin-token units, of what the leader holds of a token as
+///      far as this vault has been told: it rises by `amountBought` on every leader buy and falls by `amountSold` (floored
+///      at zero) on every leader sell. It is a fact about the leader, so it is updated on every processed fill of the
+///      followed leader that can be attributed to a token, whether or not the follower's trade executes, is clipped or
+///      is skipped. A leader sell of fraction f = min(amountSold / positionBefore, 1) makes the vault sell f of its OWN
+///      inventory, so a follower whose buys were capped or skipped still exits in proportion to what the leader sold.
+///      With no tracked position there is no fraction to compute and the vault sells its whole remaining inventory.
+///
+/// @dev Cost basis and realized PnL (accounting only; nothing reads these yet)
+///      Per local base and local token the vault keeps `costBasis` (base spent on the inventory still held), per base
+///      `totalCostBasis`, and per base a signed `realizedPnl`. A buy adds the base actually spent. A sell releases
+///      `costBasis * executedInput / inventoryBefore` (average cost) and adds `baseReceived - costReleased` to realized PnL.
+///      Owner withdrawals that shrink inventory release cost basis in the same proportion without touching PnL.
 ///
 /// @dev Fan-out. One vault is bound to one watcher and one leader. Serving many followers from one watcher is deferred;
 ///      when added it will use direct callbacks from the watcher to a registry of vaults, each deployed in full. It will
@@ -60,6 +77,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     using StateLibrary for IPoolManager;
 
     uint16 public constant BPS = 10_000;
+    /// @dev Fixed-point scale for the exit fraction.
+    uint256 internal constant WAD = 1e18;
     /// @notice Upper bound the owner can set for any slippage tolerance (10%).
     uint16 public constant MAX_SLIPPAGE_BPS = 1_000;
 
@@ -144,6 +163,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     event Skipped(
         bytes32 indexed leaderTx, SkipReason indexed reason, address tokenSold, address tokenBought, uint8 provenance
     );
+    /// @notice The leader's tracked position in `token` (origin units) changed because of leader transaction `leaderTx`.
+    event LeaderPositionUpdated(
+        bytes32 indexed leaderTx, address indexed token, uint256 positionBefore, uint256 positionAfter
+    );
+    /// @notice A mirrored sell released `costReleased` of cost basis and realized `realizedPnl` (signed, in base units).
+    event Realized(
+        bytes32 indexed leaderTx, address indexed token, address base, uint256 costReleased, int256 realizedPnl
+    );
     event BaseConfigured(address indexed remote, address indexed local, uint8 decimals);
     event BaseRemoved(address indexed remote);
     event TokenConfigured(
@@ -172,6 +199,15 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     mapping(address localBase => mapping(address localToken => uint256)) public inventory;
     mapping(bytes32 leaderTx => bool) public processed;
 
+    /// @notice The leader's tracked position per origin-chain token, in origin-token units. See the contract notes.
+    mapping(address remoteToken => uint256) public leaderPosition;
+    /// @notice Base spent on the inventory still held, per local base and local token, in base units.
+    mapping(address localBase => mapping(address localToken => uint256)) public costBasis;
+    /// @notice Sum of `costBasis` over tokens, per local base, in base units.
+    mapping(address localBase => uint256) public totalCostBasis;
+    /// @notice Cumulative realized profit and loss from mirrored sells, per local base, in base units. Signed.
+    mapping(address localBase => int256) public realizedPnl;
+
     address[] private _baseRemotes; // every base ever configured, for iteration
     mapping(address local => bool) private _isLocalBase;
     mapping(address local => bool) private _isLocalToken;
@@ -189,6 +225,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 amountSold;
         uint256 amountBought;
         uint8 provenance;
+        uint256 leaderPosBefore; // the leader's tracked position in the token, before this fill was applied
     }
 
     /// @dev The resolved route for a fill: which base, which token, which pool, and the limits that apply.
@@ -332,13 +369,22 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         } else {
             token.safeTransfer(owner, amount);
             // Inventory can never exceed what the vault holds: clamp each base's ledger in turn to what remains.
+            // Cost basis shrinks in the same proportion as the inventory it belongs to, and PnL is untouched: tokens the
+            // owner takes out are neither a realized gain nor a realized loss.
             uint256 remaining = IERC20Min(token).balanceOf(address(this));
             for (uint256 i = 0; i < _baseRemotes.length; i++) {
                 address localBase = bases[_baseRemotes[i]].local;
                 uint256 inv = inventory[localBase][token];
-                if (inv > remaining) inv = remaining;
-                inventory[localBase][token] = inv;
-                remaining -= inv;
+                uint256 kept = inv > remaining ? remaining : inv;
+                if (kept != inv) {
+                    uint256 cb = costBasis[localBase][token];
+                    uint256 keptCb = FullMath.mulDiv(cb, kept, inv); // inv > kept >= 0, so inv > 0
+                    costBasis[localBase][token] = keptCb;
+                    uint256 total = totalCostBasis[localBase];
+                    totalCostBasis[localBase] = total > cb - keptCb ? total - (cb - keptCb) : 0;
+                    inventory[localBase][token] = kept;
+                }
+                remaining -= kept;
             }
         }
         emit Withdrawn(token, owner, amount);
@@ -359,7 +405,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 amountBought,
         uint8 provenance
     ) external onlyServiceProvider onlyCallbackSender(reactive) {
-        Fill memory f = Fill(leaderTx, tokenSold, tokenBought, amountSold, amountBought, provenance);
+        Fill memory f = Fill(leaderTx, tokenSold, tokenBought, amountSold, amountBought, provenance, 0);
         if (processed[leaderTx]) {
             _skip(f, SkipReason.Duplicate);
             return;
@@ -369,6 +415,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         // path would reopen replay and stale-price risk. The failure is reported through `Skipped` (SwapFailed or
         // GuardTripped) so the follower can see the divergence.
         processed[leaderTx] = true;
+        // The leader's position is a fact about the leader, so it is recorded here, once per leader transaction, before
+        // any check that can skip the follower's trade (disabled, unsupported token, no funds, guard, ...).
+        f.leaderPosBefore = _recordLeaderFill(f, leader);
         if (!enabled) {
             _skip(f, SkipReason.Disabled);
             return;
@@ -425,34 +474,55 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.ZeroSize);
             return;
         }
-        _execute(f, r, true, spend, minOut, clipped);
+        _execute(f, r, true, spend, minOut, clipped, 0);
     }
 
-    /// @dev The leader sold a token for a base asset. Sell the leader's token amount (`amountSold`), bounded only by the
-    ///      inventory this vault acquired by mirroring against that base and by the minimum-output guard. `perTradeCap` is
-    ///      deliberately NOT applied: the cap governs exposure (buys), and exits are never throttled, so a leader's full
-    ///      exit fully unwinds the vault's mirrored position in one callback. `clipped` is true only when the sale is
-    ///      clamped to inventory. Known limitation: the leader's balance is not observable, so a leader's partial exit
-    ///      (selling part of a large position) can be a larger proportional exit for the follower, whose mirrored position
-    ///      is smaller than the leader's and is therefore sold down further, up to all of it.
+    /// @dev The leader sold a token for a base asset. The exit is proportional: with `leaderPosBefore` the leader's tracked
+    ///      position in the token before this sale, the leader sold fraction f = min(amountSold / leaderPosBefore, 1) of it,
+    ///      and the vault sells f of its OWN inventory (`invBefore`). The denominator is the leader's position and the
+    ///      quantity scaled is the follower's holding, so buys that were capped, clipped or skipped do not distort the exit.
+    ///      Rounding is down at both steps; the final exit (f = 1) sells everything that remains, so dust cannot be stranded.
+    ///
+    ///      If the leader's position is zero there is no fraction to compute (the leader sold something this vault never
+    ///      saw acquired, or has already sold all it was told about). The vault then exits its ENTIRE remaining inventory of
+    ///      the token. This is a deliberate branch that favors reducing risk; it also lets a later leader sale retry an
+    ///      exit that an earlier guard or swap failure left unfinished. `clipped` is true when f was clamped to 1 (the
+    ///      leader sold more than its tracked position) or in the zero-position branch.
+    ///
+    ///      `perTradeCap` is deliberately NOT applied: the cap governs exposure (buys), and exits are never throttled.
     function _mirrorSell(Fill memory f, Route memory r) private {
-        uint256 inv = inventory[r.localBase][r.localToken];
-        if (inv == 0) {
+        uint256 invBefore = inventory[r.localBase][r.localToken];
+        if (invBefore == 0) {
             _skip(f, SkipReason.InsufficientInventory);
             return;
         }
-        uint256 amountIn = f.amountSold;
+        uint256 amountIn;
         bool clipped;
-        if (amountIn > inv) {
-            amountIn = inv;
+        if (f.leaderPosBefore == 0) {
+            amountIn = invBefore;
             clipped = true;
+        } else {
+            // Saturate before dividing: if the leader sold at least its whole tracked position the fraction is 1, and the
+            // mulDiv below then only ever sees a result below 1e18, so no amount of any size can overflow or revert.
+            uint256 fraction;
+            if (f.amountSold >= f.leaderPosBefore) {
+                fraction = WAD;
+                clipped = f.amountSold > f.leaderPosBefore;
+            } else {
+                fraction = FullMath.mulDiv(f.amountSold, WAD, f.leaderPosBefore);
+            }
+            amountIn = FullMath.mulDiv(invBefore, fraction, WAD);
+        }
+        if (amountIn == 0) {
+            _skip(f, SkipReason.ZeroSize); // a tiny fraction of a tiny inventory rounds to nothing; a later exit finishes it
+            return;
         }
         uint256 minOut = _minOut(amountIn, f.amountBought, f.amountSold, r.maxSlippageBps);
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
             return;
         }
-        _execute(f, r, false, amountIn, minOut, clipped);
+        _execute(f, r, false, amountIn, minOut, clipped, invBefore);
     }
 
     /// @dev Expected output at the leader's price (`priceNum / priceDen` output per input) less the slippage tolerance.
@@ -465,21 +535,58 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         return FullMath.mulDiv(expected, BPS - slippageBps, BPS);
     }
 
-    function _execute(Fill memory f, Route memory r, bool isBuy, uint256 amountIn, uint256 minOut, bool clipped)
-        private
-    {
+    /// @param invBefore The inventory held before a sell (unused for buys); the average-cost release is taken over it.
+    function _execute(
+        Fill memory f,
+        Route memory r,
+        bool isBuy,
+        uint256 amountIn,
+        uint256 minOut,
+        bool clipped,
+        uint256 invBefore
+    ) private {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
-        try this.executeSwap(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (uint256 out) {
-            if (isBuy) inventory[r.localBase][r.localToken] += out;
-            else inventory[r.localBase][r.localToken] -= amountIn;
-            emit Mirrored(f.leaderTx, isBuy, r.localToken, r.localBase, amountIn, out, clipped, f.provenance);
+        try this.executeSwap(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (
+            uint256 out, uint256 spent
+        ) {
+            // `spent` is what actually left the vault, which can be less than `amountIn` if the pool filled only part of it.
+            if (isBuy) {
+                inventory[r.localBase][r.localToken] += out;
+                costBasis[r.localBase][r.localToken] += spent;
+                totalCostBasis[r.localBase] += spent;
+            } else {
+                _accountSell(f, r, spent, out, invBefore);
+            }
+            emit Mirrored(f.leaderTx, isBuy, r.localToken, r.localBase, spent, out, clipped, f.provenance);
         } catch (bytes memory reason) {
             bool guard = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
             _skip(f, guard ? SkipReason.GuardTripped : SkipReason.SwapFailed);
         }
     }
 
+    /// @dev Inventory, average-cost release and realized PnL for an executed sell. `sold` is the real executed input, so a
+    ///      partial fill releases only its share. Every subtraction is floored, so no ledger can underflow.
+    function _accountSell(Fill memory f, Route memory r, uint256 spent, uint256 out, uint256 invBefore) private {
+        uint256 cur = inventory[r.localBase][r.localToken];
+        uint256 sold = spent;
+        if (sold > cur) sold = cur;
+        if (sold > invBefore) sold = invBefore;
+        inventory[r.localBase][r.localToken] = cur - sold;
+
+        uint256 cb = costBasis[r.localBase][r.localToken];
+        uint256 released = FullMath.mulDiv(cb, sold, invBefore); // sold <= invBefore, so released <= cb
+        costBasis[r.localBase][r.localToken] = cb - released;
+        uint256 total = totalCostBasis[r.localBase];
+        totalCostBasis[r.localBase] = total > released ? total - released : 0;
+
+        int256 pnl = SafeCast.toInt256(out) - SafeCast.toInt256(released);
+        realizedPnl[r.localBase] += pnl;
+        emit Realized(f.leaderTx, r.localToken, r.localBase, released, pnl);
+    }
+
     /// @notice Performs the swap. External only so a failure can be caught and reported instead of reverting the callback.
+    /// @return out Output received. @return spent Input that actually left the vault (balance change), which is what the
+    ///         accounting uses rather than the requested amount.
     function executeSwap(
         address tokenIn,
         address tokenOut,
@@ -487,15 +594,35 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         int24 tickSpacing,
         uint256 amountIn,
         uint256 minOut
-    ) external returns (uint256 out) {
+    ) external returns (uint256 out, uint256 spent) {
         if (msg.sender != address(this)) revert NotSelf();
-        uint256 before = IERC20Min(tokenOut).balanceOf(address(this));
+        uint256 inBefore = IERC20Min(tokenIn).balanceOf(address(this));
+        uint256 outBefore = IERC20Min(tokenOut).balanceOf(address(this));
         _swapExactIn(_poolKey(tokenIn, tokenOut, fee, tickSpacing), tokenIn < tokenOut, amountIn);
-        out = IERC20Min(tokenOut).balanceOf(address(this)) - before;
+        out = IERC20Min(tokenOut).balanceOf(address(this)) - outBefore;
+        spent = inBefore - IERC20Min(tokenIn).balanceOf(address(this));
         if (out < minOut) revert BelowMinimumOut(out, minOut);
     }
 
     // ------------------------------------------------------------------ internals
+
+    /// @dev Records what the leader did. A fact about the leader, independent of anything the vault does next, so it does
+    ///      not depend on mirroring being enabled, the token being allowlisted, a pool existing, funds, inventory, or the
+    ///      swap succeeding. It applies only to a fill that can be attributed: the followed leader, non-zero amounts, and
+    ///      exactly one side a configured base asset (otherwise there is no way to say which side is the token). Returns the
+    ///      position before the fill (0 when nothing was recorded).
+    function _recordLeaderFill(Fill memory f, address leader) private returns (uint256 posBefore) {
+        if (leader != LEADER || f.amountSold == 0 || f.amountBought == 0) return 0;
+        bool soldIsBase = bases[f.tokenSold].active;
+        if (soldIsBase == bases[f.tokenBought].active) return 0;
+        address remoteToken = soldIsBase ? f.tokenBought : f.tokenSold;
+        posBefore = leaderPosition[remoteToken];
+        uint256 posAfter;
+        if (soldIsBase) posAfter = posBefore + f.amountBought; // a leader buy adds what the leader received
+        else posAfter = posBefore > f.amountSold ? posBefore - f.amountSold : 0; // a sell subtracts, floored at zero
+        leaderPosition[remoteToken] = posAfter;
+        emit LeaderPositionUpdated(f.leaderTx, remoteToken, posBefore, posAfter);
+    }
 
     function _skip(Fill memory f, SkipReason reason) private {
         emit Skipped(f.leaderTx, reason, f.tokenSold, f.tokenBought, f.provenance);
