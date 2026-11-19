@@ -3,6 +3,7 @@ pragma solidity ^0.8.29;
 
 import {Vm} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
+import {Pool} from "v4-core/libraries/Pool.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {TickMath} from "v4-core/libraries/TickMath.sol";
@@ -944,6 +945,7 @@ contract MoochVaultTest is V4Fixture {
         assertEq(uint8(MoochVault.SkipReason.TokenCapExceeded), 12);
         assertEq(uint8(MoochVault.SkipReason.WindowCapExceeded), 13);
         assertEq(uint8(MoochVault.SkipReason.BreakerTripped), 14);
+        assertEq(uint8(MoochVault.SkipReason.MarketUnfillable), 18);
     }
 
     // ------------------------------------------------------------------ provenance
@@ -2574,5 +2576,145 @@ contract MoochVaultTest is V4Fixture {
         vault.setLimits(rWeth, l);
         l.exitLeaderFloorBps = 0;
         _setLim(l);
+    }
+
+    // ------------------------------------------------------------------ build 15: price-limit market skip
+
+    /// @dev PoolManager error raised by Pool.swap when the pool already sits at or beyond the swap's price limit.
+    bytes4 internal constant PRICE_LIMIT_ALREADY_EXCEEDED = bytes4(keccak256("PriceLimitAlreadyExceeded(uint160,uint160)"));
+
+    function _breakerLimits() internal {
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 3;
+        _setLim(l);
+    }
+
+    /// @dev Finding 3 re-examined after build 14: the wide local floor sits AFTER the swap's own checks, so a pool already
+    ///      at its price limit reverts inside PoolManager.swap before any output floor is evaluated.
+    function test_b15_poolAtItsPriceLimit_buyIsAMarketSkipAndNeverLatchesTheBreaker() public {
+        _breakerLimits();
+        _push(address(weth) < address(tok), 1e33); // price pushed to the limit in the vault's buy direction
+        for (uint256 i = 0; i < 4; i++) {
+            Vm.Log[] memory ev = _buy(1e17, 1e17);
+            assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.MarketUnfillable), "market skip");
+        }
+        assertEq(_controls().failureStreak, 0, "the failure streak is untouched");
+        assertFalse(_controls().breakerTripped, "the breaker is not latched on a healthy vault");
+        assertEq(vault.totalCostBasis(address(weth)), 0);
+    }
+
+    /// @dev An exit into a pool at its limit never reaches the swap: at the lowest price in the exit direction the token is
+    ///      worth nothing, the local quote rounds to zero and the exit is already a `ZeroSize` skip (build 14 review, P01 large
+    ///      push). It is not a hard failure and never touches the streak.
+    function test_b15_poolAtItsPriceLimit_exitIsASafeSkipAndNeverTouchesTheStreak() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 inv = _inv();
+        _push(address(tok) < address(weth), 1e33); // pushed to the limit in the vault's exit direction
+        assertEq(uint256(_skipped(_sell(5e17, 5e17))), uint256(MoochVault.SkipReason.ZeroSize));
+        assertEq(_inv(), inv, "nothing sold");
+        assertEq(_controls().failureStreak, 0);
+    }
+
+    function test_b15_aGenuineRevertStillCountsAndStillLatches() public {
+        _breakerLimits();
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(uint256(_skipped(_failingBuy())), uint256(MoochVault.SkipReason.SwapFailed));
+        }
+        assertEq(_controls().failureStreak, 3);
+        assertTrue(_controls().breakerTripped);
+    }
+
+    /// @dev A token that reverts with the price-limit error data while the pool is NOT at its limit is not a market
+    ///      condition: the on-chain state check rejects the spoof and the failure counts.
+    function test_b15_aSpoofedPriceLimitRevertFromATokenStillCounts() public {
+        _breakerLimits();
+        vm.mockCallRevert(
+            address(weth),
+            abi.encodeWithSelector(weth.transfer.selector),
+            abi.encodeWithSelector(PRICE_LIMIT_ALREADY_EXCEEDED, uint160(1), uint160(1))
+        );
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed));
+        }
+        vm.clearMockedCalls();
+        assertEq(_controls().failureStreak, 3);
+        assertTrue(_controls().breakerTripped);
+    }
+
+    function test_b15_aMarketSkipLeavesAnExistingStreakAsItWasAndOrdinaryBuysStillFire() public {
+        _breakerLimits();
+        _failingBuy();
+        _failingBuy();
+        assertEq(_controls().failureStreak, 2);
+        address a = _push(address(weth) < address(tok), 1e33);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.MarketUnfillable));
+        assertEq(_controls().failureStreak, 2, "neither grown nor reset");
+        assertFalse(_controls().breakerTripped);
+        // the market recovers (the attacker trades back exactly what it bought); an ordinary buy fires and resets the streak
+        uint256 bought = tok.balanceOf(a) - 1e30;
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(kPool, address(tok) < address(weth), bought);
+        vm.prank(a);
+        router.swapPath(h);
+        _mirrored(_buy(1e17, 5e16));
+        assertEq(_controls().failureStreak, 0);
+    }
+
+    function test_b15_theSelectorMatchesTheV4PoolError() public pure {
+        assertEq(PRICE_LIMIT_ALREADY_EXCEEDED, Pool.PriceLimitAlreadyExceeded.selector);
+    }
+
+    function _b15Spoof(bool below) internal {
+        MockERC20 t = _tokenOnSide(18, below);
+        address remote = makeAddr(below ? "rSpoofBelow" : "rSpoofAbove");
+        _poolAt(t, remote, SQRT_1_1);
+        _breakerLimits();
+        // PoolManager.swap reverts with the price-limit error data while the pool sits mid-range: not a market condition
+        vm.mockCallRevert(
+            address(pm),
+            abi.encodeWithSelector(IPoolManager.swap.selector),
+            abi.encodeWithSelector(PRICE_LIMIT_ALREADY_EXCEEDED, uint160(1), uint160(1))
+        );
+        for (uint256 i = 0; i < 3; i++) {
+            assertEq(uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed));
+        }
+        vm.clearMockedCalls();
+        assertEq(_controls().failureStreak, 3, "a look-alike revert from a pool that is not at its limit counts");
+        assertTrue(_controls().breakerTripped);
+    }
+
+    function test_b15_lookAlikePriceLimitRevertWithThePoolMidRange_countsInBothTokenOrderings() public {
+        _b15Spoof(true);
+    }
+
+    function test_b15_lookAlikePriceLimitRevertWithThePoolMidRange_countsInBothTokenOrderings_other() public {
+        _b15Spoof(false);
+    }
+
+    function _b15Limit(bool below) internal {
+        MockERC20 t = _tokenOnSide(18, below);
+        address remote = makeAddr(below ? "rLimBelow" : "rLimAbove");
+        PoolKey memory k = _poolAt(t, remote, SQRT_1_1);
+        _breakerLimits();
+        address a = makeAddr("atkLim");
+        _fund(weth, a, address(router), 1e40);
+        _fund(t, a, address(router), 1e40);
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(k, address(weth) < address(t), 1e35); // the vault's buy direction, to the limit
+        vm.prank(a);
+        router.swapPath(h);
+        for (uint256 i = 0; i < 4; i++) {
+            assertEq(uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))), uint256(MoochVault.SkipReason.MarketUnfillable));
+        }
+        assertEq(_controls().failureStreak, 0);
+        assertFalse(_controls().breakerTripped);
+    }
+
+    function test_b15_poolAtItsLimit_isAMarketSkipWhicheverSideTheTokenIsOn() public {
+        _b15Limit(true);
+    }
+
+    function test_b15_poolAtItsLimit_isAMarketSkipWhicheverSideTheTokenIsOn_other() public {
+        _b15Limit(false);
     }
 }

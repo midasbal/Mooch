@@ -114,7 +114,8 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        (`maxOpenExposure - totalCostBasis`) and the rolling-window room (`rollingWindowBuyCap - windowSpent`). The buy
 ///        spends the minimum of these and the leader's own notional. A result of zero, or below `minBuySize`, is skipped.
 ///      - Latching circuit breakers halt buys until the owner calls `resumeBuys`: the failure-streak breaker (consecutive
-///        buy executions that failed hard, meaning the swap reverted; a minimum-out guard trip does not count) and the drawdown halt (cumulative realized loss since the last
+///        buy executions that failed hard, meaning the swap reverted; a minimum-out guard trip, an out-of-gas capacity skip and
+///        a pool sitting at its price limit do not count) and the drawdown halt (cumulative realized loss since the last
 ///        resume, `realizedPnl - drawdownBaseline <= -maxDrawdown`).
 ///      A latch stays set until `resumeBuys`, even if its limit is later set to 0; changing a limit never resumes buys.
 ///
@@ -144,6 +145,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///         at most 25% below what this pool's own pre-trade spot price implies for the amount spent. Fixed, so it cannot
     ///         be configured off. See "Dual floors" in the contract notes for why this value.
     uint16 public constant BUY_LOCAL_FLOOR_BPS = 2_500;
+    /// @dev Selector of `Pool.PriceLimitAlreadyExceeded(uint160,uint160)`, which `PoolManager.swap` raises when the pool's
+    ///      price already sits at or beyond the swap's price limit (v4-core `Pool.sol`). Checked by a test against the real
+    ///      library selector.
+    bytes4 internal constant PRICE_LIMIT_ALREADY_EXCEEDED = bytes4(keccak256("PriceLimitAlreadyExceeded(uint160,uint160)"));
     /// @notice Upper bound the owner can set for the optional exit leader-ratio floor tolerance (50%). A looser tolerance
     ///         would be indistinguishable from no floor.
     uint16 public constant MAX_EXIT_LEADER_FLOOR_BPS = 5_000;
@@ -168,7 +173,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         BreakerTripped, // the failure-streak breaker is latched: buys are halted until `resumeBuys`
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
         DrawdownTripped, // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
-        CapacityExceeded // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
+        CapacityExceeded, // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
+        MarketUnfillable // the pool already sits at its price limit in the swap's direction: a market condition, not a malfunction
     }
 
     /// @notice A base asset: its local address and decimals. Keyed in `bases` by the origin-chain address.
@@ -734,15 +740,17 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (localMin > minOut) minOut = localMin;
 
         // 4. execute
-        (bool ok, uint256 spent, bool guardTripped, bool capacitySkip) = _execute(f, r, true, spend, minOut, clipped, 0);
+        (bool ok, uint256 spent, bool guardTripped, bool capacitySkip, bool marketSkip) =
+            _execute(f, r, true, spend, minOut, clipped, 0);
         if (ok) {
             if (windowOn) c.windowSpent += spent; // only a successful buy counts, and only what actually left the vault
             if (c.failureStreak != 0) c.failureStreak = 0;
-        } else if (!guardTripped && !capacitySkip) {
+        } else if (!guardTripped && !capacitySkip && !marketSkip) {
             // Only a hard swap failure counts. A guard trip is the vault refusing a price worse than the leader's by more
             // than the tolerance, which is routine cross-chain price divergence: it is reported as a skip and leaves the
             // streak alone, neither growing nor resetting it. A capacity skip (the swap ran out of its gas allowance, a
-            // heavy token) is a sizing problem with one token, not a malfunction, and also leaves the streak alone.
+            // heavy token) is a sizing problem with one token, not a malfunction, and also leaves the streak alone. So does a
+            // market skip (the pool sits at its price limit): the breaker counts genuine malfunction only.
             uint16 streak = c.failureStreak;
             if (streak < type(uint16).max) streak++;
             c.failureStreak = streak;
@@ -866,7 +874,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 minOut,
         bool clipped,
         uint256 invBefore
-    ) private returns (bool ok, uint256 spent, bool guardTripped, bool capacitySkip) {
+    ) private returns (bool ok, uint256 spent, bool guardTripped, bool capacitySkip, bool marketSkip) {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
         // Gas capping. The swap gets everything except `SWAP_GAS_RESERVE`, which stays with this function so that, whatever
         // the swap does (including running out of gas), the bookkeeping and the event below always complete and nothing is
@@ -877,7 +885,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (gasBefore < SWAP_GAS_RESERVE + MIN_SWAP_GAS) {
             // The callback was provisioned with too little gas to run a swap and still finish: report, do not attempt.
             _skip(f, SkipReason.CapacityExceeded);
-            return (false, 0, false, true);
+            return (false, 0, false, true, false);
         }
         uint256 cap = gasBefore - SWAP_GAS_RESERVE;
         uint256 maxForward = gasBefore - gasBefore / 64;
@@ -900,7 +908,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             guardTripped = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
             if (guardTripped) {
                 _skip(f, SkipReason.GuardTripped);
-                return (false, 0, true, false);
+                return (false, 0, true, false, false);
+            }
+            // A pool already at its price limit cannot fill this direction at any price: a market condition, not a
+            // malfunction, so it is a skip that never touches the failure streak. The revert data alone is not trusted (a
+            // token can revert with any bytes), so the pool's real price is checked against the limit too.
+            if (_atPriceLimit(reason, tokenIn, tokenOut, r.fee, r.tickSpacing)) {
+                _skip(f, SkipReason.MarketUnfillable);
+                return (false, 0, false, false, true);
             }
             // A failure that consumed most of the gas it was given is the swap running out of gas, not a malfunction. It
             // cannot be told apart by the revert data: a plain out of gas inside the swap often surfaces as an empty or
@@ -911,10 +926,29 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             uint256 used = gasBefore - gasleft();
             if (used * 4 >= cap * 3) {
                 _skip(f, SkipReason.CapacityExceeded);
-                return (false, 0, false, true);
+                return (false, 0, false, true, false);
             }
             _skip(f, SkipReason.SwapFailed);
         }
+    }
+
+    /// @dev True when a swap revert is the market refusing the direction rather than a malfunction: the revert is
+    ///      PoolManager's `PriceLimitAlreadyExceeded` AND the pool's current price really sits at or beyond the price limit
+    ///      this vault swaps with. The second condition makes the classification unforgeable by a token that reverts with
+    ///      look-alike data. v4 has no other market-condition revert for an exact-input swap: running out of in-range
+    ///      liquidity is not a revert (the swap fills partially and the output floor reports it as a guard trip), and the
+    ///      other swap errors (`SwapAmountCannotBeZero`, `PriceLimitOutOfBounds`, `CurrencyNotSettled`, a token's own revert)
+    ///      stay genuine failures.
+    function _atPriceLimit(bytes memory reason, address tokenIn, address tokenOut, uint24 fee, int24 tickSpacing)
+        private
+        view
+        returns (bool)
+    {
+        if (reason.length < 4 || bytes4(reason) != PRICE_LIMIT_ALREADY_EXCEEDED) return false;
+        bool zeroForOne = tokenIn < tokenOut;
+        (uint160 sqrtPriceX96,,,) = POOL_MANAGER.getSlot0(_poolKey(tokenIn, tokenOut, fee, tickSpacing).toId());
+        uint160 limit = _priceLimit(zeroForOne);
+        return zeroForOne ? sqrtPriceX96 <= limit : sqrtPriceX96 >= limit;
     }
 
     /// @dev Inventory, average-cost release and realized PnL for an executed sell. `sold` is the real executed input, so a

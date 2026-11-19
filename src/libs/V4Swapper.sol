@@ -33,6 +33,12 @@ abstract contract V4Swapper is IUnlockCallback {
         POOL_MANAGER = poolManager_;
     }
 
+    /// @dev The price limit every swap here uses: the furthest the pool can be pushed in that direction. A pool whose price
+    ///      already sits at or beyond it cannot be swapped in that direction at all.
+    function _priceLimit(bool zeroForOne) internal pure returns (uint160) {
+        return zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
+    }
+
     /// @dev Swaps `amountIn` of the input currency for the output currency at whatever the pool offers.
     ///      Callers enforce their own minimum output. Returns the amount of output received.
     function _swapExactIn(PoolKey memory key, bool zeroForOne, uint256 amountIn) internal returns (uint256 amountOut) {
@@ -45,8 +51,9 @@ abstract contract V4Swapper is IUnlockCallback {
         if (msg.sender != address(POOL_MANAGER)) revert NotPoolManager();
         SwapRequest memory r = abi.decode(data, (SwapRequest));
 
-        uint160 limit = r.zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
-        BalanceDelta d = POOL_MANAGER.swap(r.key, SwapParams(r.zeroForOne, -SafeCast.toInt256(r.amountIn), limit), "");
+        BalanceDelta d = POOL_MANAGER.swap(
+            r.key, SwapParams(r.zeroForOne, -SafeCast.toInt256(r.amountIn), _priceLimit(r.zeroForOne)), ""
+        );
 
         (Currency cIn, Currency cOut, int128 owed, int128 got) = r.zeroForOne
             ? (r.key.currency0, r.key.currency1, d.amount0(), d.amount1())
