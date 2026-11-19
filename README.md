@@ -29,7 +29,7 @@ Two scope limits follow from how detection works. First, the vault mirrors only 
 
 Token pairs are supported only when the token has the same decimals on the two chains (for example 18 on Unichain and 18 on Base). The vault checks this when you configure a token and refuses a mismatch, because the buy floor applies the leader's raw fill ratio to your local amounts. The base assets are assumed to match across chains too, and the same check runs when a base is configured. Handling differing decimals through a stored scale factor is a deferred enhancement.
 
-The vault stores a full set of limits per base asset (per-trade cap, buy and exit slippage, open exposure, a rolling-window buy cap, a minimum buy, a failure-streak breaker and a drawdown stop). All are enforced on buys only except the exit slippage (and the optional exit leader-ratio floor, off by default), which govern exits. The per-token cap and the per-token buy tolerance apply as defaults to every token of the base and compose with the per-base limits, the tighter of the two binding. The watcher can be paused, reconfigured and retired by its owner, which also returns its reserve.
+The vault stores a full set of limits per base asset (per-trade cap, buy and exit slippage, open exposure, a rolling-window buy cap, a minimum buy, a failure-streak breaker and a drawdown stop). All are enforced on buys only except the exit slippage (and the optional exit leader-ratio floor, off by default), which govern exits. The per-token cap and the per-token buy tolerance apply as defaults to every token of the base and compose with the per-base limits, the tighter of the two binding. The watcher can be paused, reconfigured and retired by its owner. Retiring unsubscribes and pauses it permanently; it does not move funds, and the owner reclaims the reserve with a separate `withdrawReserve` call.
 
 ### Operating caveats
 
@@ -88,49 +88,52 @@ Taken from Reactive's and Uniswap's official docs (re-verify before use): Lasna 
 
 ## Live testnet evidence
 
-A real leader swap on Unichain Sepolia was mirrored on Base Sepolia through the Reactive network, with no mock in the path. Limits, stated once: testnet; mock ERC20 tokens in private pools; one leader; three events, not a soak.
+A real leader swap on Unichain Sepolia was mirrored on Base Sepolia through the Reactive network, with no mock in the path. This is the final hardened build: buys must clear both the leader-ratio floor and a wide local-spot floor, and a pool sitting at its price limit is reported as a market skip that does not count toward the failure-streak breaker. Limits, stated once: testnet; mock ERC20 tokens in private pools; one leader; three events, not a soak.
 
 ### Deployment
 
 | What | Chain | Address |
 |---|---|---|
-| MoochWatcher | Reactive Lasna (5318007) | `0xCa8567C69db480b00Bc5D805acD03770F0cD0162` |
-| MoochVault | Base Sepolia (84532) | `0x49633c99C58952637fB551EF301ADC3E399b8a8C` |
+| MoochWatcher | Reactive Lasna (5318007) | `0x223ab1deF23D14f4AF30A56D5fD808d069A38c03` |
+| MoochVault | Base Sepolia (84532) | `0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD` |
 | Leader | Unichain Sepolia (1301) | `0x17a8DC98599cE1f18183EE40215BA8927b7218Cb` |
 | Base token SUB / traded token SUA | Unichain Sepolia | `0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213` / `0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2` |
 | Base token SBB / traded token SBA | Base Sepolia | `0x5E0D986Ea61693b394f16D2344F0d23bA25b697d` / `0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03` |
 | Leader router | Unichain Sepolia | `0xf587f73dd937EA4C0f1A1baB7Cc804dA52464c7A` |
 
-Both pools are hookless v4 pools at fee 3000 and tick spacing 60 on the PoolManagers listed above, price-aligned before binding. Watcher deploy tx `0xaf741b9b34c7e786dde4066dd6b27fd50d027f0f80d6bee729036418885fa4b8` (Lasna); bind tx `0x341662dcd202dc2409bb3c01685c5c7cce0dd4c0f0656d0402e03c04eb4822e7`.
+Both pools are hookless v4 pools at fee 3000 and tick spacing 60 on the PoolManagers listed above, price-aligned before binding. Deployment transactions: watcher deploy `0x13509c8dee3779ee76b9776a10ac98f299db02e80800015aec862f127aebd562` (Lasna, block 8730101, funded with 6.0 lREACT); vault create `0x9b282f7d3d7b3b54d56267487a7abaa585781073631d3899b4a0fb92b2c47689` and token configuration `0x67d128e3c7746114ec65def939659133172ec17c1e4dd0fc359e31577d492a33` (Base, block 60829852); bind `0xa201414c1ae5577d8f627d57ea72d8f8d8478a4b99bc747e4cbff9d71bef5662` (Lasna, block 8730278). The optional per-token cap and exit leader-ratio floor are left off (0) in this deployment.
+
+An earlier pair of the same contracts (before the final hardening) was retired: its watcher at `0xCa8567C69db480b00Bc5D805acD03770F0cD0162` was retired with `retire()`, which unsubscribes and pauses it, and its reserve was then reclaimed with a separate `withdrawReserve` call; its vault at `0x49633c99C58952637fB551EF301ADC3E399b8a8C` was emptied with `withdraw`.
 
 ### Proof of life
 
 | Event | Unichain Sepolia | Reactive Lasna | Base Sepolia |
 |---|---|---|---|
-| Mirrored buy | leader swap `0x367c96a9d8e34d09f94972357f3d7896d9f34bfd339f1a68058b014261e331a5` (block 68181155) | watcher reaction `0x87b8121f3538b65585431be0c0d8c3b870811687fbef2dc432aa10910b5d8755` (block 8678908) | vault mirror `0x5a35b4cffa440f4094eef35a4ae9719781ff6707d5ea04c3eef193540724ec06` (block 60558580) |
-| Proportional exit | leader sell `0xd7af627eea361c87e458f154362eb827dd44f19c0fb06eeac25ff08d53901b5d` (block 68181372) | watcher reaction `0x9c792cdf22d470515dd093e851e5b8553d189247471682936325af1af3948398` (block 8679113) | vault mirror `0x255d7e194b0f0471e84867853555f5ef6ade21b8f7ca2ab951aec5167351fd8f` (block 60559664) |
-| Dust, no reaction | transfer of 1,000 wei SUA to the leader from a non-PoolManager sender `0x531205b92e36e771dc77d375852e47ce2f3578a5858f844f49ec6411107f77f5` (block 68181552) | none; watcher reserve unchanged | none; no vault event, balances unchanged |
+| Mirrored buy | leader swap `0x953d2f5693ad00a96f3cb95612e842b07cee98921d52f6dfea741e262091f413` (block 68235854) | watcher reaction `0x08746f8216b226a5950e3eeba8cdd72e2dc011fb7e1ae14a5e7c9b5bcaf5d1c5` (block 8730539) | vault mirror `0x236e30140ea055546248049fe1023f65a29e28b297ba34a5bbe6cad67ac0b1e4` (block 60832073) |
+| Proportional exit | leader sell `0x0e458fcf510238eaab4a631a12010358a8885d3a995c6ab291b6a9152313dd6b` (block 68235895) | watcher reaction `0xdc4427ae471390fde94802d0307bc8427b113dec18dacb157db42983c7726eca` (block 8730579) | vault mirror `0x4829fc7abab4ee99ffb3dc886c0df63d5371b43498ca7024bdb5fcdb6d0e49f4` (block 60832281) |
+| Dust, no reaction | transfer of 1,000 wei SUA to the leader from a non-PoolManager sender `0xe82b33d5f5ad572ce4d4312fcd2687354879da50ce2df01b5ea8245b3a8d6493` (block 68235935) | none; watcher reserve unchanged | none; no vault event, balances unchanged |
 
-- **Buy:** the leader put in 0.005 SUB and received 4,670,330,586,767,229 SUA. The vault spent 0.005 SBB and received the same SBA amount.
-- **Exit:** the leader sold 2,335,165,293,383,614 SUA, half of its tracked position. The vault sold 2,335,165,293,383,613 SBA, the same fraction (0.4999999999999997) of its own inventory, released 2,499,999,999,999,998 of 5e15 cost basis and struck a realized PnL of -8,964,246,193,825 wei.
-- **Dust:** over about 100 seconds the watcher reserve stayed at exactly 886,081,800,000,000,000 wei, with no `SwapDetected` and no vault event. The Reactive network never delivered the transfer, because it matches no pinned subscription.
+- **Buy:** the leader put in 0.005 SUB and received 4,647,863,850,903,092 SUA. The vault spent 0.005 SBB and received 4,647,863,850,903,092 SBA, and recorded the leader's position as the same amount.
+- **Exit:** the leader sold 2,323,931,925,451,546 SUA, exactly half of its tracked position. The vault sold 2,323,931,925,451,546 SBA, exactly half of its own inventory, released 2,500,000,000,000,000 of 5e15 cost basis and struck a realized PnL of -8,978,727,100,460 wei. Exposure fell from 0.005 to 0.0025.
+- **Dust:** over about 100 seconds the watcher reserve stayed at exactly 5,886,081,800,000,000,000 wei, with no `SwapDetected`, no vault event and no callback request naming the vault. The Reactive network never delivered the transfer, because it matches no pinned subscription.
 
 ### Headline metrics
 
-- End-to-end latency from leader swap to vault mirror: 1 to 2 seconds (block timestamps, one-second resolution).
-- Minimum-output margin: the buy cleared its floor (the leader's fill ratio less 3%) by 3.1%; the exit cleared its floor (95% of the local pre-trade mid) by 4.7%.
-- Reactive cost: about 0.057 lREACT per leader swap (watcher reserve 1.000 to 0.943 for the buy, 0.943 to 0.886 for the exit).
-- Callback cost: about 2.5e-6 ETH for the buy and 1.7e-6 ETH for the exit, paid from the vault's balance; proxy debt stayed 0. Delivery used 367,942 gas of a 650,000 limit.
+- End-to-end latency from leader swap to vault mirror: about 1 to 2 seconds (block timestamps, one-second resolution: 1 second for the buy, 2 for the exit).
+- Minimum-output margin on the buy: the effective floor was the leader's fill ratio less 3%, 4,508,427,935,375,999, and the vault received 3.1% above it. The wide local-spot floor (75% of the pool's own spot quote, about 3.51e15) was slack, as designed.
+- Reactive cost: about 0.057 lREACT per leader swap (watcher reserve 6.000 to 5.943 for the buy, 5.943 to 5.886 for the exit).
+- Callback cost: about 2.5e-6 ETH for the buy and 1.7e-6 ETH for the exit, paid from the vault's balance; proxy debt stayed 0. The buy's delivery transaction used 372,477 gas of a 650,000 limit (248,717 for the exit).
 
 ### Verify it yourself
 
 Read-only commands, public RPCs only (Base Sepolia `https://sepolia.base.org`; use the Lasna and Unichain Sepolia RPCs from their official docs):
 
 ```
-cast call 0xCa8567C69db480b00Bc5D805acD03770F0cD0162 "vault()(address)" --rpc-url $LASNA_RPC
-cast call 0x49633c99C58952637fB551EF301ADC3E399b8a8C "leaderPosition(address)(uint256)" 0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2 --rpc-url https://sepolia.base.org
-cast receipt 0x5a35b4cffa440f4094eef35a4ae9719781ff6707d5ea04c3eef193540724ec06 --rpc-url https://sepolia.base.org
-cast receipt 0x255d7e194b0f0471e84867853555f5ef6ade21b8f7ca2ab951aec5167351fd8f --rpc-url https://sepolia.base.org
+cast call 0x223ab1deF23D14f4AF30A56D5fD808d069A38c03 "vault()(address)" --rpc-url $LASNA_RPC
+cast call 0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD "_CALLBACK_SENDER()(address)" --rpc-url https://sepolia.base.org
+cast call 0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD "leaderPosition(address)(uint256)" 0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2 --rpc-url https://sepolia.base.org
+cast receipt 0x236e30140ea055546248049fe1023f65a29e28b297ba34a5bbe6cad67ac0b1e4 --rpc-url https://sepolia.base.org
+cast receipt 0x4829fc7abab4ee99ffb3dc886c0df63d5371b43498ca7024bdb5fcdb6d0e49f4 --rpc-url https://sepolia.base.org
 ```
 
-The `Mirrored` event in each Base receipt carries the leader's Unichain transaction hash, which links the mirror back to the swap above. The Base RPC limits `eth_getLogs` to 200 blocks per query.
+The first call returns the vault and the second returns the watcher, which shows the two contracts are bound to each other. The `Mirrored` event in each Base receipt carries the leader's Unichain transaction hash, which links the mirror back to the swap above. The Base RPC limits `eth_getLogs` to 200 blocks per query.
