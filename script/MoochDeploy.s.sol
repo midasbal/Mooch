@@ -484,23 +484,24 @@ contract Live is MoochDeploy {
     function _checkLimits(Env memory e, string memory R) internal {
         MoochVault.Limits memory want = defaultLimits();
         bytes memory l = _call(R, e.vault, abi.encodeWithSignature("limits(address)", e.originBase));
-        require(l.length >= 11 * 32, "NO-GO: limits() is not readable");
+        require(l.length >= 12 * 32, "NO-GO: limits() is not readable");
         (
             uint16 slip,,,
             uint16 thr,
             uint16 exitSlip,
+            uint16 exitLeaderFloor,
             uint256 cap,,
             uint256 expo,
             uint256 wcap,
             uint256 minBuy,
             uint256 dd
         ) = abi.decode(
-            l, (uint16, uint16, uint32, uint16, uint16, uint256, uint256, uint256, uint256, uint256, uint256)
+            l, (uint16, uint16, uint32, uint16, uint16, uint16, uint256, uint256, uint256, uint256, uint256, uint256)
         );
         require(
             slip == want.maxSlippageBps && exitSlip == want.exitSlippageBps && thr == want.failureStreakThreshold
                 && cap == want.perTradeCap && expo == want.maxOpenExposure && wcap == want.rollingWindowBuyCap
-                && minBuy == want.minBuySize && dd == want.maxDrawdown,
+                && minBuy == want.minBuySize && dd == want.maxDrawdown && exitLeaderFloor == want.exitLeaderFloorBps,
             "NO-GO: vault limits differ from defaultLimits()"
         );
     }

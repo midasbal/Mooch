@@ -81,15 +81,15 @@ contract MoochVaultTest is V4Fixture {
     // ------------------------------------------------------------------ helpers
 
     function _limits(uint256 cap, uint16 slippage) internal pure returns (MoochVault.Limits memory) {
-        return MoochVault.Limits(slippage, 0, 0, 0, slippage < 500 ? 500 : slippage, cap, 0, 0, 0, 0, 0);
+        return MoochVault.Limits(slippage, 0, 0, 0, slippage < 500 ? 500 : slippage, 0, cap, 0, 0, 0, 0, 0);
     }
 
     function _cap() internal view returns (uint256 cap) {
-        (,,,,, cap,,,,,) = vault.limits(rWeth);
+        (,,,,,, cap,,,,,) = vault.limits(rWeth);
     }
 
     function _slip() internal view returns (uint16 bps) {
-        (bps,,,,,,,,,,) = vault.limits(rWeth);
+        (bps,,,,,,,,,,,) = vault.limits(rWeth);
     }
 
     function _tx() internal returns (bytes32) {
@@ -871,6 +871,7 @@ contract MoochVaultTest is V4Fixture {
             rollingWindow: 3600,
             failureStreakThreshold: 4,
             exitSlippageBps: 400,
+            exitLeaderFloorBps: 0,
             perTradeCap: 2e18,
             perTokenCap: 5e17, // stored, not enforced
             maxOpenExposure: 9e18,
@@ -886,6 +887,7 @@ contract MoochVaultTest is V4Fixture {
             uint32 window,
             uint16 threshold,
             uint16 exitSlip,
+            uint16 exitLeaderFloor,
             uint256 cap,
             uint256 tokenCap,
             uint256 exposure,
@@ -898,6 +900,7 @@ contract MoochVaultTest is V4Fixture {
         assertEq(window, 3600);
         assertEq(threshold, 4);
         assertEq(exitSlip, 400);
+        assertEq(exitLeaderFloor, 0, "the exit leader floor is off by default");
         assertEq(cap, 2e18);
         assertEq(tokenCap, 5e17);
         assertEq(exposure, 9e18);
@@ -916,12 +919,12 @@ contract MoochVaultTest is V4Fixture {
         vm.expectRevert(MoochVault.UnknownBase.selector);
         vault.setLimits(rOther, _limits(1, 1));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 500, 0, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(100, 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 0, 1001, 1e18, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1001, 0, 0, 0, 1001, 0, 1e18, 0, 0, 0, 0, 0));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 0, 500, 1e18, 0, 0, 0, 0, 0));
-        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 0, 1000, 1e18, 0, 0, 0, 0, 0)); // the bounds themselves are allowed
+        vault.setLimits(rWeth, MoochVault.Limits(100, 1001, 0, 0, 500, 0, 1e18, 0, 0, 0, 0, 0));
+        vault.setLimits(rWeth, MoochVault.Limits(1000, 1000, 0, 0, 1000, 0, 1e18, 0, 0, 0, 0, 0)); // the bounds themselves are allowed
         vm.stopPrank();
     }
 
@@ -1369,6 +1372,10 @@ contract MoochVaultTest is V4Fixture {
         assertEq(_total(), 0);
     }
 
+    /// @dev The thin pool (liquidity within +-60 ticks) absorbs about 3e15 of base. A spend of 3.5e15 is filled to about 86%,
+    ///      above the 75% the wide local floor requires, so the partial fill executes and the accounting is what is tested.
+    uint256 internal constant PARTIAL_SPEND = 35e14;
+
     function test_accounting_partialFillUsesTheInputThatActuallyLeftTheVault() public {
         // A pool with liquidity only within +-60 ticks: a large buy fills only the part the pool can absorb.
         MockERC20 thin = _token("THIN", 18);
@@ -1383,11 +1390,11 @@ contract MoochVaultTest is V4Fixture {
 
         uint256 wethBefore = weth.balanceOf(address(vault));
         // a fill price so low that the minimum output is trivial: this isolates the accounting from the guard
-        Vm.Log[] memory ev = _mirror(_tx(), rWeth, rThin, 1e18, 1e12);
+        Vm.Log[] memory ev = _mirror(_tx(), rWeth, rThin, PARTIAL_SPEND, 1e12);
         (, uint256 spent, uint256 out,) = _decodeLoose(ev);
         uint256 left = wethBefore - weth.balanceOf(address(vault));
         assertEq(spent, left, "the event and the ledgers use the input that actually left the vault");
-        assertLt(spent, 1e18, "only part of the requested 1e18 could be filled");
+        assertLt(spent, PARTIAL_SPEND, "only part of the requested amount could be filled");
         assertGt(spent, 0);
         assertEq(vault.costBasis(address(weth), address(thin)), spent, "cost basis is what was actually spent");
         assertEq(vault.totalCostBasis(address(weth)), spent);
@@ -1561,6 +1568,7 @@ contract MoochVaultTest is V4Fixture {
             l.rollingWindow,
             l.failureStreakThreshold,
             l.exitSlippageBps,
+            l.exitLeaderFloorBps,
             l.perTradeCap,
             l.perTokenCap,
             l.maxOpenExposure,
@@ -2011,16 +2019,30 @@ contract MoochVaultTest is V4Fixture {
         PoolKey memory k = _poolAt(t, remote, pp.sqrtP);
         // Whether the base is token0 decides the direction of each leg.
         bool baseIsToken0 = !pp.below;
-        // BUY leg: the floor comes from the LEADER's fill ratio, not from the pool price. The leader here got `leaderOut`
-        // for `spend`; the vault must pass that times (10000 - 100) / 10000. The pool is pinned to a wildly different price
-        // to show the pool does not enter into the buy floor at all.
+        // BUY leg, two floors, the higher wins. The leader's fill ratio gives `leaderOut * (10000 - 100) / 10000`; this pool's
+        // own spot gives the wide local floor `quote * (10000 - 2500) / 10000`.
         uint256 spend = 1e15;
         uint256 leaderOut = _handMinOut(spend, baseIsToken0, pp.num2, pp.den2, 0) + 12_345;
-        _mockExactSqrtPrice(pm, k, pp.sqrtP * 3);
+        // (a) pool at its true price, which is the price the leader got: the leader floor binds, exactly as before.
+        _mockExactSqrtPrice(pm, k, pp.sqrtP);
         vm.expectCall(
             address(vault),
             abi.encodeCall(
                 vault.executeSwap, (address(weth), address(t), 3000, 60, spend, leaderOut * (10_000 - 100) / 10_000)
+            )
+        );
+        _mirror(_tx(), rWeth, remote, spend, leaderOut);
+        vm.clearMockedCalls();
+        // (b) pool pinned at sqrt x3 (price x9) against the unchanged leader ratio: the floor is the higher of the leader floor
+        // and the local floor computed from the pinned price (hand computed at price x9).
+        _mockExactSqrtPrice(pm, k, pp.sqrtP * 3);
+        uint256 leaderFloor = leaderOut * (10_000 - 100) / 10_000;
+        uint256 localFloor = _handMinOut(spend, baseIsToken0, pp.num2 * 9, pp.den2, 2500);
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(
+                vault.executeSwap,
+                (address(weth), address(t), 3000, 60, spend, leaderFloor > localFloor ? leaderFloor : localFloor)
             )
         );
         _mirror(_tx(), rWeth, remote, spend, leaderOut);
@@ -2217,10 +2239,10 @@ contract MoochVaultTest is V4Fixture {
         vm.warp(10_000);
 
         uint256 wethBefore = weth.balanceOf(address(vault));
-        _mirror(_tx(), rWeth, rThin, 1e18, 1e12); // a low leader price keeps the guard out of the way
+        _mirror(_tx(), rWeth, rThin, PARTIAL_SPEND, 1e12); // a low leader price keeps the leader floor out of the way
         uint256 left = wethBefore - weth.balanceOf(address(vault));
         assertGt(left, 0);
-        assertLt(left, 1e18, "the pool consumed only part of the requested input");
+        assertLt(left, PARTIAL_SPEND, "the pool consumed only part of the requested input");
         assertEq(_controls().windowSpent, left, "the window counts the executed amount");
         assertEq(vault.costBasis(address(weth), address(thin)), left, "and so does the cost basis");
         assertEq(_controls().windowRemaining, 5e18 - left);
@@ -2368,5 +2390,189 @@ contract MoochVaultTest is V4Fixture {
         assertTrue(vault.processed(txh));
         assertEq(vault.leaderPosition(rHog), 1e17);
         assertEq(vault.inventory(address(weth), address(hog)), 0, "and nothing was half written");
+    }
+
+    // ------------------------------------------------------------------ build 14: dual floors
+
+    function _thinPool() internal returns (address rThin) {
+        MockERC20 thin = _token("THIN14", 18);
+        rThin = makeAddr("rThin14");
+        _fund(thin, lp, address(router), 1e30);
+        PoolKey memory kThin = _key(address(weth), address(thin), 3000, 60);
+        pm.initialize(kThin, SQRT_1_1);
+        vm.prank(lp);
+        router.modify(kThin, -60, 60, int256(1e18));
+        vm.prank(owner);
+        vault.configureToken(rThin, address(thin), 18, rWeth, 3000, 60);
+    }
+
+    function _push(bool zeroForOne, uint256 amt) internal returns (address a) {
+        a = makeAddr("atk14");
+        _fund(weth, a, address(router), 1e30);
+        _fund(tok, a, address(router), 1e30);
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(kPool, zeroForOne, amt);
+        vm.prank(a);
+        router.swapPath(h);
+    }
+
+    /// @dev Pin the pool's reported price to exactly 1 so the expected floors are exact integers.
+    function _pinParity() internal {
+        _mockExactSqrtPrice(pm, kPool, SQRT_1_1);
+    }
+
+    function test_b14_buyFloor_slackForASaneLeaderRatio_bindsOnlyWhenTheLeaderRatioIsAbsurd() public {
+        _pinParity();
+        // sane: the leader got 1:1, the pool is at 1:1. Leader floor 0.99 binds, the local floor (0.75) is slack.
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 99e15))
+        );
+        _mirror(_tx(), rWeth, rTok, 1e17, 1e17);
+        // a leader 20% worse than the pool (normal cross-chain basis, extreme): leader floor 0.792 still above 0.75
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 792e14))
+        );
+        _mirror(_tx(), rWeth, rTok, 1e17, 8e16);
+        // a leader ratio 30% below the pool: leader floor 0.693 is under 0.75, so the local floor is the effective one
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+        );
+        _mirror(_tx(), rWeth, rTok, 1e17, 7e16);
+        // an absurd ratio (1e-7 of the price): the leader floor is nothing and the local floor is 0.75
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+        );
+        _mirror(_tx(), rWeth, rTok, 1e17, 1e10);
+        vm.clearMockedCalls();
+    }
+
+    function test_b14_buyFloor_refusesAGrossFillWhenTheLeaderRatioIsAbsurdlyLow() public {
+        address rThin = _thinPool();
+        uint256 wethBefore = weth.balanceOf(address(vault));
+        // the thin pool absorbs only a sliver of 1e18; the leader's absurd ratio would have allowed the partial fill
+        Vm.Log[] memory ev = _mirror(_tx(), rWeth, rThin, 1e18, 1e12);
+        assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(weth.balanceOf(address(vault)), wethBefore, "nothing spent");
+        assertEq(vault.totalCostBasis(address(weth)), 0);
+        assertEq(_controls().failureStreak, 0, "a guard trip is not a hard failure");
+        // the same pool and the same absurd ratio, sized within what the pool absorbs, executes
+        _decodeLoose(_mirror(_tx(), rWeth, rThin, PARTIAL_SPEND, 1e12));
+        assertGt(vault.totalCostBasis(address(weth)), 0);
+    }
+
+    function test_b14_buyFloor_anHonestBuyWithinNormalBasisAndImpactStillFires() public {
+        // a 2e22 buy in the standard pool moves the price a couple of percent; the leader got the same price
+        weth.mint(address(vault), 1e23);
+        MoochVault.Limits memory l = _lim();
+        l.perTradeCap = 1e23;
+        l.maxSlippageBps = 500;
+        l.exitSlippageBps = 500;
+        _setLim(l);
+        _mirrored(_buy(2e22, 2e22));
+        // and a following buy at the now 2% worse price, inside the 5% buy tolerance, is still followed
+        _mirrored(_buy(1e18, 1e18));
+    }
+
+    /// @dev The stated limit of the local floor: the reference is the pool's own spot, so a pool moved BEFORE the callback
+    ///      moves the reference with it. With an absurd leader ratio the buy still fills at the pumped price. The leader floor,
+    ///      not this one, is what refuses a pre-moved pool when the leader's ratio is honest (see P02 of REVIEW-vault.md).
+    function test_b14_buyFloor_doesNotDetectAPreMovedSpot_itOnlyBoundsExecutionAgainstTheSpotItSaw() public {
+        _push(address(weth) < address(tok), 3e23); // attacker pumps the tok price before the callback
+        assertEq(uint256(_skipped(_buy(1e18, 1e18))), uint256(MoochVault.SkipReason.GuardTripped), "an honest ratio is refused");
+        (,, uint256 got,) = _mirrored(_buy(1e18, 1e12)); // an absurd ratio is not
+        assertLt(got, 8e17, "filled at the pumped price");
+    }
+
+    function test_b14_exitFloor_isOffByDefault_andExitsPriceOffTheLocalSpotAlone() public {
+        (,,,,, uint16 floorBps,,,,,,) = vault.limits(rWeth);
+        assertEq(floorBps, 0);
+        _mirrored(_buy(1e18, 1e18));
+        uint256 inv = _inv();
+        _pinParity();
+        // the leader sells at a tight 1:1: with the floor off only the local floor (0.95) is passed
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv, inv * 9500 / 10_000))
+        );
+        _mirror(_tx(), rTok, rWeth, 1e18, 1e18);
+        vm.clearMockedCalls();
+    }
+
+    function test_b14_exitFloor_on_isTheHigherOfTheTwoFloors() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 inv = _inv();
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 200;
+        _setLim(l);
+        _pinParity();
+        // leader ratio 1:1, tolerance 2%: leader floor 0.98 is above the local 0.95 and binds
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv, inv * 9800 / 10_000))
+        );
+        _mirror(_tx(), rTok, rWeth, 1e18, 1e18);
+        vm.clearMockedCalls();
+    }
+
+    function test_b14_exitFloor_on_localFloorBindsWhenTheLeaderRatioIsLow() public {
+        _mirrored(_buy(2e18, 2e18) );
+        uint256 inv = _inv();
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 200;
+        _setLim(l);
+        _pinParity();
+        // the leader got half the pool's price: leader floor 0.49 is under the local 0.95, which stays effective
+        vm.expectCall(
+            address(vault),
+            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv / 2, (inv / 2) * 9500 / 10_000))
+        );
+        _mirror(_tx(), rTok, rWeth, 1e18, 5e17);
+        vm.clearMockedCalls();
+    }
+
+    function test_b14_exitFloor_on_aSandwichedExitSkipsInsteadOfDumping_off_itDumps() public {
+        _mirrored(_buy(1e18, 1e18));
+        uint256 inv = _inv();
+        _push(address(tok) < address(weth), 1e23); // attacker drives the tok price down about 18%
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 1000;
+        _setLim(l);
+        assertEq(uint256(_skipped(_sell(1e18, 1e18))), uint256(MoochVault.SkipReason.GuardTripped));
+        assertEq(_inv(), inv, "nothing sold into the sandwich");
+        assertEq(_controls().failureStreak, 0);
+        // the floor off: the same exit completes at the manipulated price (today's completion-biased behavior)
+        l.exitLeaderFloorBps = 0;
+        _setLim(l);
+        (, uint256 sold, uint256 got,) = _mirrored(_sell(1e18, 1e18));
+        assertEq(sold, inv);
+        assertLt(got, inv * 85 / 100, "dumped well below what the leader got");
+    }
+
+    function test_b14_exitFloor_on_aNormalExitStillCompletes() public {
+        _mirrored(_buy(1e18, 1e18));
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 1000;
+        _setLim(l);
+        uint256 inv = _inv();
+        (, uint256 sold, uint256 got,) = _mirrored(_sell(1e18, 1e18));
+        assertEq(sold, inv);
+        assertGt(got, inv * 99 / 100);
+        assertEq(_inv(), 0);
+    }
+
+    function test_b14_exitFloor_validation() public {
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 5000;
+        _setLim(l); // the bound itself is allowed
+        l.exitLeaderFloorBps = 5001;
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+        l.exitLeaderFloorBps = 0;
+        _setLim(l);
     }
 }

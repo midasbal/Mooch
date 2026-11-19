@@ -54,7 +54,7 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        chain can move it: a front-run that pushes this pool against the buy makes the swap miss that floor and the buy
 ///        is skipped as a guard trip, which is harmless and makes sandwiching the callback unprofitable. The tolerance
 ///        therefore has to absorb normal cross-chain basis and settlement drift as well as execution; a buy more than the
-///        tolerance worse than the leader's price is not followed. Token decimals must match across chains (enforced when a
+///        tolerance worse than the leader's price is not followed. A second, wide floor from this pool's own spot also applies (see "Dual floors"). Token decimals must match across chains (enforced when a
 ///        token is configured), so the leader's raw ratio carries over unchanged.
 ///        EXITS are priced against this pool. Immediately before the swap the vault reads the pool's current price (slot0 of
 ///        the v4 PoolManager) and sets the minimum output to the output expected at that mid price less the wider
@@ -65,6 +65,31 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        per exit. There is no TWAP and no oracle.
 ///      - Idempotency: each leader transaction is handled at most once (`processed`).
 ///      - Every outcome that is not a trade is an event, so silent divergence from the leader is observable.
+///
+/// @dev Dual floors (build 14)
+///      A BUY must clear two minimum outputs and the effective floor is the higher.
+///      (1) The leader-ratio floor, as before: the leader's fill ratio times the spend, less `maxSlippageBps`. It is the
+///      sandwich defence, because the leader's price lives on another chain and cannot be moved from this one. It is
+///      never weakened.
+///      (2) A wide local-spot floor: this pool's own pre-trade spot (slot0, read in the same callback exactly as an exit
+///      reads it) implies an output for the amount spent, and the swap must deliver at least that less
+///      `BUY_LOCAL_FLOOR_BPS` (25%). In normal operation the leader floor binds and this one is slack: it binds only when the
+///      leader's reported ratio is more than about 22% below the local price, that is when the leader floor is absurdly
+///      low. Its job is to stop a fill that executes grossly worse than the pool's own spot (a thin pool whose liquidity
+///      cannot absorb the buy, a buy that would walk the price far) when the leader's ratio offers no protection. 25% is
+///      chosen above anything a pool worth mirroring costs legitimately (fee tiers are at most 1%, and the per-trade cap
+///      should be a small fraction of in-range depth, so impact is a few percent) and above `MAX_SLIPPAGE_BPS` (10%), so
+///      it never overrides a sane leader floor and normal cross-chain basis or impact never trips it.
+///      LIMIT, stated plainly: the reference is the pool's own spot, so a pool whose price was moved BEFORE the callback
+///      moves the reference with it. The local floor bounds how far the swap executes from the spot it saw; it does not
+///      detect a pre-moved spot. Against an honest leader ratio, the leader floor is what catches a pre-moved pool.
+///      EXITS keep the completion-biased local-only floor by default. Per base, `exitLeaderFloorBps` (0 = off, today's
+///      behavior exactly) adds a second exit floor: the leader's fill ratio (base per token) times the amount sold, less
+///      that tolerance. With it set an exit must clear BOTH floors, so an exit sandwiched into a price far below what the
+///      leader got skips (`GuardTripped`) instead of dumping. The trade-off is explicit: ON, a cautious owner on a thin pool
+///      trades some completion guarantee (a real cross-chain price gap wider than the tolerance now blocks the unwind until
+///      a later leader sale retries it) for sandwich protection; OFF, exits always complete at whatever the local pool
+///      gives within `exitSlippageBps` of its own spot.
 ///
 /// @dev Leader position and proportional exits
 ///      `leaderPosition[remoteToken]` is a running record, in origin-token units, of what the leader holds of a token as
@@ -115,6 +140,13 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     uint256 internal constant WAD = 1e18;
     /// @notice Upper bound the owner can set for any slippage tolerance (10%).
     uint16 public constant MAX_SLIPPAGE_BPS = 1_000;
+    /// @notice The wide sanity tolerance (25%) of the local-price floor every BUY must also clear: the executed output may be
+    ///         at most 25% below what this pool's own pre-trade spot price implies for the amount spent. Fixed, so it cannot
+    ///         be configured off. See "Dual floors" in the contract notes for why this value.
+    uint16 public constant BUY_LOCAL_FLOOR_BPS = 2_500;
+    /// @notice Upper bound the owner can set for the optional exit leader-ratio floor tolerance (50%). A looser tolerance
+    ///         would be indistinguishable from no floor.
+    uint16 public constant MAX_EXIT_LEADER_FLOOR_BPS = 5_000;
 
     /// @dev Append only: existing values never change. `TokenCapExceeded` is still reserved (the per-token cap is stored but
     ///      not enforced yet); the others are emitted by the buy controls described in the contract notes.
@@ -161,7 +193,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
     /// @notice All limits for one base asset. Amounts are in that base asset's units. Stored per base. Limits apply to buys
     ///         only: exits are never limited. A value of 0 disables any limit except `perTradeCap` and `maxSlippageBps`.
-    /// @dev ENFORCED: `perTradeCap`, `maxSlippageBps` (buys), `exitSlippageBps` (exits), `maxOpenExposure`, `rollingWindow` with `rollingWindowBuyCap` (the
+    /// @dev ENFORCED: `perTradeCap`, `maxSlippageBps` (buys), `exitSlippageBps` (exits), `exitLeaderFloorBps` (exits, when
+    ///      non-zero), `maxOpenExposure`, `rollingWindow` with `rollingWindowBuyCap` (the
     ///      rolling-window buy cap: both must be set or both zero), `minBuySize`, `failureStreakThreshold`, `maxDrawdown`.
     ///      STORED ONLY, NOT ENFORCED YET: `perTokenCap` and `perTokenMaxSlippageBps` (defaults for every token; per-token
     ///      overrides, if needed, will reuse this struct in a mapping).
@@ -172,6 +205,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint32 rollingWindow; // window length in seconds; 0 disables the rolling-window cap (enforced)
         uint16 failureStreakThreshold; // consecutive hard swap failures that latch the breaker; 0 disables (enforced)
         uint16 exitSlippageBps; // exit tolerance versus this pool's pre-trade price; at least `maxSlippageBps` (enforced)
+        uint16 exitLeaderFloorBps; // optional exit tolerance versus the LEADER's fill ratio; 0 = off (enforced when set)
         uint256 perTradeCap; // max base spent by one mirrored buy; must be non-zero (enforced)
         uint256 perTokenCap; // max base deployed into any one token (stored only)
         uint256 maxOpenExposure; // ceiling on deployed capital (total cost basis) for this base; 0 disables (enforced)
@@ -320,6 +354,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         int24 tickSpacing;
         uint16 maxSlippageBps; // buys
         uint16 exitSlippageBps; // sells
+        uint16 exitLeaderFloorBps; // sells, 0 = off
     }
 
     /// @param callbackProxy_ The Reactive callback proxy on this chain.
@@ -568,7 +603,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         }
         Limits storage lim = limits[remoteBase];
         Route memory r = Route(
-            remoteBase, bases[remoteBase].local, t.local, p.fee, p.tickSpacing, lim.maxSlippageBps, lim.exitSlippageBps
+            remoteBase,
+            bases[remoteBase].local,
+            t.local,
+            p.fee,
+            p.tickSpacing,
+            lim.maxSlippageBps,
+            lim.exitSlippageBps,
+            lim.exitLeaderFloorBps
         );
 
         if (soldIsBase) _mirrorBuy(f, r);
@@ -582,8 +624,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      2. Size: `spend` is the minimum of the leader's own notional, the vault's balance, the exposure room, the
     ///         rolling-window room (after the tumbling reset) and the per-trade cap.
     ///      3. A zero `spend`, or one below `minBuySize`, is skipped with the reason of the tightest binding limit. The
-    ///         minimum output is the leader's fill ratio times `spend`, less `maxSlippageBps`. There is no local price read
-    ///         on the buy path.
+    ///         minimum output is the higher of the leader's fill ratio times `spend` less `maxSlippageBps` and the wide
+    ///         local-spot floor (`BUY_LOCAL_FLOOR_BPS`, see "Dual floors"): the buy path now reads the pool's slot0 once.
     ///      4. Otherwise the swap runs. On success the executed input is added to the window spend and the failure streak
     ///         resets; on a hard swap failure the streak grows and may latch the breaker; a guard trip is skipped and leaves
     ///         the streak unchanged. Nothing is spent on a failure, so no accounting or window spend changes then.
@@ -672,12 +714,24 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             return;
         }
 
-        // The leader's fill ratio is the reference: it cannot be moved from this chain. The tolerance covers basis and drift.
+        // The leader's fill ratio is the sandwich defence: it cannot be moved from this chain. The tolerance covers basis
+        // and drift.
         uint256 minOut = _leaderMinOut(spend, f.amountBought, f.amountSold, r.maxSlippageBps);
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
             return;
         }
+        // The wide local sanity floor: the effective floor is the higher of the two. It is slack whenever the leader's ratio
+        // is sane and binds only against an absurdly low leader ratio.
+        uint160 sqrtPrice = _sqrtPrice(r);
+        if (sqrtPrice == 0) {
+            _skip(f, SkipReason.SwapFailed);
+            return;
+        }
+        uint256 localMin = FullMath.mulDiv(
+            _quote(sqrtPrice, r.localBase < r.localToken, spend), BPS - BUY_LOCAL_FLOOR_BPS, BPS
+        );
+        if (localMin > minOut) minOut = localMin;
 
         // 4. execute
         (bool ok, uint256 spent, bool guardTripped, bool capacitySkip) = _execute(f, r, true, spend, minOut, clipped, 0);
@@ -740,8 +794,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.ZeroSize); // a tiny fraction of a tiny inventory rounds to nothing; a later exit finishes it
             return;
         }
-        // The exit reference is the local pre-trade price alone: no leader floor and no chase check, so cross-chain basis can
-        // never block an unwind. The tolerance is the wider exit tolerance.
+        // The exit reference is the local pre-trade price: by default no leader floor and no chase check, so cross-chain basis
+        // can never block an unwind. The tolerance is the wider exit tolerance. An owner who prefers sandwich protection on a
+        // thin pool can switch on the leader-ratio floor (`exitLeaderFloorBps`, below).
         uint160 sqrtPrice = _sqrtPrice(r);
         if (sqrtPrice == 0) {
             _skip(f, SkipReason.SwapFailed);
@@ -752,6 +807,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
             return;
+        }
+        // Optional second floor (off when 0): the leader's fill ratio (base per token) applied to what is being sold, less
+        // the configured tolerance. The effective floor is the higher of the two, so a sandwiched exit trips the guard and
+        // skips instead of dumping.
+        uint16 leaderFloorBps = r.exitLeaderFloorBps;
+        if (leaderFloorBps != 0) {
+            uint256 leaderMin = _leaderMinOut(amountIn, f.amountBought, f.amountSold, leaderFloorBps);
+            if (leaderMin > minOut) minOut = leaderMin;
         }
         _execute(f, r, false, amountIn, minOut, clipped, invBefore);
     }
@@ -953,6 +1016,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (l.exitSlippageBps > MAX_SLIPPAGE_BPS || l.exitSlippageBps < l.maxSlippageBps) {
             revert InvalidLimits();
         }
+        // the optional exit leader-ratio floor is off (0) or a tolerance of at most 50%
+        if (l.exitLeaderFloorBps > MAX_EXIT_LEADER_FLOOR_BPS) revert InvalidLimits();
         // the window needs both a length and a cap, or neither: one without the other would silently do nothing
         if ((l.rollingWindow == 0) != (l.rollingWindowBuyCap == 0)) revert InvalidLimits();
         // a floor above the cap would skip every buy

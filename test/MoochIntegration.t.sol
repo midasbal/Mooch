@@ -92,7 +92,7 @@ contract MoochIntegrationTest is V4Fixture {
             address(bWeth),
             address(uWeth),
             18,
-            MoochVault.Limits(100, 0, 0, 0, 500, 1e18, 0, 0, 0, 0, 0)
+            MoochVault.Limits(100, 0, 0, 0, 500, 0, 1e18, 0, 0, 0, 0, 0)
         );
         watcher.setVault(address(vault));
         vm.startPrank(owner);
