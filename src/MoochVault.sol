@@ -153,8 +153,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///         would be indistinguishable from no floor.
     uint16 public constant MAX_EXIT_LEADER_FLOOR_BPS = 5_000;
 
-    /// @dev Append only: existing values never change. `TokenCapExceeded` is still reserved (the per-token cap is stored but
-    ///      not enforced yet); the others are emitted by the buy controls described in the contract notes.
+    /// @dev Append only: existing values never change. `TokenCapExceeded` is emitted when the per-token cap clips a buy to zero; the others come from the buy controls described
+    ///      in the contract notes.
     enum SkipReason {
         Duplicate, // this leader transaction was already handled
         Disabled, // the owner has switched mirroring off
@@ -168,7 +168,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         GuardTripped, // the swap would have returned less than the minimum output
         SwapFailed, // the swap reverted for another reason (for example no liquidity)
         ExposureExceeded, // a buy is clipped to zero (or below `minBuySize`) because the base is at its max open exposure
-        TokenCapExceeded, // reserved: per-token cap
+        TokenCapExceeded, // a buy is clipped to zero (or below `minBuySize`) because this token is at its per-token cap
         WindowCapExceeded, // a buy is clipped to zero (or below `minBuySize`) because the rolling window is spent
         BreakerTripped, // the failure-streak breaker is latched: buys are halted until `resumeBuys`
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
@@ -202,18 +202,19 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @dev ENFORCED: `perTradeCap`, `maxSlippageBps` (buys), `exitSlippageBps` (exits), `exitLeaderFloorBps` (exits, when
     ///      non-zero), `maxOpenExposure`, `rollingWindow` with `rollingWindowBuyCap` (the
     ///      rolling-window buy cap: both must be set or both zero), `minBuySize`, `failureStreakThreshold`, `maxDrawdown`.
-    ///      STORED ONLY, NOT ENFORCED YET: `perTokenCap` and `perTokenMaxSlippageBps` (defaults for every token; per-token
-    ///      overrides, if needed, will reuse this struct in a mapping).
+    ///      ALSO ENFORCED (build 16), as defaults for every token of the base: `perTokenCap` clips a buy so the base deployed
+    ///      into one token (its cost basis) never exceeds it, composing with the per-base clips (the tightest binds), and
+    ///      `perTokenMaxSlippageBps`, when non-zero, replaces `maxSlippageBps` as the buy tolerance if it is tighter.
     struct Limits {
         // The four small fields share one storage slot, so reading any of them costs one load in total.
         uint16 maxSlippageBps; // buy tolerance versus the LEADER's fill price; covers cross-chain basis and drift (enforced)
-        uint16 perTokenMaxSlippageBps; // tighter tolerance for tokens, 0 = use maxSlippageBps (stored only)
+        uint16 perTokenMaxSlippageBps; // tighter buy tolerance for tokens, 0 = use maxSlippageBps (enforced)
         uint32 rollingWindow; // window length in seconds; 0 disables the rolling-window cap (enforced)
         uint16 failureStreakThreshold; // consecutive hard swap failures that latch the breaker; 0 disables (enforced)
         uint16 exitSlippageBps; // exit tolerance versus this pool's pre-trade price; at least `maxSlippageBps` (enforced)
         uint16 exitLeaderFloorBps; // optional exit tolerance versus the LEADER's fill ratio; 0 = off (enforced when set)
         uint256 perTradeCap; // max base spent by one mirrored buy; must be non-zero (enforced)
-        uint256 perTokenCap; // max base deployed into any one token (stored only)
+        uint256 perTokenCap; // max base deployed into any one token, 0 disables (enforced)
         uint256 maxOpenExposure; // ceiling on deployed capital (total cost basis) for this base; 0 disables (enforced)
         uint256 rollingWindowBuyCap; // max base bought per window; 0 disables (enforced)
         uint256 minBuySize; // a buy clipped below this is skipped instead of dust-bought; 0 disables (enforced)
@@ -302,6 +303,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
     event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferCancelled(address indexed owner, address indexed cancelledPending);
 
     /// @notice The leader wallet this vault follows (fixed at deployment, matching the watcher's subscriptions).
     address public immutable LEADER;
@@ -516,6 +518,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         emit OwnershipTransferStarted(owner, newOwner);
     }
 
+    /// @notice Cancel a pending ownership transfer: the nominated account can no longer accept.
+    function cancelOwnershipTransfer() external onlyOwner {
+        address pending = pendingOwner;
+        if (pending == address(0)) revert NotPendingOwner();
+        pendingOwner = address(0);
+        emit OwnershipTransferCancelled(owner, pending);
+    }
+
     function acceptOwnership() external {
         if (msg.sender != pendingOwner) revert NotPendingOwner();
         emit OwnershipTransferred(owner, msg.sender);
@@ -608,13 +618,17 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             return;
         }
         Limits storage lim = limits[remoteBase];
+        // The buy tolerance for a token is the tighter of the per-base tolerance and the optional per-token one (0 = none).
+        uint16 buySlippage = lim.maxSlippageBps;
+        uint16 tokenSlippage = lim.perTokenMaxSlippageBps;
+        if (tokenSlippage != 0 && tokenSlippage < buySlippage) buySlippage = tokenSlippage;
         Route memory r = Route(
             remoteBase,
             bases[remoteBase].local,
             t.local,
             p.fee,
             p.tickSpacing,
-            lim.maxSlippageBps,
+            buySlippage,
             lim.exitSlippageBps,
             lim.exitLeaderFloorBps
         );
@@ -638,8 +652,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///
     ///      Reported reason when a buy is skipped for size. A limit binds if it is strictly below every limit before it, so
     ///      the tightest wins and a tie goes to the earlier one. The order is (1) balance, `InsufficientFunds`; (2) exposure
-    ///      room, `ExposureExceeded`; (3) window room, `WindowCapExceeded`; (4) the per-trade cap, which has no reason of its
-    ///      own and reports `BelowMinBuy`. If nothing binds (the leader's own notional is below `minBuySize`) the reason is
+    ///      room, `ExposureExceeded`; (3) per-token room, `TokenCapExceeded`; (4) window room, `WindowCapExceeded`; (5) the
+    ///      per-trade cap, which has no reason of its own and reports `BelowMinBuy`. If nothing binds (the leader's own notional is below `minBuySize`) the reason is
     ///      `BelowMinBuy` too. The order puts what is structural and long lived before what is transient or a configuration
     ///      choice.
     ///
@@ -698,6 +712,15 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                 binding = SkipReason.ExposureExceeded;
             }
         }
+        limit = lim.perTokenCap;
+        if (limit != 0) {
+            uint256 inToken = costBasis[r.localBase][r.localToken]; // base already deployed into this token
+            room = limit > inToken ? limit - inToken : 0;
+            if (room < spend) {
+                spend = room;
+                binding = SkipReason.TokenCapExceeded;
+            }
+        }
         if (windowOn) {
             limit = lim.rollingWindowBuyCap;
             room = limit > windowSpent ? limit - windowSpent : 0;
@@ -722,7 +745,11 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
         // The leader's fill ratio is the sandwich defence: it cannot be moved from this chain. The tolerance covers basis
         // and drift.
-        uint256 minOut = _leaderMinOut(spend, f.amountBought, f.amountSold, r.maxSlippageBps);
+        (bool floorOk, uint256 minOut) = _leaderMinOut(spend, f.amountBought, f.amountSold, r.maxSlippageBps);
+        if (!floorOk) {
+            _skip(f, SkipReason.InvalidPayload); // the leader's fill ratio does not fit 256 bits at this size
+            return;
+        }
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
             return;
@@ -734,9 +761,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.SwapFailed);
             return;
         }
-        uint256 localMin = FullMath.mulDiv(
-            _quote(sqrtPrice, r.localBase < r.localToken, spend), BPS - BUY_LOCAL_FLOOR_BPS, BPS
-        );
+        (bool quoteOk, uint256 quoted) = _quote(sqrtPrice, r.localBase < r.localToken, spend);
+        if (!quoteOk) {
+            _skip(f, SkipReason.MarketUnfillable); // an extreme pool price: the expected output is not representable
+            return;
+        }
+        uint256 localMin = FullMath.mulDiv(quoted, BPS - BUY_LOCAL_FLOOR_BPS, BPS);
         if (localMin > minOut) minOut = localMin;
 
         // 4. execute
@@ -810,7 +840,11 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.SwapFailed);
             return;
         }
-        uint256 expectedOut = _quote(sqrtPrice, r.localToken < r.localBase, amountIn);
+        (bool quoteOk, uint256 expectedOut) = _quote(sqrtPrice, r.localToken < r.localBase, amountIn);
+        if (!quoteOk) {
+            _skip(f, SkipReason.MarketUnfillable); // an extreme pool price: the expected output is not representable
+            return;
+        }
         uint256 minOut = FullMath.mulDiv(expectedOut, BPS - r.exitSlippageBps, BPS);
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
@@ -821,7 +855,11 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         // skips instead of dumping.
         uint16 leaderFloorBps = r.exitLeaderFloorBps;
         if (leaderFloorBps != 0) {
-            uint256 leaderMin = _leaderMinOut(amountIn, f.amountBought, f.amountSold, leaderFloorBps);
+            (bool leaderOk, uint256 leaderMin) = _leaderMinOut(amountIn, f.amountBought, f.amountSold, leaderFloorBps);
+            if (!leaderOk) {
+                _skip(f, SkipReason.InvalidPayload);
+                return;
+            }
             if (leaderMin > minOut) minOut = leaderMin;
         }
         _execute(f, r, false, amountIn, minOut, clipped, invBefore);
@@ -829,13 +867,31 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
     /// @dev Minimum output for a buy: the leader's fill ratio `priceNum / priceDen` (output per input, raw units, which carry
     ///      over because decimals are checked to match) applied to `amountIn`, less the tolerance. Two floors.
+    ///      Never reverts: `ok` is false when the scaled amount is not representable (a pathological payload), and the
+    ///      caller skips.
     function _leaderMinOut(uint256 amountIn, uint256 priceNum, uint256 priceDen, uint16 slippageBps)
         private
         pure
-        returns (uint256)
+        returns (bool ok, uint256 floor)
     {
-        uint256 expected = FullMath.mulDiv(amountIn, priceNum, priceDen);
-        return FullMath.mulDiv(expected, BPS - slippageBps, BPS);
+        uint256 expected;
+        (ok, expected) = _tryMulDiv(amountIn, priceNum, priceDen);
+        if (ok) floor = FullMath.mulDiv(expected, BPS - slippageBps, BPS);
+    }
+
+    /// @dev `a * b / d` rounded down, or `ok = false` instead of a revert when `d` is zero or the result does not fit 256
+    ///      bits. The result fits exactly when the high word of the 512-bit product is below `d`, which is the same condition
+    ///      `FullMath.mulDiv` reverts on, so the call after the check cannot revert.
+    function _tryMulDiv(uint256 a, uint256 b, uint256 d) private pure returns (bool ok, uint256 r) {
+        if (d == 0) return (false, 0);
+        uint256 prod1;
+        unchecked {
+            uint256 prod0 = a * b;
+            uint256 mm = mulmod(a, b, type(uint256).max);
+            prod1 = mm - prod0 - (mm < prod0 ? 1 : 0);
+        }
+        if (d <= prod1) return (false, 0);
+        return (true, FullMath.mulDiv(a, b, d));
     }
 
     /// @dev The pool's current sqrt price (slot0) for the pool this route trades. Read once per exit; buys do not use it.
@@ -850,16 +906,23 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      input being token1 it is `amountIn / price`. The square is taken at full precision (X192, or X128 when the sqrt
     ///      price is above 2^128, the same split Uniswap's oracle library uses) and each product goes through `mulDiv`, so
     ///      there is no intermediate overflow and a single rounding down.
-    function _quote(uint160 sqrtPriceX96, bool zeroForOne, uint256 amountIn) private pure returns (uint256) {
+    ///      Never reverts: at an extreme price with a very large amount the result may not fit 256 bits, and `ok` is then
+    ///      false so the caller skips instead of reverting the whole callback.
+    function _quote(uint160 sqrtPriceX96, bool zeroForOne, uint256 amountIn)
+        private
+        pure
+        returns (bool ok, uint256 out)
+    {
         if (sqrtPriceX96 <= type(uint128).max) {
             uint256 ratioX192 = uint256(sqrtPriceX96) * sqrtPriceX96;
             return zeroForOne
-                ? FullMath.mulDiv(amountIn, ratioX192, 1 << 192)
-                : FullMath.mulDiv(amountIn, 1 << 192, ratioX192);
+                ? _tryMulDiv(amountIn, ratioX192, 1 << 192)
+                : _tryMulDiv(amountIn, 1 << 192, ratioX192);
         }
-        uint256 ratioX128 = FullMath.mulDiv(sqrtPriceX96, sqrtPriceX96, 1 << 64);
-        return
-            zeroForOne ? FullMath.mulDiv(amountIn, ratioX128, 1 << 128) : FullMath.mulDiv(amountIn, 1 << 128, ratioX128);
+        uint256 ratioX128;
+        (ok, ratioX128) = _tryMulDiv(sqrtPriceX96, sqrtPriceX96, 1 << 64);
+        if (!ok) return (false, 0);
+        return zeroForOne ? _tryMulDiv(amountIn, ratioX128, 1 << 128) : _tryMulDiv(amountIn, 1 << 128, ratioX128);
     }
 
     /// @param invBefore The inventory held before a sell (unused for buys); the average-cost release is taken over it.
@@ -1050,6 +1113,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (l.exitSlippageBps > MAX_SLIPPAGE_BPS || l.exitSlippageBps < l.maxSlippageBps) {
             revert InvalidLimits();
         }
+        // a drawdown above int256 max cannot be negated for the halt check, and would revert every later buy
+        if (l.maxDrawdown > uint256(type(int256).max)) revert InvalidLimits();
         // the optional exit leader-ratio floor is off (0) or a tolerance of at most 50%
         if (l.exitLeaderFloorBps > MAX_EXIT_LEADER_FLOOR_BPS) revert InvalidLimits();
         // the window needs both a length and a cap, or neither: one without the other would silently do nothing

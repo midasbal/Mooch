@@ -29,7 +29,17 @@ Two scope limits follow from how detection works. First, the vault mirrors only 
 
 Token pairs are supported only when the token has the same decimals on the two chains (for example 18 on Unichain and 18 on Base). The vault checks this when you configure a token and refuses a mismatch, because the buy floor applies the leader's raw fill ratio to your local amounts. The base assets are assumed to match across chains too, and the same check runs when a base is configured. Handling differing decimals through a stored scale factor is a deferred enhancement.
 
-The vault stores a full set of limits per base asset (per-trade cap, buy and exit slippage, open exposure, a rolling-window buy cap, a minimum buy, a failure-streak breaker and a drawdown stop). All are enforced on buys only except the exit slippage, which governs exits; the per-token caps are stored for later enforcement. The watcher can be paused, reconfigured and retired by its owner, which also returns its reserve.
+The vault stores a full set of limits per base asset (per-trade cap, buy and exit slippage, open exposure, a rolling-window buy cap, a minimum buy, a failure-streak breaker and a drawdown stop). All are enforced on buys only except the exit slippage (and the optional exit leader-ratio floor, off by default), which govern exits. The per-token cap and the per-token buy tolerance apply as defaults to every token of the base and compose with the per-base limits, the tighter of the two binding. The watcher can be paused, reconfigured and retired by its owner, which also returns its reserve.
+
+### Operating caveats
+
+These are known, bounded limits that are documented rather than removed in code. Each is recoverable: the owner can always `withdraw`.
+
+- **Keep `maxDrawdown` non-zero.** A leader that also provides liquidity to the local pool can cycle the vault through buys and sells and collect the vault's pool fees. The drawdown stop, which counts realized loss since the last resume, is the only bound on that loss; setting it to 0 disables the bound.
+- **Disabling the vault, or removing a token, pool or base, also stops exits of that position.** Those switches stop mirroring in both directions. A position held when one is used is not sold by the vault; recover it with `withdraw`. While the vault is disabled the tracked leader position keeps advancing, so the first sale after re-enabling can be sized larger than the vault's inventory justifies.
+- **A dust sale can force a full exit once the tracked position is zero.** With no tracked position there is no fraction to compute, so the vault sells its whole remaining inventory of that token. The same happens when the leader holds more than the vault has been told about. The exit is at the market price, within the exit tolerance, and bounded by the vault's own inventory.
+- **Do not allowlist fee-on-transfer or rebasing tokens.** The vault assumes standard ERC20 behavior. A fee-on-transfer token can be bought but cannot be sold, and a token that rebases down leaves the vault's ledger above its balance; either position gets stuck and can only be recovered with `withdraw`.
+- **The buy local-spot floor does not defend against a pool pumped before the callback.** Every buy must clear both the leader-ratio floor and a wide floor taken from the pool's own pre-trade price. The second one bounds how far a swap executes from the price it saw, but when the pool was moved before the callback the reference moves with it. A leader who reports an absurd fill ratio into a pre-pumped pool can therefore still get a bad buy. This needs a malicious leader and is bounded by the per-trade cap, the exposure ceiling and the drawdown stop.
 
 ## Layout
 

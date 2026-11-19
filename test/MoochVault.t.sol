@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.29;
 
-import {Vm} from "forge-std/Test.sol";
+import {Vm, stdStorage, StdStorage} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
 import {Pool} from "v4-core/libraries/Pool.sol";
+import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {TickMath} from "v4-core/libraries/TickMath.sol";
@@ -24,6 +25,8 @@ import {V4Fixture} from "./utils/V4Fixture.sol";
 uint256 constant WATCHER_MIN_CALLBACK_GAS = 650_000;
 
 contract MoochVaultTest is V4Fixture {
+    using stdStorage for StdStorage;
+
     bytes32 internal constant MIRRORED_SIG =
         keccak256("Mirrored(bytes32,bool,address,address,uint256,uint256,bool,uint8)");
     bytes32 internal constant SKIPPED_SIG = keccak256("Skipped(bytes32,uint8,address,address,uint8)");
@@ -865,16 +868,16 @@ contract MoochVaultTest is V4Fixture {
 
     // ------------------------------------------------------------------ limits struct
 
-    function test_limits_structIsStoredInFull_perTokenFieldsAreStoredOnly() public {
+    function test_limits_structIsStoredInFull_perTokenFieldsAreStoredAndEnforced() public {
         MoochVault.Limits memory l = MoochVault.Limits({
             maxSlippageBps: 50,
-            perTokenMaxSlippageBps: 30,
+            perTokenMaxSlippageBps: 50,
             rollingWindow: 3600,
             failureStreakThreshold: 4,
             exitSlippageBps: 400,
             exitLeaderFloorBps: 0,
             perTradeCap: 2e18,
-            perTokenCap: 5e17, // stored, not enforced
+            perTokenCap: 5e17, // enforced as of build 16
             maxOpenExposure: 9e18,
             rollingWindowBuyCap: 8e18,
             minBuySize: 1e15,
@@ -897,7 +900,7 @@ contract MoochVaultTest is V4Fixture {
             uint256 dd
         ) = vault.limits(rWeth);
         assertEq(slip, 50);
-        assertEq(tokenSlip, 30);
+        assertEq(tokenSlip, 50);
         assertEq(window, 3600);
         assertEq(threshold, 4);
         assertEq(exitSlip, 400);
@@ -909,10 +912,9 @@ contract MoochVaultTest is V4Fixture {
         assertEq(minBuy, 1e15);
         assertEq(dd, 3e18);
 
-        // The per-trade cap is enforced, and the stored-only per-token cap changes nothing.
+        // The per-token cap (5e17) is tighter than the per-trade cap (2e18) and the leader's 5e18, so it binds.
         (,, uint256 spent,,,) = _decode(_buy(5e18, 5e18));
-        assertEq(spent, 2e18, "the new per-trade cap applies");
-        assertGt(spent, tokenCap);
+        assertEq(spent, tokenCap, "the tighter per-token cap applies");
     }
 
     function test_limits_validation() public {
@@ -2716,5 +2718,177 @@ contract MoochVaultTest is V4Fixture {
 
     function test_b15_poolAtItsLimit_isAMarketSkipWhicheverSideTheTokenIsOn_other() public {
         _b15Limit(false);
+    }
+
+    // ------------------------------------------------------------------ build 16: per-token caps, guards, ownership cancel
+
+    function _tokenLim(uint256 tokenCap, uint16 tokenSlip) internal {
+        MoochVault.Limits memory l = _lim();
+        l.perTokenCap = tokenCap;
+        l.perTokenMaxSlippageBps = tokenSlip;
+        _setLim(l);
+    }
+
+    function test_b16_perTokenCap_clipsBelowThePerBaseCapAndThenBlocksWithItsOwnReason() public {
+        _tokenLim(3e17, 0); // per-trade cap is 1e18, the per-token cap is tighter
+        (, uint256 spent,, bool clipped) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 3e17, "clipped to the per-token cap");
+        assertTrue(clipped);
+        assertEq(vault.costBasis(address(weth), address(tok)), 3e17);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.TokenCapExceeded));
+        assertEq(vault.costBasis(address(weth), address(tok)), 3e17, "nothing more deployed into the token");
+    }
+
+    function test_b16_perTokenCap_zeroIsOffAndPerBaseBehaviorIsUnchanged() public {
+        _tokenLim(0, 0);
+        (, uint256 spent,, bool clipped) = _mirrored(_buy(5e18, 5e18));
+        assertEq(spent, CAP, "the per-trade cap alone clips");
+        assertTrue(clipped);
+    }
+
+    function test_b16_perTokenCap_composesWithThePerBaseClipsTheTighterBinds() public {
+        // per-token 5e17 against exposure room 2e17: the exposure ceiling binds and reports its own reason
+        MoochVault.Limits memory l = _lim();
+        l.perTokenCap = 5e17;
+        l.maxOpenExposure = 2e17;
+        _setLim(l);
+        (, uint256 spent,,) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 2e17);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.ExposureExceeded));
+        // per-token 5e17 against a per-trade cap of 1e17: the per-trade cap binds
+        l.maxOpenExposure = 0;
+        l.perTradeCap = 1e17;
+        _setLim(l);
+        (, spent,,) = _mirrored(_buy(1e18, 1e18));
+        assertEq(spent, 1e17);
+    }
+
+    function test_b16_perTokenCap_isPerTokenNotShared() public {
+        _tokenLim(3e17, 0);
+        MockERC20 b = _tokenOnSide(18, true);
+        address rB = makeAddr("rTokenB");
+        _poolAt(b, rB, SQRT_1_1);
+        _mirrored(_buy(1e18, 1e18)); // token A to its cap
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.TokenCapExceeded));
+        (, uint256 spent,,) = _mirrored(_mirror(_tx(), rWeth, rB, 1e18, 1e18)); // token B has its own room
+        assertEq(spent, 3e17);
+        // an exit of A frees A's room again
+        _mirrored(_sell(1e18, 1e18));
+        _mirrored(_buy(1e17, 1e17));
+    }
+
+    function test_b16_perTokenSlippage_tighterOneBindsLooserOneNeverLoosens() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxSlippageBps = 300;
+        l.exitSlippageBps = 500;
+        l.perTokenMaxSlippageBps = 10; // tighter: a 1:1 fill (out about 0.997) cannot clear a 0.1% tolerance
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(1e17, 1e17))), uint256(MoochVault.SkipReason.GuardTripped));
+        l.perTokenMaxSlippageBps = 0; // none: the per-base 3% applies
+        _setLim(l);
+        _mirrored(_buy(1e17, 1e17));
+        // a looser per-token value (5%) does not loosen the per-base 3%: a leader 4% better than the pool still trips
+        l.perTokenMaxSlippageBps = 500;
+        _setLim(l);
+        assertEq(uint256(_skipped(_buy(1e17, 104e15))), uint256(MoochVault.SkipReason.GuardTripped));
+    }
+
+    function test_b16_maxDrawdown_isBoundedToInt256Max() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxDrawdown = uint256(type(int256).max);
+        _setLim(l); // the bound itself is allowed and a buy works
+        _mirrored(_buy(1e17, 1e17));
+        l.maxDrawdown = uint256(type(int256).max) + 1;
+        vm.startPrank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setLimits(rWeth, l);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.configureBase(rWeth, address(weth), 18, l);
+        vm.stopPrank();
+        (,,,,,,,,,,, uint256 dd) = vault.limits(rWeth);
+        assertEq(dd, uint256(type(int256).max), "the rejected value was not stored");
+    }
+
+    function test_b16_maxDrawdown_rejectedInTheConstructorToo() public {
+        MoochVault.Limits memory l = _limits(CAP, 100);
+        l.maxDrawdown = type(uint256).max;
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        new MoochVault(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, l);
+    }
+
+    function mulDivExt(uint256 a, uint256 b, uint256 d) external pure returns (uint256) {
+        return FullMath.mulDiv(a, b, d);
+    }
+
+    function _pinExtreme(bool zeroForOne) internal {
+        _mockExactSqrtPrice(pm, kPool, zeroForOne ? TickMath.MAX_SQRT_PRICE - 1 : TickMath.MIN_SQRT_PRICE + 1);
+    }
+
+    function _setInventory(uint256 v) internal {
+        stdstore.target(address(vault)).sig("inventory(address,address)").with_key(address(weth)).with_key(address(tok))
+            .checked_write(v);
+    }
+
+    function test_b16_quote_anExitAtAnExtremePriceWithHugeInventoryIsASkipNotARevert() public {
+        bool zfo = address(tok) < address(weth); // the exit sells tok
+        // the arithmetic really is out of range: the old unguarded mulDiv would have reverted the whole callback
+        vm.expectRevert();
+        this.mulDivExt(1e40, zfo ? uint256(1) << 128 : uint256(1) << 192, zfo ? uint256(1) : uint256(1) << 64);
+        _mirrored(_buy(1e17, 1e17));
+        _setInventory(1e40);
+        _pinExtreme(zfo);
+        Vm.Log[] memory ev = _sell(1e18, 1e18); // no tracked position left after a full sale of it: exits all inventory
+        assertEq(uint256(_skipped(ev)), uint256(MoochVault.SkipReason.MarketUnfillable));
+        vm.clearMockedCalls();
+    }
+
+    function test_b16_quote_aBuyAtAnExtremePriceWithAHugeSpendIsASkipNotARevert() public {
+        MoochVault.Limits memory l = _lim();
+        l.perTradeCap = 1e40;
+        _setLim(l);
+        weth.mint(address(vault), 1e41);
+        _pinExtreme(address(weth) < address(tok));
+        assertEq(uint256(_skipped(_buy(1e40, 1e40))), uint256(MoochVault.SkipReason.MarketUnfillable));
+        vm.clearMockedCalls();
+        assertEq(_controls().failureStreak, 0);
+    }
+
+    function test_b16_exitLeaderFloor_aRatioThatDoesNotFitIsAnInvalidPayloadSkipNotARevert() public {
+        _mirrored(_buy(1e18, 1e18));
+        MoochVault.Limits memory l = _lim();
+        l.exitLeaderFloorBps = 1000;
+        _setLim(l);
+        stdstore.target(address(vault)).sig("leaderPosition(address)").with_key(rTok).checked_write(uint256(0));
+        // zero tracked position: the exit is the whole inventory (about 1e18); 1e18 * 2^256 / 1 does not fit
+        assertEq(uint256(_skipped(_mirror(_tx(), rTok, rWeth, 1, type(uint256).max))), uint256(MoochVault.SkipReason.InvalidPayload));
+        assertGt(_inv(), 0);
+    }
+
+    function test_b16_ownership_aPendingTransferCanBeCancelled() public {
+        address next = makeAddr("nextOwner");
+        vm.prank(owner);
+        vault.transferOwnership(next);
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.cancelOwnershipTransfer();
+        vm.expectEmit(true, true, false, false, address(vault));
+        emit MoochVault.OwnershipTransferCancelled(owner, next);
+        vm.prank(owner);
+        vault.cancelOwnershipTransfer();
+        assertEq(vault.pendingOwner(), address(0));
+        vm.prank(next);
+        vm.expectRevert(MoochVault.NotPendingOwner.selector);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), owner);
+        // nothing pending: cancelling again is refused
+        vm.prank(owner);
+        vm.expectRevert(MoochVault.NotPendingOwner.selector);
+        vault.cancelOwnershipTransfer();
+        // and a fresh transfer still works
+        vm.prank(owner);
+        vault.transferOwnership(next);
+        vm.prank(next);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), next);
     }
 }
