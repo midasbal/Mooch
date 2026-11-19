@@ -124,6 +124,24 @@ An earlier pair of the same contracts (before the final hardening) was retired: 
 - Reactive cost: about 0.057 lREACT per leader swap (watcher reserve 6.000 to 5.943 for the buy, 5.943 to 5.886 for the exit).
 - Callback cost: about 2.5e-6 ETH for the buy and 1.7e-6 ETH for the exit, paid from the vault's balance; proxy debt stayed 0. The buy's delivery transaction used 372,477 gas of a 650,000 limit (248,717 for the exit).
 
+### Soak: the risk controls under sequence
+
+After the three single proofs, a driver sent a designed sequence of leader swaps at the live pair while a separate monitor watched all three chains and matched each leader transaction to the vault's own event. The driver ran in three segments because it stops on its first anomaly and does not retry. It stopped three times, each time for a reason in the driver or its checks and none in the vault: a reorg check that compared only the block hash (run 1), a leader transaction that ran out of gas because two burst legs shared one gas estimate (run 2), and its final align step landing at a 20.12 bps price gap against a strict 20 bps target (run 3). The driver now sizes each swap's gas separately with headroom. The vault finished flat, confirmed directly on chain: inventory, leader position, exposure and cost basis all 0, proxy debt 0, no latch. Across the whole log, 22 leader swaps were observed and all 22 matched their declared outcome with every invariant holding (one burst leg was matched by hand after the stop; the full log and per-swap table are kept in the project notes, not here). Each leader transaction produced exactly one `Mirrored` or `Skipped` event, with no duplicates and none missing. This is a count, not a reliability claim: 22 of 22 puts the 95 percent upper bound on a failure rate at roughly 14 percent.
+
+- **Exposure ceiling:** five 0.01 buys filled the 0.05 ceiling, and a sixth was skipped as `ExposureExceeded`.
+- **Rolling-window buy cap:** with exposure room free but the window spent, a 0.01 buy and a burst of two 0.005 buys sent one to two seconds apart were all skipped as `WindowCapExceeded`, one outcome each. After the window rolled, buying resumed.
+- **Minimum buy:** a 0.00005 buy was skipped as `BelowMinBuy`.
+- **Guard trip:** a foreign swap opened a price gap, and the next leader buy was skipped as `GuardTripped`. The failure streak stayed 0 and the breaker did not latch.
+- **Per-trade-cap clip:** a leader buy of 0.015 was mirrored as a 0.01 spend with `clipped` true.
+- **Proportional exits:** exits of 25 percent, then one third of the remainder, and 50 percent of the leader's tracked position were each mirrored as exactly the same fraction of the vault's own inventory.
+- **Full exit to zero:** the leader sold its whole tracked position and the vault sold its whole inventory, taking inventory, cost basis, exposure and leader position to exactly 0.
+- **InsufficientInventory:** a leader sell with nothing tracked was skipped as `InsufficientInventory`.
+- **Latency:** leader swap block to vault mirror block was p50 1 s and p95 2 s, max 2 s, over 21 swaps (block timestamps, one-second resolution).
+- **Callback gas:** 119,989 to 339,030 gas, median 231,701, against the 650,000 limit.
+- **Cost:** about 0.057 lREACT per leader swap (0.0572 at most). A swap by a non-leader on the watched pool cost 0.0237 to 0.0257 lREACT and produced no vault event. The watcher reserve went from 5.886 to 4.560 lREACT over the whole soak, 1.326 consumed.
+
+**Finality observation.** About ten minutes after each swap the driver re-read the leader transaction on Unichain Sepolia. In all 22 re-checks the transaction was intact: same block height, status success, same leader amounts. In 14 of the 22, the hash of that block had changed since the first read, a block the transaction was still in. The first of these stopped the driver in run 1, because that check originally compared the block hash alone; it was then split into transaction integrity (a failure still stops the run) and block hash (a change is counted). No swap was ever dropped or altered. This fits the finality caveat above as corroboration: the hash a client sees seconds after inclusion is not always the hash the block ends with, so reacting near the origin head means reacting to data that can still be rewritten. We read it as consistent with preconfirmed blocks being replaced by the sealed block at the same height, but that explanation is our inference and Reactive's finality behavior is still unconfirmed. These runs saw no leader swap reorganized out, which says nothing about their absence in general, so the risk stays open.
+
 ### Verify it yourself
 
 Read-only commands, public RPCs only (Base Sepolia `https://sepolia.base.org`; use the Lasna and Unichain Sepolia RPCs from their official docs):
