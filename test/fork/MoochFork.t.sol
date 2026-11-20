@@ -14,7 +14,7 @@ import {ISystemContract} from "reactive-lib-omni/interfaces/ISystemContract.sol"
 
 import {MoochVault} from "../../src/MoochVault.sol";
 import {MoochWatcher} from "../../src/MoochWatcher.sol";
-import {IMoochVault, PROVENANCE_DIRECT} from "../../src/interfaces/IMoochVault.sol";
+import {IMoochVault, PROVENANCE_LEGS} from "../../src/interfaces/IMoochVault.sol";
 import {MoochDeploy} from "../../script/MoochDeploy.s.sol";
 import {TestRouter} from "../utils/TestRouter.sol";
 
@@ -111,9 +111,6 @@ contract MoochForkTest is Test, MoochDeploy {
         c.tokens = new address[](2);
         c.tokens[0] = baseT;
         c.tokens[1] = tokenT;
-        c.pools = new PoolKey[](1);
-        (address a, address b) = baseT < tokenT ? (baseT, tokenT) : (tokenT, baseT);
-        c.pools[0] = PoolKey(Currency.wrap(a), Currency.wrap(b), poolFee, poolTs, IHooks(address(0)));
         c.callbackGas = 650_000;
         c.reserve = 1 ether;
     }
@@ -139,10 +136,8 @@ contract MoochForkTest is Test, MoochDeploy {
         uint256 pm = uint256(uint160(0x00B036B58a818B1BC34d502D3fE730Db729e62AC));
         uint256 me = uint256(uint160(leader));
         uint256 transferT = uint256(keccak256("Transfer(address,address,uint256)"));
-        uint256 swapT = uint256(keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"));
         uint256 outSeen;
         uint256 inSeen;
-        uint256 swapSeen;
         for (uint256 i = 0; i < logs.length; i++) {
             if (logs[i].emitter != SYSTEM_ADDR || logs[i].topics[0] != subscribed) continue;
             n++;
@@ -156,18 +151,14 @@ contract MoochForkTest is Test, MoochDeploy {
                 else if (t1 == pm && t2 == me) inSeen++; // IN: the PoolManager to the leader
                 else revert("unexpected Transfer subscription");
             } else {
-                assertEq(t0, swapT);
-                assertEq(address(uint160(uint256(logs[i].topics[3]))), 0x00B036B58a818B1BC34d502D3fE730Db729e62AC);
-                swapSeen++;
+                revert("unexpected subscription: legs-only watches Transfer legs and nothing else");
             }
         }
-        assertEq(n, 5, "2 tokens x 2 legs + 1 pool, all accepted by the real system contract");
+        assertEq(n, 4, "2 tokens x 2 legs, all accepted by the real system contract, and no pool subscription");
         assertEq(outSeen, 2);
         assertEq(inSeen, 2);
-        assertEq(swapSeen, 1);
         assertEq(address(w).balance, 1 ether, "reserve held by the watcher");
         assertEq(w.watchedTokens().length, 2);
-        assertEq(w.listedPools().length, 1);
     }
 
     // ------------------------------------------------------------------ the whole pipeline on real contracts, except the relayer
@@ -194,7 +185,7 @@ contract MoochForkTest is Test, MoochDeploy {
     }
 
     /// @dev Turn the real logs of one leader swap into the LogRecords the watcher would be handed, keeping only those the
-    ///      pinned subscriptions would deliver (the PoolManager Swap, and the leader's legs against the PoolManager).
+    ///      pinned subscriptions would deliver (the leader's legs against the PoolManager; there is no pool subscription).
     function _toRecords(Vm.Log[] memory logs, uint256 txHash, uint256 chainId, address pmAddr)
         internal
         view
@@ -202,17 +193,15 @@ contract MoochForkTest is Test, MoochDeploy {
     {
         uint256 n;
         IReactive.LogRecord[] memory tmp = new IReactive.LogRecord[](logs.length);
-        bytes32 swapSig = keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)");
         bytes32 trSig = keccak256("Transfer(address,address,uint256)");
         for (uint256 i = 0; i < logs.length; i++) {
             Vm.Log memory l = logs[i];
-            bool isSwap = l.emitter == pmAddr && l.topics[0] == swapSig;
             bool isLeg = l.topics.length == 3 && l.topics[0] == trSig
                 && ((address(uint160(uint256(l.topics[1]))) == leader
                         && address(uint160(uint256(l.topics[2]))) == pmAddr)
                     || (address(uint160(uint256(l.topics[1]))) == pmAddr
                         && address(uint160(uint256(l.topics[2]))) == leader));
-            if (!isSwap && !isLeg) continue;
+            if (!isLeg) continue;
             IReactive.LogRecord memory r;
             r.chainId = chainId;
             r.contractAddress = l.emitter;
@@ -361,9 +350,9 @@ contract MoochForkTest is Test, MoochDeploy {
         assertEq(
             d.aBought,
             leaderGot,
-            "equals what the leader really received, from the real Swap log decoded by the watcher"
+            "equals what the leader really received, from the leader's real IN leg"
         );
-        assertEq(d.prov, PROVENANCE_DIRECT);
+        assertEq(d.prov, PROVENANCE_LEGS);
 
         // ---- Base: the vault mirrors on the real PoolManager
         uint256 wethBefore = IWETH(BASE_WETH).balanceOf(address(vault));

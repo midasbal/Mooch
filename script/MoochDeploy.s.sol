@@ -42,7 +42,6 @@ abstract contract MoochDeploy is Script {
         address leader;
         address originPoolManager;
         address[] tokens; // origin-chain tokens the leader is followed for (include the base)
-        PoolKey[] pools; // origin-chain pools whose Swap logs corroborate (hookless, ERC20)
         uint64 callbackGas;
         uint256 reserve; // lREACT sent with the deployment, the balance the system contract settles fees from
     }
@@ -81,7 +80,7 @@ abstract contract MoochDeploy is Script {
 
     function _deployWatcher(WatcherConfig memory c) internal returns (MoochWatcher w) {
         w = new MoochWatcher{value: c.reserve}(
-            c.originChainId, c.destChainId, c.leader, c.originPoolManager, c.tokens, c.pools, c.callbackGas
+            c.originChainId, c.destChainId, c.leader, c.originPoolManager, c.tokens, c.callbackGas
         );
     }
 
@@ -400,14 +399,6 @@ contract Live is MoochDeploy {
                 || (toks[0] == e.originToken && toks[1] == e.originBase),
             "NO-GO: watcher's tokens are not ORIGIN_BASE and ORIGIN_TOKEN"
         );
-        bytes memory pl = _call("LASNA_RPC", e.watcher, abi.encodeWithSignature("listedPools()"));
-        require(pl.length >= 64, "NO-GO: listedPools() is not readable");
-        bytes32[] memory ids = abi.decode(pl, (bytes32[]));
-        bytes32 want = PoolId.unwrap(_key(e.originBase, e.originToken, e.originFee, e.originTs).toId());
-        require(
-            ids.length == 1 && ids[0] == want,
-            "NO-GO: watcher's listed pool id differs from the origin pool (fee, spacing or tokens)"
-        );
         require(
             _balance("LASNA_RPC", e.watcher) >= e.minWatcherBalance,
             "NO-GO: watcher balance is below MIN_WATCHER_BALANCE"
@@ -619,8 +610,6 @@ contract Live is MoochDeploy {
         c.tokens = new address[](2);
         c.tokens[0] = e.originBase;
         c.tokens[1] = e.originToken;
-        c.pools = new PoolKey[](1);
-        c.pools[0] = _key(e.originBase, e.originToken, e.originFee, e.originTs);
         c.callbackGas = e.callbackGas;
         c.reserve = vm.envOr("WATCHER_RESERVE", uint256(1 ether));
         vm.startBroadcast(vm.envUint("PRIVATE_KEY"));

@@ -10,7 +10,7 @@ import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
 
 import {MoochVault} from "../src/MoochVault.sol";
 import {MoochWatcher} from "../src/MoochWatcher.sol";
-import {PROVENANCE_DIRECT} from "../src/interfaces/IMoochVault.sol";
+import {PROVENANCE_LEGS} from "../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {MockSystem} from "./utils/MockSystem.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
@@ -80,9 +80,7 @@ contract MoochIntegrationTest is V4Fixture {
         address[] memory tokens = new address[](2);
         tokens[0] = address(uWeth);
         tokens[1] = address(uTok);
-        PoolKey[] memory pools = new PoolKey[](1);
-        pools[0] = kU;
-        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, pools, 650_000);
+        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000);
         vault = new MoochVault(
             IPayable(payable(proxy)),
             address(watcher),
@@ -175,7 +173,7 @@ contract MoochIntegrationTest is V4Fixture {
         (bool isBuy, address usedBase, uint256 spent, uint256 got, bool clipped, uint8 prov) =
             abi.decode(ev[0].data, (bool, address, uint256, uint256, bool, uint8));
         assertEq(usedBase, address(bWeth), "the event names the base asset used");
-        assertEq(prov, PROVENANCE_DIRECT, "provenance round-trips from the watcher's payload to the vault's event");
+        assertEq(prov, PROVENANCE_LEGS, "provenance round-trips from the watcher's payload to the vault's event");
         assertTrue(isBuy);
         assertEq(spent, 1e18, "capped at the follower's limit, not the leader's 2");
         assertTrue(clipped);
@@ -235,7 +233,7 @@ contract MoochIntegrationTest is V4Fixture {
         assertEq(ev[0].topics[0], SKIPPED_SIG);
         assertEq(uint8(uint256(ev[0].topics[2])), uint8(MoochVault.SkipReason.UnsupportedToken));
         (,, uint8 prov) = abi.decode(ev[0].data, (address, address, uint8));
-        assertEq(prov, PROVENANCE_DIRECT, "the skip event records the provenance from the payload");
+        assertEq(prov, PROVENANCE_LEGS, "the skip event records the provenance from the payload");
         assertEq(bTok.balanceOf(address(vault)), 0);
     }
 
@@ -249,8 +247,22 @@ contract MoochIntegrationTest is V4Fixture {
     }
 
     /// @dev The destination pool is pushed far from the leader's price before the callback lands (a front-run or a stale
-    ///      pool). Buys are priced against the leader's fill, so the vault stands aside.
+    ///      pool). The vault stands aside, and the first line of defence now is the reference band: the leader's implied
+    ///      ratio is nowhere near this pool's pumped spot, so the buy is skipped as out of band before any swap is tried.
     function test_theDestinationPoolMovesAwayFromTheLeadersPrice_vaultStandsAside() public {
+        _pushDestinationPool();
+        Vm.Log[] memory a = _leaderSwap(address(uWeth), 5e17);
+        _deliverToWatcher(a, _tx());
+        Vm.Log[] memory ev = _runCallback(0);
+        assertEq(ev[0].topics[0], SKIPPED_SIG);
+        assertEq(uint8(uint256(ev[0].topics[2])), uint8(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(bTok.balanceOf(address(vault)), 0, "the follower did not buy at a worse price");
+    }
+
+    /// @dev The same pushed pool with the band switched off: the leader-ratio floor still refuses the buy (two layers).
+    function test_theDestinationPoolMovesAway_withTheBandOff_theLeaderFloorStillStandsAside() public {
+        vm.prank(owner);
+        vault.setRefBand(address(uWeth), 0);
         _pushDestinationPool();
         Vm.Log[] memory a = _leaderSwap(address(uWeth), 5e17);
         _deliverToWatcher(a, _tx());

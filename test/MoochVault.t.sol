@@ -14,7 +14,7 @@ import {AbstractPayer} from "reactive-lib-omni/base/AbstractPayer.sol";
 
 import {MoochVault} from "../src/MoochVault.sol";
 import {V4Swapper} from "../src/libs/V4Swapper.sol";
-import {PROVENANCE_DIRECT} from "../src/interfaces/IMoochVault.sol";
+import {PROVENANCE_DIRECT, PROVENANCE_LEGS} from "../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {GasHogERC20} from "./utils/GasHogERC20.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
@@ -948,6 +948,7 @@ contract MoochVaultTest is V4Fixture {
         assertEq(uint8(MoochVault.SkipReason.WindowCapExceeded), 13);
         assertEq(uint8(MoochVault.SkipReason.BreakerTripped), 14);
         assertEq(uint8(MoochVault.SkipReason.MarketUnfillable), 18);
+        assertEq(uint8(MoochVault.SkipReason.RatioOutOfBand), 19);
     }
 
     // ------------------------------------------------------------------ provenance
@@ -2890,5 +2891,327 @@ contract MoochVaultTest is V4Fixture {
         vm.prank(next);
         vault.acceptOwnership();
         assertEq(vault.owner(), next);
+    }
+
+    // ------------------------------------------------------------------ R7: the reference band on legs-detected buys
+
+    /// @dev Mirror with the legs provenance, the only one the watcher now sends.
+    function _legsBuy(uint256 base, uint256 tokens) internal returns (Vm.Log[] memory) {
+        return _mirrorWithProvenance(_tx(), rWeth, rTok, base, tokens, PROVENANCE_LEGS);
+    }
+
+    function _legsSell(uint256 tokens, uint256 base) internal returns (Vm.Log[] memory) {
+        return _mirrorWithProvenance(_tx(), rTok, rWeth, tokens, base, PROVENANCE_LEGS);
+    }
+
+    function _mirroredBuy(Vm.Log[] memory ev) internal pure returns (bool isBuy, uint256 spent, uint8 prov) {
+        require(ev.length == 1 && ev[0].topics[0] == MIRRORED_SIG, "expected one Mirrored");
+        (isBuy,, spent,,, prov) = abi.decode(ev[0].data, (bool, address, uint256, uint256, bool, uint8));
+    }
+
+    function test_r7_defaultBandsAreSetOnTheBaseAndEmitted() public {
+        assertEq(vault.refBandBps(rWeth), vault.REF_BAND_DEFAULT_BPS());
+        assertEq(vault.REF_BAND_DEFAULT_BPS(), 2_000, "20 percent, sized from divergence plus the leader's own price impact");
+        assertEq(vault.exitBandBps(rWeth), vault.EXIT_BAND_DEFAULT_BPS());
+        assertEq(vault.EXIT_BAND_DEFAULT_BPS(), 2_000);
+        assertEq(vault.MIN_EXIT_BAND_BPS(), 1_000);
+        MoochVault fresh = new MoochVault(
+            IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
+        );
+        assertEq(fresh.refBandBps(rWeth), 2_000, "the constructor's base gets the defaults");
+        assertEq(fresh.exitBandBps(rWeth), 2_000);
+        address rOtherBase = makeAddr("rOtherBase");
+        MockERC20 other = _token("OTH", 18);
+        vm.expectEmit(true, false, false, true, address(fresh));
+        emit MoochVault.RefBandSet(rOtherBase, 2_000);
+        vm.expectEmit(true, false, false, true, address(fresh));
+        emit MoochVault.ExitBandSet(rOtherBase, 2_000);
+        vm.prank(owner);
+        fresh.configureBase(rOtherBase, address(other), 18, _limits(CAP, 100));
+        // updating an existing base does not reset bands the owner chose
+        vm.startPrank(owner);
+        fresh.setRefBand(rOtherBase, 123);
+        fresh.setExitBand(rOtherBase, 1_500);
+        fresh.configureBase(rOtherBase, address(other), 18, _limits(CAP, 100));
+        vm.stopPrank();
+        assertEq(fresh.refBandBps(rOtherBase), 123);
+        assertEq(fresh.exitBandBps(rOtherBase), 1_500);
+    }
+
+    function test_exitBand_setExitBand_isOwnerOnlyBoundedWithAFloorAndForKnownBasesOnly() public {
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.setExitBand(rWeth, 2_000);
+        vm.startPrank(owner);
+        vm.expectRevert(MoochVault.UnknownBase.selector);
+        vault.setExitBand(rOther, 2_000);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setExitBand(rWeth, 999); // below the floor
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setExitBand(rWeth, 5_001);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit MoochVault.ExitBandSet(rWeth, 1_000);
+        vault.setExitBand(rWeth, 1_000); // the floor itself is accepted
+        vault.setExitBand(rWeth, 5_000);
+        vault.setExitBand(rWeth, 0); // off
+        vm.stopPrank();
+        assertEq(vault.exitBandBps(rWeth), 0);
+    }
+
+    function test_r7_setRefBand_isOwnerOnlyBoundedAndForKnownBasesOnly() public {
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.setRefBand(rWeth, 100);
+        vm.startPrank(owner);
+        vm.expectRevert(MoochVault.UnknownBase.selector);
+        vault.setRefBand(rOther, 100);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
+        vault.setRefBand(rWeth, 5_001);
+        vm.expectEmit(true, false, false, true, address(vault));
+        emit MoochVault.RefBandSet(rWeth, 5_000);
+        vault.setRefBand(rWeth, 5_000);
+        vault.setRefBand(rWeth, 0);
+        vm.stopPrank();
+        assertEq(vault.refBandBps(rWeth), 0);
+        assertEq(vault.MAX_REF_BAND_BPS(), 5_000);
+    }
+
+    function test_r7_aFillInsideTheBandIsMirroredAndRecordsTheLegsProvenance() public {
+        (bool isBuy, uint256 spent, uint8 prov) = _mirroredBuy(_legsBuy(1e18, 1e18));
+        assertTrue(isBuy);
+        assertEq(spent, 1e18);
+        assertEq(prov, PROVENANCE_LEGS);
+    }
+
+    function test_r7_aLegitimateCrossChainDivergenceInsideTheBandPasses() public {
+        // measured divergence between a leader's pool and a vault's pool was at most about 1.5 percent: the leader got
+        // 1.5 percent fewer tokens than this pool's spot quotes, with the live 3 percent buy tolerance
+        vm.prank(owner);
+        vault.setLimits(rWeth, _limits(CAP, 300));
+        (bool isBuy,,) = _mirroredBuy(_legsBuy(1e18, 0.985e18));
+        assertTrue(isBuy, "1.5 percent below spot is a normal price");
+        (isBuy,,) = _mirroredBuy(_legsBuy(1e18, 1.015e18));
+        assertTrue(isBuy, "and 1.5 percent above passes the band and the leader floor");
+    }
+
+    function test_r7_theBandEdgesAreExact() public {
+        // The pool quotes exactly 1e18 for 1e18 at its spot and the band is set to +/- 5 percent. Each probe starts from
+        // the same untouched pool (a snapshot), because a real buy moves the price a little.
+        vm.prank(owner);
+        vault.setRefBand(rWeth, 500);
+        uint256 snap = vm.snapshotState();
+        (bool isBuy,,) = _mirroredBuy(_legsBuy(1e18, 0.95e18));
+        assertTrue(isBuy, "exactly on the lower edge is inside");
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        assertEq(uint256(_skipped(_legsBuy(1e18, 0.95e18 - 1))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        // the upper edge: inside the band, then the leader-ratio floor (not the band) refuses it as unreachable
+        assertEq(uint256(_skipped(_legsBuy(1e18, 1.05e18))), uint256(MoochVault.SkipReason.GuardTripped));
+        vm.revertToState(snap);
+        assertEq(uint256(_skipped(_legsBuy(1e18, 1.05e18 + 1))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+    }
+
+    function test_r7_aCraftedOffMarketRatioIsRejectedAndTouchesNothing() public {
+        uint256 w0 = weth.balanceOf(address(vault));
+        uint256 t0 = tok.balanceOf(address(vault));
+        uint256 posBefore = vault.leaderPosition(rTok);
+        // the leader "paid" 1 base for half a token, and for one fifth of a token, then for a hundred tokens
+        assertEq(uint256(_skipped(_legsBuy(1e18, 0.5e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(uint256(_skipped(_legsBuy(1e18, 0.2e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(uint256(_skipped(_legsBuy(1e18, 100e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        _unchanged(w0, t0, 0);
+        assertEq(vault.leaderPosition(rTok), posBefore, "a band-rejected buy does not enter the tracked position");
+        MoochVault.BuyControls memory c = vault.buyControls(rWeth);
+        assertEq(c.failureStreak, 0, "a band skip is not a malfunction");
+        assertFalse(c.breakerTripped);
+        assertEq(c.windowSpent, 0);
+        assertEq(c.currentExposure, 0);
+    }
+
+    function test_r7_aClippedBuyIsComparedPerUnitSpent_notAgainstTheLeadersWholeNotional() public {
+        // the leader sold 3 base for 2.97 tokens; the cap clips the vault's spend to 1. The ratio (0.99) is market-like, so the
+        // clipped buy passes. (Comparing the leader's whole output with the quote for the clipped spend would reject it.)
+        (bool isBuy, uint256 spent,) = _mirroredBuy(_legsBuy(3e18, 2.97e18));
+        assertTrue(isBuy);
+        assertEq(spent, CAP, "clipped to the per-trade cap and still inside the band");
+    }
+
+    function test_r7_withTheBandOffTheSameCraftedBuyExecutes() public {
+        // the residual stated plainly: with no band the only guards are the leader floor (lax for a low ratio) and the
+        // 25 percent local floor
+        vm.prank(owner);
+        vault.setRefBand(rWeth, 0);
+        (bool isBuy, uint256 spent,) = _mirroredBuy(_legsBuy(1e18, 0.5e18));
+        assertTrue(isBuy);
+        assertEq(spent, 1e18);
+    }
+
+    function test_exitBand_anExitInsideTheBandIsMirrored() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        // the leader sold the whole tracked position at about 5 percent below the pool's spot: inside a 20 percent band
+        uint256 pos = vault.leaderPosition(rTok);
+        (bool isBuy,, uint8 prov) = _mirroredBuy(_legsSell(pos, (pos * 95) / 100));
+        assertFalse(isBuy);
+        assertEq(prov, PROVENANCE_LEGS);
+        assertEq(vault.inventory(address(weth), address(tok)), 0);
+    }
+
+    function test_exitBand_aPhantomExitFarFromTheSpotIsSkippedAndNotCountedAsAFailure() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        uint256 inv = vault.inventory(address(weth), address(tok));
+        uint256 pos = vault.leaderPosition(rTok);
+        // an off-market sale: the leader "sold" the whole position for 5 percent of its value
+        assertEq(uint256(_skipped(_legsSell(pos, pos / 20))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(vault.inventory(address(weth), address(tok)), inv, "nothing was sold");
+        MoochVault.BuyControls memory c = vault.buyControls(rWeth);
+        assertEq(c.failureStreak, 0, "a band skip is not a malfunction");
+        assertFalse(c.breakerTripped);
+        // and the same sale far ABOVE the spot is also out of band (two-sided)
+        _buy(0.5e18, 0.5e18);
+        pos = vault.leaderPosition(rTok);
+        assertEq(uint256(_skipped(_legsSell(pos / 2, pos * 3))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+    }
+
+    function test_exitBand_theEdgesAreWhereTheBandSays() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        vm.prank(owner);
+        vault.setExitBand(rWeth, 1_000); // 10 percent
+        // the buy moved the pool a hair, so probe half a percent either side of each edge instead of the exact wei
+        uint256 pos = vault.leaderPosition(rTok);
+        uint256 snap = vm.snapshotState();
+        (bool isBuy,,) = _mirroredBuy(_legsSell(pos, (pos * 905) / 1000)); // 9.5 percent below spot: inside
+        assertFalse(isBuy);
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        assertEq(uint256(_skipped(_legsSell(pos, (pos * 895) / 1000))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        // the upper edge: 9.5 percent above is inside the band (the optional leader floor is off, so the exit executes)
+        (isBuy,,) = _mirroredBuy(_legsSell(pos, (pos * 1095) / 1000));
+        assertFalse(isBuy);
+        vm.revertToState(snap);
+        assertEq(uint256(_skipped(_legsSell(pos, (pos * 1105) / 1000))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+    }
+
+    function test_exitBand_aLeaderSaleLargerThanTheVaultsHoldingIsComparedPerUnit() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        // the leader sold 4 tokens (more than the vault holds) at the pool's price: per unit it is at the spot, so the exit
+        // (clamped to the vault's whole inventory) passes the band. Comparing the leader's whole output with the quote for
+        // the smaller amount actually sold would block it.
+        (bool isBuy,,) = _mirroredBuy(_legsSell(4e18, 3.99e18));
+        assertFalse(isBuy);
+        assertEq(vault.inventory(address(weth), address(tok)), 0);
+    }
+
+    function test_exitBand_off_lettheSamePhantomExitThrough() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        vm.prank(owner);
+        vault.setExitBand(rWeth, 0);
+        uint256 pos = vault.leaderPosition(rTok);
+        (bool isBuy,,) = _mirroredBuy(_legsSell(pos, pos / 20));
+        assertFalse(isBuy, "with the band off the exit completes at the local price, as before");
+        assertEq(vault.inventory(address(weth), address(tok)), 0);
+    }
+
+    function test_exitBand_aBlockedExitStillDecrementsThePosition_andTheNextSaleSellsEverything() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        uint256 inv = vault.inventory(address(weth), address(tok));
+        uint256 pos = vault.leaderPosition(rTok);
+        // a full exit during a dislocation: blocked, but the leader really sold, so the position goes to zero
+        assertEq(uint256(_skipped(_legsSell(pos, pos / 20))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(vault.leaderPosition(rTok), 0, "the position still counts the leader's sale: the safe direction");
+        assertEq(vault.inventory(address(weth), address(tok)), inv, "the vault still holds the inventory");
+        // the existing zero-position branch: the next leader sale of the token, however small, sells the whole inventory
+        (bool isBuy,,) = _mirroredBuy(_legsSell(1e12, 1e12));
+        assertFalse(isBuy);
+        assertEq(vault.inventory(address(weth), address(tok)), 0, "the retry sold everything that remained");
+    }
+
+    function test_exitBand_ownerCanAlwaysRecoverABlockedPositionWithWithdraw() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        uint256 inv = vault.inventory(address(weth), address(tok));
+        uint256 pos = vault.leaderPosition(rTok);
+        assertEq(uint256(_skipped(_legsSell(pos, pos / 20))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        // the leader has left entirely: there is no later sale. The owner takes the tokens out at any time, at any price.
+        uint256 before_ = tok.balanceOf(owner);
+        vm.prank(owner);
+        vault.withdraw(address(tok), inv);
+        assertEq(tok.balanceOf(owner) - before_, inv);
+        assertEq(vault.inventory(address(weth), address(tok)), 0);
+    }
+
+    function test_exitBand_doesNotApplyToTheRetiredProvenance_butAnUnknownOneGetsIt() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        uint256 pos = vault.leaderPosition(rTok);
+        uint256 snap = vm.snapshotState();
+        // the retired value is exempt: an absurd exit executes
+        (bool isBuy,, uint8 prov) =
+            _mirroredBuy(_mirrorWithProvenance(_tx(), rTok, rWeth, pos, pos / 20, PROVENANCE_DIRECT));
+        assertFalse(isBuy);
+        assertEq(prov, PROVENANCE_DIRECT);
+        vm.revertToState(snap);
+        // unknown values (0, 3, 255) are the weakest evidence: the band applies and nothing reverts
+        uint8[3] memory unknown = [uint8(0), 3, 255];
+        for (uint256 k = 0; k < 3; k++) {
+            snap = vm.snapshotState();
+            assertEq(
+                uint256(_skipped(_mirrorWithProvenance(_tx(), rTok, rWeth, pos, pos / 20, unknown[k]))),
+                uint256(MoochVault.SkipReason.RatioOutOfBand)
+            );
+            vm.revertToState(snap);
+        }
+    }
+
+    function test_r7_aBlockedBuyEmitsACorrectiveLeaderPositionEvent() public {
+        uint256 posBefore = vault.leaderPosition(rTok);
+        vm.recordLogs();
+        vm.prank(proxy);
+        vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e18, 0.1e18, PROVENANCE_LEGS);
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        bytes32 sig = keccak256("LeaderPositionUpdated(bytes32,address,uint256,uint256)");
+        uint256 n;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(vault) && all[i].topics[0] == sig) {
+                (uint256 b4, uint256 after_) = abi.decode(all[i].data, (uint256, uint256));
+                n++;
+                if (n == 1) {
+                    assertEq(b4, posBefore);
+                    assertEq(after_, posBefore + 0.1e18, "recorded first");
+                } else {
+                    assertEq(b4, posBefore + 0.1e18, "then corrected");
+                    assertEq(after_, posBefore, "back to the stored prior value");
+                }
+            }
+        }
+        assertEq(n, 2, "the record and its correction");
+        assertEq(vault.leaderPosition(rTok), posBefore);
+    }
+
+    function test_r7_aBlockedBuyDoesNotLeaveALaterExitUndersized() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18)); // a real mirrored buy: tracked position 1e18, inventory about 1e18
+        // an absurd buy is rejected and (with the undo) leaves the position at 1e18; without it the position would be 101e18
+        assertEq(uint256(_skipped(_legsBuy(1e18, 100e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        uint256 inv = vault.inventory(address(weth), address(tok));
+        // the leader then really sells half of what it holds
+        _mirroredBuy(_legsSell(0.5e18, 0.5e18));
+        uint256 sold = inv - vault.inventory(address(weth), address(tok));
+        assertApproxEqRel(sold, inv / 2, 0.01e18, "the vault sold half of its inventory, not one percent");
+    }
+
+    function test_r7_doesNotApplyToTheRetiredDirectProvenance() public {
+        (bool isBuy,, uint8 prov) =
+            _mirroredBuy(_mirrorWithProvenance(_tx(), rWeth, rTok, 1e18, 0.5e18, PROVENANCE_DIRECT));
+        assertTrue(isBuy, "the band is for legs-detected payloads only");
+        assertEq(prov, PROVENANCE_DIRECT);
+    }
+
+    function test_r7_aWiderBandLetsAWiderRatioThrough() public {
+        vm.prank(owner);
+        vault.setRefBand(rWeth, 3_000);
+        (bool isBuy,,) = _mirroredBuy(_legsBuy(1e18, 0.75e18));
+        assertTrue(isBuy, "25 percent below passes a 30 percent band");
+        assertEq(uint256(_skipped(_legsBuy(1e18, 0.69e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
     }
 }

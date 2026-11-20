@@ -11,7 +11,7 @@ import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {SafeCast} from "v4-core/libraries/SafeCast.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
 
-import {IMoochVault} from "./interfaces/IMoochVault.sol";
+import {IMoochVault, PROVENANCE_DIRECT} from "./interfaces/IMoochVault.sol";
 import {IERC20Min} from "./interfaces/IERC20Min.sol";
 import {V4Swapper} from "./libs/V4Swapper.sol";
 import {SafeTransfer} from "./libs/SafeTransfer.sol";
@@ -91,6 +91,39 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      a later leader sale retries it) for sandwich protection; OFF, exits always complete at whatever the local pool
 ///      gives within `exitSlippageBps` of its own spot.
 ///
+/// @dev Reference bands (legs-only detection: R7 for buys, the exit band for exits)
+///      The watcher no longer corroborates a swap against the pool's own Swap log: it reports the leader's net exchange of
+///      one token for another from the two legs alone (`PROVENANCE_LEGS`). A leader's own liquidity operations that net to
+///      exactly two legs cannot be told apart from a swap at that level, and a hook can inject a leg of its own. The fill
+///      ratio of such a phantom is not a market price, so the vault checks it against its own pool.
+///      BUYS: the leader's implied output for the amount to be spent (`spend * amountBought / amountSold`) must lie within
+///      `refBandBps` of what this pool's spot quotes for the same spend, or the buy is skipped (`RatioOutOfBand`).
+///      EXITS: the leader's implied output for the amount to be sold (`amountIn * amountBought / amountSold`) must lie
+///      within `exitBandBps` of the pool's spot quote for it, or the exit is skipped (`RatioOutOfBand`).
+///      Defaults, both 2,000 bps (20%), set on every new base and tunable per base (0 turns a band off; the exit band has a
+///      floor of 1,000 when non-zero). Sizing, from measured data: honest cross-chain divergence was at most 2.25% over 6,797
+///      swaps, but the dominant legitimate deviation is the leader's OWN price impact, which is about the trade's share of the
+///      pool's liquidity (1% of liquidity prints 1.3% off spot, 5% prints 5.0%, 10% prints 9.3%, 20% prints 16.9%, 50% prints
+///      26%). A 20% band therefore false-blocks only a leader trade of about a quarter of the origin pool's liquidity, and
+///      still rejects about 92% of the liquidity-only phantom buys and 88% of the phantom exits measured on real v4
+///      operations. Phantoms that pass are market-priced and mild (a passing zap overstated the notional by up to 14%, a
+///      donation by up to 20%), and a buy is further capped by the per-trade cap, the exposure ceiling and the window cap.
+///      Which provenance values get the bands: all except an explicit exemption list, which holds only the retired
+///      `PROVENANCE_DIRECT` (1). An unknown value is the weakest evidence and gets the bands; nothing reverts.
+///      Position tracking on a band skip. A BUY the band rejects is undone in the tracked leader position (restored to the
+///      stored prior value, with a corrective `LeaderPositionUpdated`), because an over-count makes later exits too small, the
+///      unsafe direction; a later sale can therefore be sized as a larger fraction of the vault's holding than the leader's
+///      true fraction, which over-exits and is safe. An EXIT the band skips still decrements the position, because the leader
+///      did sell and an under-count is the safe direction; the vault is left holding inventory with a position that may be
+///      zero, and the existing zero-position branch sells the whole inventory on the next leader sale of that token.
+///      The softened completion guarantee. Exits are otherwise priced off this pool alone and always complete. With the exit
+///      band on, a legs-detected exit whose implied price is far from this pool's spot is skipped. If the leader has already
+///      left entirely there is no later sale to retry against and the vault keeps the position until the owner acts: `withdraw`
+///      moves the tokens to the owner at any time, at any price. An owner with a thin local pool, which an attacker can move
+///      cheaply, should widen the exit band or turn it off, because the band makes the exit depend on this pool's spot.
+///      Both bands are a backstop, not a proof: a phantom whose ratio lands inside the band passes. They read the pool spot
+///      the trade already reads, so they add no external call, and a band skip is not a failure and never feeds the breaker.
+///
 /// @dev Leader position and proportional exits
 ///      `leaderPosition[remoteToken]` is a running record, in origin-token units, of what the leader holds of a token as
 ///      far as this vault has been told: it rises by `amountBought` on every leader buy and falls by `amountSold` (floored
@@ -145,6 +178,20 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///         at most 25% below what this pool's own pre-trade spot price implies for the amount spent. Fixed, so it cannot
     ///         be configured off. See "Dual floors" in the contract notes for why this value.
     uint16 public constant BUY_LOCAL_FLOOR_BPS = 2_500;
+    /// @notice The reference band applied to buys detected from the leader's legs alone (see "Reference band"), set on every
+    ///         new base and changeable per base by the owner. `REF_BAND_DEFAULT_BPS` (20%) is sized from measured cross-chain
+    ///         divergence plus the leader's own fee and price impact; 0 turns the check off.
+    uint16 public constant REF_BAND_DEFAULT_BPS = 2_000;
+    /// @notice The exit band applied to exits detected from the leader's legs alone (see "Reference band"), set on every new
+    ///         base and changeable per base by the owner: 0 turns it off, otherwise it must be at least
+    ///         `MIN_EXIT_BAND_BPS`. A tight exit band would block legitimate exits in a dislocation or after a large leader
+    ///         sale, so it has a floor.
+    uint16 public constant EXIT_BAND_DEFAULT_BPS = 2_000;
+    /// @notice The smallest non-zero exit band the owner can set (10%).
+    uint16 public constant MIN_EXIT_BAND_BPS = 1_000;
+    /// @notice Upper bound the owner can set for the reference band (50%). A wider band would be indistinguishable from the
+    ///         25% local floor.
+    uint16 public constant MAX_REF_BAND_BPS = 5_000;
     /// @dev Selector of `Pool.PriceLimitAlreadyExceeded(uint160,uint160)`, which `PoolManager.swap` raises when the pool's
     ///      price already sits at or beyond the swap's price limit (v4-core `Pool.sol`). Checked by a test against the real
     ///      library selector.
@@ -174,7 +221,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
         DrawdownTripped, // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
         CapacityExceeded, // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
-        MarketUnfillable // the pool already sits at its price limit in the swap's direction: a market condition, not a malfunction
+        MarketUnfillable, // the pool already sits at its price limit in the swap's direction: a market condition, not a malfunction
+        RatioOutOfBand // a legs-detected buy whose implied fill ratio is outside the reference band around this pool's own spot
     }
 
     /// @notice A base asset: its local address and decimals. Keyed in `bases` by the origin-chain address.
@@ -292,6 +340,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @notice The owner resumed buys for `base`: latches cleared, streak reset, drawdown baseline rebased.
     event BuysResumed(address indexed base, int256 newBaseline);
     event BaseConfigured(address indexed remote, address indexed local, uint8 decimals);
+    event RefBandSet(address indexed remoteBase, uint16 bps);
+    event ExitBandSet(address indexed remoteBase, uint16 bps);
     event BaseRemoved(address indexed remote);
     event TokenConfigured(
         address indexed remote, address indexed local, address indexed remoteBase, uint24 fee, int24 tickSpacing
@@ -314,6 +364,11 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
     mapping(address remoteBase => BaseConfig) public bases;
     mapping(address remoteBase => Limits) public limits;
+    /// @notice Per base, the reference band in basis points for legs-detected buys (0 = off). Kept outside `Limits` so the
+    ///         limits struct is unchanged.
+    mapping(address remoteBase => uint16) public refBandBps;
+    /// @notice Per base, the exit band in basis points for legs-detected exits (0 = off).
+    mapping(address remoteBase => uint16) public exitBandBps;
     mapping(address remoteToken => TokenConfig) public tokens;
     mapping(address remoteToken => mapping(address remoteBase => PoolConfig)) public pools;
     /// @notice Per local base, per local token: the amount acquired by mirroring against that base and not yet sold.
@@ -467,6 +522,25 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     function setLimits(address remoteBase, Limits calldata limits_) external onlyOwner {
         if (!bases[remoteBase].active) revert UnknownBase();
         _setLimits(remoteBase, limits_);
+    }
+
+    /// @notice Set the exit band for a base: a legs-detected exit is skipped (`RatioOutOfBand`) when the leader's implied sale
+    ///         price differs from this vault's own pool spot by more than `bps`. 0 turns it off; otherwise at least
+    ///         `MIN_EXIT_BAND_BPS`. A skipped exit still counts in the tracked leader position (see "Reference band").
+    function setExitBand(address remoteBase, uint16 bps) external onlyOwner {
+        if (!bases[remoteBase].active) revert UnknownBase();
+        if (bps > MAX_REF_BAND_BPS || (bps != 0 && bps < MIN_EXIT_BAND_BPS)) revert InvalidLimits();
+        exitBandBps[remoteBase] = bps;
+        emit ExitBandSet(remoteBase, bps);
+    }
+
+    /// @notice Set the reference band for a base: a legs-detected buy is skipped (`RatioOutOfBand`) when the leader's implied
+    ///         fill ratio differs from this vault's own pool spot by more than `bps`. 0 turns the check off.
+    function setRefBand(address remoteBase, uint16 bps) external onlyOwner {
+        if (!bases[remoteBase].active) revert UnknownBase();
+        if (bps > MAX_REF_BAND_BPS) revert InvalidLimits();
+        refBandBps[remoteBase] = bps;
+        emit RefBandSet(remoteBase, bps);
     }
 
     /// @notice Resume buys for a base after the breaker or the drawdown halt latched: clears both latches, resets the failure
@@ -766,6 +840,13 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.MarketUnfillable); // an extreme pool price: the expected output is not representable
             return;
         }
+        if (_bandsApply(f.provenance) && !_inRefBand(f, spend, quoted, refBandBps[r.remoteBase])) {
+            // A buy the band rejects must not enter the tracked position: an over-count makes later exits too small, which
+            // is the unsafe direction. Restore the position recorded at the top of `mirror` and say so in the event log.
+            _undoLeaderBuy(f);
+            _skip(f, SkipReason.RatioOutOfBand);
+            return;
+        }
         uint256 localMin = FullMath.mulDiv(quoted, BPS - BUY_LOCAL_FLOOR_BPS, BPS);
         if (localMin > minOut) minOut = localMin;
 
@@ -845,6 +926,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.MarketUnfillable); // an extreme pool price: the expected output is not representable
             return;
         }
+        // The exit band (legs-detected payloads only): the leader's implied sale price against this pool's spot. A skipped exit
+        // is NOT undone in the tracked position: the leader did sell, and an under-count is the safe direction.
+        if (_bandsApply(f.provenance) && !_inRefBand(f, amountIn, expectedOut, exitBandBps[r.remoteBase])) {
+            _skip(f, SkipReason.RatioOutOfBand);
+            return;
+        }
         uint256 minOut = FullMath.mulDiv(expectedOut, BPS - r.exitSlippageBps, BPS);
         if (minOut == 0) {
             _skip(f, SkipReason.ZeroSize);
@@ -863,6 +950,39 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             if (leaderMin > minOut) minOut = leaderMin;
         }
         _execute(f, r, false, amountIn, minOut, clipped, invBefore);
+    }
+
+    /// @dev The bands apply to every provenance except an explicit exemption list, which holds only the retired value
+    ///      (`PROVENANCE_DIRECT`, legs confirmed by the pool's own Swap log, which no deployable watcher sends). Any unknown
+    ///      value is treated as the weakest evidence and gets the bands; nothing reverts, so a newer watcher's value is still
+    ///      mirrored. A future stronger provenance is exempted deliberately by adding it here.
+    function _bandsApply(uint8 provenance) private pure returns (bool) {
+        return provenance != PROVENANCE_DIRECT;
+    }
+
+    /// @dev Undo the tracked-position increase `_recordLeaderFill` made for a buy the reference band then rejected: restore
+    ///      the stored prior value and emit the same event with the values reversed, so the log shows the correction.
+    function _undoLeaderBuy(Fill memory f) private {
+        uint256 current = leaderPosition[f.tokenBought];
+        leaderPosition[f.tokenBought] = f.leaderPosBefore;
+        emit LeaderPositionUpdated(f.leaderTx, f.tokenBought, current, f.leaderPosBefore);
+    }
+
+    /// @dev R7. For a buy detected from the leader's legs alone, the leader's implied output for `spend`
+    ///      (`spend * amountBought / amountSold`, raw units) must lie within `band` basis points of what this vault's own
+    ///      pool spot quotes for `spend` (`quoted`, which ignores fee and impact). A band of 0 is off. Never reverts: a
+    ///      result that does not fit 256 bits is treated as out of band. The leader's own fee and impact, and honest
+    ///      cross-chain divergence, are inside the band by construction of its size; an implied ratio far from this pool's
+    ///      spot is not a price a swap would have produced.
+    function _inRefBand(Fill memory f, uint256 spend, uint256 quoted, uint16 band) private pure returns (bool) {
+        if (band == 0) return true;
+        (bool ok, uint256 implied) = _tryMulDiv(spend, f.amountBought, f.amountSold);
+        if (!ok) return false;
+        (bool loOk, uint256 lo) = _tryMulDiv(quoted, BPS - band, BPS);
+        (bool hiOk, uint256 hi) = _tryMulDiv(quoted, BPS + band, BPS);
+        if (!loOk) return false;
+        if (!hiOk) hi = type(uint256).max;
+        return implied >= lo && implied <= hi;
     }
 
     /// @dev Minimum output for a buy: the leader's fill ratio `priceNum / priceDen` (output per input, raw units, which carry
@@ -1099,6 +1219,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             if (_isLocalBase[local]) revert InvalidBase(); // each local base maps from one remote
             _baseRemotes.push(remote);
             _isLocalBase[local] = true;
+            refBandBps[remote] = REF_BAND_DEFAULT_BPS;
+            emit RefBandSet(remote, REF_BAND_DEFAULT_BPS);
+            exitBandBps[remote] = EXIT_BAND_DEFAULT_BPS;
+            emit ExitBandSet(remote, EXIT_BAND_DEFAULT_BPS);
         }
         bases[remote] = BaseConfig(local, remoteDecimals, true);
         _setLimits(remote, limits_);
