@@ -53,8 +53,31 @@ import {IMoochVault, PROVENANCE_LEGS} from "./interfaces/IMoochVault.sol";
 ///
 ///      Lifecycle. The parameters of every subscription are stored, so the owner can add or remove followed tokens, pause
 ///      and resume callbacks, retire the watcher (remove every subscription, irreversibly) and take the lREACT reserve
-///      back. The owner cannot touch any vault's funds; the worst it can do is stop the watcher.
+///      back. The owner cannot touch any vault's funds; the worst it can do is stop the watcher. Ownership moves in two
+///      steps (`transferOwnership`, then `acceptOwnership` from the new account, which needs lREACT for gas on this
+///      network), so it cannot be lost to a mistyped address.
+///
+///      Funding. "Reserve" here means this contract's own lREACT BALANCE. FUND IT BY DIRECT TRANSFER (the constructor's
+///      value, or a plain send). The system contract charges for each reaction after it returns and, when it holds no
+///      prepaid credit for this contract, collects through `pay` from that balance. Do not fund it with the system
+///      contract's `depositTo`: that credit is not in the balance, so the signal below cannot see it.
+///
+///      Reserve signal. Two absolute thresholds in wei, low and critical, off until the owner sets them. The balance is
+///      compared with them at the start of every reaction (and on a reserve withdrawal, `coverDebt` and a threshold
+///      change). `ReserveLow` is emitted once each time the balance is first seen in a worse tier than the one last
+///      signalled; seeing it in a better tier re-arms the tiers above it. A charge is therefore seen at the NEXT
+///      reaction. A watcher whose balance cannot cover a charge goes into debt, and the network documents that a contract
+///      in debt receives no further reactions, so nothing can be signalled from then on: set both thresholds at many
+///      reactions' worth. For the same documented reason the system's `debt` is not read inside `react` (it could only
+///      read zero there), and its prepaid `reserves` are not read because direct funding creates none.
+///
+///      Debt. `coverDebt` lets anyone pay the whole debt to the system contract from this balance, sending the lREACT with
+///      the call if needed. It is the library's route (`AbstractPayer._coverDebt`): the debtor itself pays the system
+///      contract, whose interface describes that payment as paying debts and resuming subscriptions.
 contract MoochWatcher is AbstractReactive {
+    /// @notice Version marker for scripts and readers. 2: legs-only detection with two-step ownership, the two-tier
+    ///         reserve signal and `coverDebt`.
+    uint16 public constant VERSION = 2;
     uint256 public constant TRANSFER_T = uint256(keccak256("Transfer(address,address,uint256)"));
     /// @notice Minimum callback gas limit. The callback proxy withholds gas before it calls the vault: on Base Sepolia it
     ///         sets aside `_extraGas` (80,000) for its own accounting and `_maxChargeGas` (50,000) for settling payment, 130k
@@ -70,6 +93,13 @@ contract MoochWatcher is AbstractReactive {
     enum SkipReason {
         Paused, // the swap was confirmed while the watcher was paused or retired, so no callback was requested
         Ambiguous // the leader's legs in this transaction are not an unambiguous single pair: nothing is mirrored
+    }
+
+    /// @notice How low the balance is against the owner's thresholds. Ordered: a higher value is worse.
+    enum ReserveLevel {
+        Ok,
+        Low,
+        Critical
     }
 
     /// @dev One slot of the accumulation table. A transaction owns the slot at `txHash % TABLE_SIZE` for as long as no other
@@ -110,6 +140,9 @@ contract MoochWatcher is AbstractReactive {
     error VaultHasNoCode();
     error InsufficientReserve();
     error WithdrawFailed();
+    error NotPendingOwner();
+    /// @notice The critical threshold must not be above the low threshold.
+    error InvalidThresholds();
 
     event SwapDetected(
         uint256 indexed txHash, address tokenOut, address tokenIn, uint256 amountOut, uint256 amountIn
@@ -121,8 +154,13 @@ contract MoochWatcher is AbstractReactive {
     event PausedChanged(bool paused);
     event RetiredPermanently();
     event ReserveWithdrawn(address indexed to, uint256 amount);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferCancelled(address indexed owner, address indexed cancelledPending);
+    event ReserveThresholdsSet(uint96 low, uint96 critical);
+    /// @notice The balance was first seen in this tier. `threshold` is that tier's threshold.
+    event ReserveLow(ReserveLevel indexed level, uint256 balance, uint256 threshold);
 
-    address public immutable OWNER;
     address public immutable LEADER;
     address public immutable POOL_MANAGER;
     uint256 public immutable ORIGIN_CHAIN_ID;
@@ -147,6 +185,18 @@ contract MoochWatcher is AbstractReactive {
     /// @notice The highest origin block seen while paused. Written only while paused.
     uint40 public pausedHighBlock;
 
+    // The reserve signal, one slot of its own (the slot above is full).
+    /// @notice Balance in wei below which the signal is `Low`; 0 turns the whole signal off.
+    uint96 public reserveLowThreshold;
+    /// @notice Balance in wei below which the signal is `Critical`; never above the low threshold.
+    uint96 public reserveCriticalThreshold;
+    /// @notice The tier last signalled (and re-armed downward): not necessarily the tier of the balance right now.
+    ReserveLevel public reserveSignalled;
+
+    /// @notice The account that controls this watcher. The upper-case name predates two-step ownership; scripts read it.
+    address public OWNER;
+    address public pendingOwner;
+
     mapping(address token => bool) public watched;
     /// @dev The accumulation table, bounded at `TABLE_SIZE` entries. Nothing is ever deleted or zeroed.
     Entry[TABLE_SIZE] private _table;
@@ -165,6 +215,7 @@ contract MoochWatcher is AbstractReactive {
     /// @param poolManager_ The Uniswap v4 PoolManager on the origin chain.
     /// @param tokens_ Tokens the leader's swaps are followed for.
     /// @param callbackGasLimit_ Gas requested for each vault callback; between `MIN_CALLBACK_GAS` and `MAX_CALLBACK_GAS`.
+    /// @param owner_ The controlling account, named explicitly so it need not be the deployer.
     /// @dev The constructor subscribes on the Reactive system contract. On the Omni network that contract is always
     ///      present, so there is no separate "ReactVM" constructor path to skip; a deployment where it is absent reverts
     ///      rather than producing an inert watcher.
@@ -174,14 +225,18 @@ contract MoochWatcher is AbstractReactive {
         address leader_,
         address poolManager_,
         address[] memory tokens_,
-        uint64 callbackGasLimit_
+        uint64 callbackGasLimit_,
+        address owner_
     ) payable {
-        if (leader_ == address(0) || poolManager_ == address(0)) revert ZeroAddress();
+        if (leader_ == address(0) || poolManager_ == address(0) || owner_ == address(0)) {
+            revert ZeroAddress();
+        }
         if (tokens_.length == 0) revert EmptyTokenList();
         if (callbackGasLimit_ < MIN_CALLBACK_GAS) revert GasLimitTooLow();
         if (callbackGasLimit_ > MAX_CALLBACK_GAS) revert GasLimitTooHigh();
 
-        OWNER = msg.sender;
+        OWNER = owner_;
+        emit OwnershipTransferred(address(0), owner_);
         LEADER = leader_;
         POOL_MANAGER = poolManager_;
         ORIGIN_CHAIN_ID = originChainId_;
@@ -256,9 +311,73 @@ contract MoochWatcher is AbstractReactive {
     ///         reserve means it can no longer pay for reactions.
     function withdrawReserve(uint256 amount) external onlyOwner {
         if (amount > address(this).balance) revert InsufficientReserve();
-        (bool ok,) = payable(OWNER).call{value: amount}("");
+        _observeReserve(); // see a top-up before spending it, so the tiers re-arm
+        address to = OWNER;
+        (bool ok,) = payable(to).call{value: amount}("");
         if (!ok) revert WithdrawFailed();
-        emit ReserveWithdrawn(OWNER, amount);
+        emit ReserveWithdrawn(to, amount);
+        _observeReserve();
+    }
+
+    // ------------------------------------------------------------------ ownership (two steps)
+
+    /// @notice Nominate a new owner. Nothing changes until that account calls `acceptOwnership`. Replaces any earlier
+    ///         nomination.
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert ZeroAddress();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(OWNER, newOwner);
+    }
+
+    /// @notice Cancel a pending ownership transfer: the nominated account can no longer accept.
+    function cancelOwnershipTransfer() external onlyOwner {
+        address pending = pendingOwner;
+        if (pending == address(0)) revert NotPendingOwner();
+        pendingOwner = address(0);
+        emit OwnershipTransferCancelled(OWNER, pending);
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert NotPendingOwner();
+        emit OwnershipTransferred(OWNER, msg.sender);
+        OWNER = msg.sender;
+        pendingOwner = address(0);
+    }
+
+    // ------------------------------------------------------------------ reserve and debt
+
+    /// @notice Set the reserve thresholds in wei. `low` 0 turns the signal off; `critical` must not exceed `low` (0 leaves
+    ///         only the low tier, and equal values leave only the critical one). Re-arms and checks the balance at once.
+    function setReserveThresholds(uint96 low, uint96 critical) external onlyOwner {
+        if (critical > low) revert InvalidThresholds();
+        reserveLowThreshold = low;
+        reserveCriticalThreshold = critical;
+        reserveSignalled = ReserveLevel.Ok;
+        emit ReserveThresholdsSet(low, critical);
+        _observeReserve();
+    }
+
+    /// @notice Pay this watcher's whole outstanding debt to the system contract from its balance. Anyone may call it, and
+    ///         may send lREACT with the call to fund the payment; anything beyond the debt stays here, for the owner.
+    ///         Reverts if the balance is below the debt.
+    function coverDebt() external payable {
+        _observeReserve(); // see a top-up before spending it
+        _coverDebt();
+        _observeReserve();
+    }
+
+    /// @dev Compare the balance with the thresholds and move the signalled tier: an event when it gets worse, silently back
+    ///      when it gets better. Never reverts, so it can never cost a reaction. With the signal off it costs one read.
+    function _observeReserve() private {
+        uint256 low = reserveLowThreshold;
+        if (low == 0) return;
+        uint256 critical = reserveCriticalThreshold;
+        uint256 bal = address(this).balance;
+        ReserveLevel level = bal < critical ? ReserveLevel.Critical : bal < low ? ReserveLevel.Low : ReserveLevel.Ok;
+        ReserveLevel last = reserveSignalled;
+        if (level == last) return;
+        reserveSignalled = level;
+        if (level > last) emit ReserveLow(level, bal, level == ReserveLevel.Critical ? critical : low);
     }
 
     /// @notice Tokens currently followed.
@@ -302,6 +421,7 @@ contract MoochWatcher is AbstractReactive {
 
     /// @notice Entry point for subscribed logs, called by the Reactive system contract.
     function react(LogRecord calldata log_) external onlySystem {
+        _observeReserve(); // first, so every billed reaction observes, whatever it goes on to do
         if (log_.chainId != ORIGIN_CHAIN_ID) return;
         // One slot holds the pause state and the block floor; the confirmation path reads it for `vault` anyway.
         uint256 bn = log_.blockNumber;

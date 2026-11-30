@@ -80,7 +80,7 @@ contract MoochIntegrationTest is V4Fixture {
         address[] memory tokens = new address[](2);
         tokens[0] = address(uWeth);
         tokens[1] = address(uTok);
-        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000);
+        watcher = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000, address(this));
         vault = new MoochVault(
             IPayable(payable(proxy)),
             address(watcher),

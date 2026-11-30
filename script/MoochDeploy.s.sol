@@ -44,6 +44,7 @@ abstract contract MoochDeploy is Script {
         address[] tokens; // origin-chain tokens the leader is followed for (include the base)
         uint64 callbackGas;
         uint256 reserve; // lREACT sent with the deployment, the balance the system contract settles fees from
+        address owner; // the watcher's owner; it must send `setVault`, so the live script uses the broadcaster
     }
 
     struct VaultConfig {
@@ -80,7 +81,7 @@ abstract contract MoochDeploy is Script {
 
     function _deployWatcher(WatcherConfig memory c) internal returns (MoochWatcher w) {
         w = new MoochWatcher{value: c.reserve}(
-            c.originChainId, c.destChainId, c.leader, c.originPoolManager, c.tokens, c.callbackGas
+            c.originChainId, c.destChainId, c.leader, c.originPoolManager, c.tokens, c.callbackGas, c.owner
         );
     }
 
@@ -612,6 +613,7 @@ contract Live is MoochDeploy {
         c.tokens[1] = e.originToken;
         c.callbackGas = e.callbackGas;
         c.reserve = vm.envOr("WATCHER_RESERVE", uint256(1 ether));
+        c.owner = e.deployer;
         vm.startBroadcast(vm.envUint("PRIVATE_KEY"));
         MoochWatcher w = _deployWatcher(c);
         vm.stopBroadcast();

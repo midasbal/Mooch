@@ -132,7 +132,7 @@ abstract contract LegsGateBase is V4Fixture {
         tokens[0] = address(X);
         tokens[1] = address(Y);
         tokens[2] = address(Z);
-        w = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000);
+        w = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000, address(this));
         vault = new MoochVault(
             IPayable(payable(proxy)),
             address(w),

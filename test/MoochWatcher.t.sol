@@ -10,6 +10,7 @@ import {Currency} from "v4-core/types/Currency.sol";
 
 import {MoochWatcher} from "../src/MoochWatcher.sol";
 import {IMoochVault, PROVENANCE_LEGS} from "../src/interfaces/IMoochVault.sol";
+import {AbstractPayer} from "reactive-lib-omni/base/AbstractPayer.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {MockSystem} from "./utils/MockSystem.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
@@ -80,7 +81,7 @@ contract MoochWatcherTest is V4Fixture {
         tokens[0] = address(X);
         tokens[1] = address(Y);
         tokens[2] = address(Z);
-        w = new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 650_000);
+        w = new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 650_000, address(this));
         vm.etch(vaultAddr, hex"fe"); // a contract at the vault address, as in a real deployment (setVault requires code)
         w.setVault(vaultAddr);
     }
@@ -363,17 +364,17 @@ contract MoochWatcherTest is V4Fixture {
         address[] memory tokens = new address[](1);
         tokens[0] = address(X);
         vm.expectRevert(MoochWatcher.ZeroAddress.selector);
-        new MoochWatcher(ORIGIN, DEST, address(0), address(pm), tokens, 650_000);
+        new MoochWatcher(ORIGIN, DEST, address(0), address(pm), tokens, 650_000, address(this));
         vm.expectRevert(MoochWatcher.ZeroAddress.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(0), tokens, 650_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(0), tokens, 650_000, address(this));
         vm.expectRevert(MoochWatcher.EmptyTokenList.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), new address[](0), 650_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), new address[](0), 650_000, address(this));
         vm.expectRevert(MoochWatcher.GasLimitTooLow.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 649_999);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 650_000); // the minimum is accepted
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 900_000); // and so is the maximum
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 649_999, address(this));
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 650_000, address(this)); // the minimum is accepted
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 900_000, address(this)); // and so is the maximum
         vm.expectRevert(MoochWatcher.GasLimitTooHigh.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 900_001);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), tokens, 900_001, address(this));
     }
 
     function test_constructor_rejectsDuplicateTokens() public {
@@ -381,11 +382,11 @@ contract MoochWatcherTest is V4Fixture {
         dup[0] = address(X);
         dup[1] = address(X);
         vm.expectRevert(MoochWatcher.AlreadyWatched.selector);
-        new MoochWatcher(ORIGIN, DEST, leader, address(pm), dup, 650_000);
+        new MoochWatcher(ORIGIN, DEST, leader, address(pm), dup, 650_000, address(this));
     }
 
     function test_setVault_rejectsAnAddressWithNoCodeButKeepsTheOneTimeSemantics() public {
-        MoochWatcher fresh = new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), 650_000);
+        MoochWatcher fresh = new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), 650_000, address(this));
         address eoa = makeAddr("noCode");
         // The code check applies only when the watcher runs on the vault's own chain (a same-chain deployment).
         vm.chainId(DEST);
@@ -399,7 +400,7 @@ contract MoochWatcherTest is V4Fixture {
     }
 
     function test_setVault_ownerOnlyAndOnce() public {
-        MoochWatcher fresh = new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), 650_000);
+        MoochWatcher fresh = new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), 650_000, address(this));
         vm.prank(other);
         vm.expectRevert(MoochWatcher.NotOwner.selector);
         fresh.setVault(vaultAddr);
@@ -762,7 +763,7 @@ contract MoochWatcherTest is V4Fixture {
 
     function test_noVault_noCallback() public {
         MoochWatcher fresh =
-            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _two(address(X), address(Y)), 650_000);
+            new MoochWatcher(ORIGIN, DEST, leader, address(pm), _two(address(X), address(Y)), 650_000, address(this));
         Vm.Log[] memory a = _swap(leader, kXY, address(X), 1e18);
         uint256 before = sys.cbCount();
         uint256 t = _nextTx();
@@ -1260,5 +1261,488 @@ contract MoochWatcherTest is V4Fixture {
         (,, bool hasOut, bool hasIn,,,,,) = w.txState(t);
         assertFalse(hasOut);
         assertFalse(hasIn);
+    }
+
+    // ------------------------------------------------------------------ watcher pass: two-step ownership
+
+    bytes32 internal constant RESERVE_LOW_SIG = keccak256("ReserveLow(uint8,uint256,uint256)");
+
+    function _ownedBy(address who) internal returns (MoochWatcher x) {
+        x = new MoochWatcher(ORIGIN, DEST, leader, address(pm), _one(address(X)), 650_000, who);
+    }
+
+    /// @dev Every owner-only entry point, tried by `who`: all must refuse.
+    function _assertNoOwnerPowers(address who) internal {
+        bytes[10] memory calls = [
+            abi.encodeCall(w.setVault, (vaultAddr)),
+            abi.encodeCall(w.addToken, (address(Q))),
+            abi.encodeCall(w.removeToken, (address(X))),
+            abi.encodeCall(w.pause, ()),
+            abi.encodeCall(w.unpause, ()),
+            abi.encodeCall(w.retire, ()),
+            abi.encodeCall(w.withdrawReserve, (0)),
+            abi.encodeCall(w.transferOwnership, (who)),
+            abi.encodeCall(w.cancelOwnershipTransfer, ()),
+            abi.encodeCall(w.setReserveThresholds, (1, 0))
+        ];
+        for (uint256 i = 0; i < calls.length; i++) {
+            vm.prank(who);
+            (bool ok, bytes memory ret) = address(w).call(calls[i]);
+            assertFalse(ok, "an owner-only call succeeded for a non-owner");
+            assertEq(bytes4(ret), MoochWatcher.NotOwner.selector);
+        }
+    }
+
+    function test_owner_isTheExplicitArgumentNotTheDeployer() public {
+        vm.expectEmit(false, false, false, false);
+        emit MoochWatcher.OwnershipTransferred(address(0), other);
+        MoochWatcher x = _ownedBy(other);
+        assertEq(x.OWNER(), other);
+        assertEq(x.pendingOwner(), address(0));
+        vm.expectRevert(MoochWatcher.NotOwner.selector);
+        x.setVault(vaultAddr); // the deployer has no powers
+        vm.prank(other);
+        x.setVault(vaultAddr);
+        vm.expectRevert(MoochWatcher.ZeroAddress.selector);
+        _ownedBy(address(0));
+    }
+
+    function test_owner_theGetterNameTheDeployScriptReadsIsKept() public view {
+        (bool ok, bytes memory ret) = address(w).staticcall(abi.encodeWithSignature("OWNER()"));
+        assertTrue(ok);
+        assertEq(abi.decode(ret, (address)), address(this));
+        assertEq(w.VERSION(), 2);
+    }
+
+    function test_owner_aProposalChangesNothingUntilAccepted() public {
+        vm.expectEmit(address(w));
+        emit MoochWatcher.OwnershipTransferStarted(address(this), other);
+        w.transferOwnership(other);
+        assertEq(w.OWNER(), address(this));
+        assertEq(w.pendingOwner(), other);
+        _assertNoOwnerPowers(other);
+        w.pause(); // the current owner keeps every power while a proposal is pending
+    }
+
+    function test_owner_acceptMovesEveryPower_andTheReserveGoesToTheNewOwner() public {
+        w.transferOwnership(other);
+        vm.expectEmit(address(w));
+        emit MoochWatcher.OwnershipTransferred(address(this), other);
+        vm.prank(other);
+        w.acceptOwnership();
+        assertEq(w.OWNER(), other);
+        assertEq(w.pendingOwner(), address(0));
+        _assertNoOwnerPowers(address(this));
+        vm.deal(address(w), 5 ether);
+        vm.expectEmit(address(w));
+        emit MoochWatcher.ReserveWithdrawn(other, 2 ether);
+        vm.prank(other);
+        w.withdrawReserve(2 ether);
+        assertEq(other.balance, 2 ether);
+        vm.prank(other);
+        w.pause();
+        vm.prank(other);
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership(); // only once
+    }
+
+    function test_owner_onlyThePendingAccountCanAccept() public {
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership(); // nothing pending, the owner included
+        vm.prank(address(0xA11CE));
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership();
+        w.transferOwnership(other);
+        vm.prank(address(0xA11CE));
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership();
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership();
+    }
+
+    function test_owner_cancelWithdrawsTheProposal() public {
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.cancelOwnershipTransfer(); // nothing to cancel
+        w.transferOwnership(other);
+        vm.prank(other);
+        vm.expectRevert(MoochWatcher.NotOwner.selector);
+        w.cancelOwnershipTransfer();
+        vm.expectEmit(address(w));
+        emit MoochWatcher.OwnershipTransferCancelled(address(this), other);
+        w.cancelOwnershipTransfer();
+        assertEq(w.pendingOwner(), address(0));
+        vm.prank(other);
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership();
+        assertEq(w.OWNER(), address(this));
+    }
+
+    function test_owner_aNewProposalReplacesTheOldOne_andZeroIsRejected() public {
+        vm.expectRevert(MoochWatcher.ZeroAddress.selector);
+        w.transferOwnership(address(0));
+        w.transferOwnership(other);
+        w.transferOwnership(trader);
+        vm.prank(other);
+        vm.expectRevert(MoochWatcher.NotPendingOwner.selector);
+        w.acceptOwnership();
+        vm.prank(trader);
+        w.acceptOwnership();
+        assertEq(w.OWNER(), trader);
+    }
+
+    function test_owner_aRetiredWatcherCanStillChangeHandsAndReturnItsReserve() public {
+        w.retire();
+        w.transferOwnership(other);
+        vm.startPrank(other);
+        w.acceptOwnership();
+        vm.deal(address(w), 1 ether);
+        w.withdrawReserve(1 ether);
+        vm.stopPrank();
+        assertEq(other.balance, 1 ether);
+    }
+
+    function test_owner_detectionIsUnaffectedByAHandover() public {
+        w.transferOwnership(other);
+        _deliver(_swap(leader, kXY, address(X), 1e18), _nextTx());
+        vm.prank(other);
+        w.acceptOwnership();
+        _deliver(_swap(leader, kXY, address(X), 1e18), _nextTx());
+        assertEq(sys.cbCount(), 2);
+    }
+
+    // ------------------------------------------------------------------ watcher pass: reserve signal
+
+    /// @dev The `ReserveLow` events in `all`: how many, and the last one's tier, balance and threshold.
+    function _reserveEvents(Vm.Log[] memory all)
+        internal
+        view
+        returns (uint256 n, uint256 level, uint256 bal, uint256 threshold)
+    {
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(w) && all[i].topics[0] == RESERVE_LOW_SIG) {
+                n++;
+                level = uint256(all[i].topics[1]);
+                (bal, threshold) = abi.decode(all[i].data, (uint256, uint256));
+            }
+        }
+    }
+
+    /// @dev One reaction with `bal` in the watcher (a log it ignores, so only the observation happens).
+    function _reactWith(uint256 bal) internal returns (uint256 n, uint256 level) {
+        vm.deal(address(w), bal);
+        IReactive.LogRecord memory r;
+        r.chainId = ORIGIN + 1;
+        vm.recordLogs();
+        vm.prank(SYSTEM);
+        w.react(r);
+        (n, level,,) = _reserveEvents(vm.getRecordedLogs());
+    }
+
+    function _thresholds(uint96 low, uint96 critical) internal returns (uint256 n, uint256 level) {
+        vm.recordLogs();
+        w.setReserveThresholds(low, critical);
+        (n, level,,) = _reserveEvents(vm.getRecordedLogs());
+    }
+
+    function _signalled() internal view returns (uint256) {
+        return uint256(w.reserveSignalled());
+    }
+
+    function _expect(uint256 bal, uint256 events, uint256 level) internal {
+        (uint256 n, uint256 lv) = _reactWith(bal);
+        assertEq(n, events, "events at this balance");
+        if (events != 0) assertEq(lv, level, "tier signalled");
+    }
+
+    function test_reserve_isOffByDefault() public {
+        assertEq(w.reserveLowThreshold(), 0);
+        assertEq(w.reserveCriticalThreshold(), 0);
+        _expect(0, 0, 0);
+        assertEq(_signalled(), 0);
+    }
+
+    function test_reserve_thresholdsAreOwnerOnlyValidatedAndAnnounced() public {
+        vm.prank(other);
+        vm.expectRevert(MoochWatcher.NotOwner.selector);
+        w.setReserveThresholds(10, 5);
+        vm.expectRevert(MoochWatcher.InvalidThresholds.selector);
+        w.setReserveThresholds(10, 11);
+        vm.expectRevert(MoochWatcher.InvalidThresholds.selector);
+        w.setReserveThresholds(0, 1); // a critical tier without a low one
+        vm.deal(address(w), 100);
+        vm.expectEmit(address(w));
+        emit MoochWatcher.ReserveThresholdsSet(10, 5);
+        w.setReserveThresholds(10, 5);
+        assertEq(w.reserveLowThreshold(), 10);
+        assertEq(w.reserveCriticalThreshold(), 5);
+    }
+
+    function test_reserve_oneEventPerDownwardCrossing_andATopUpReArms() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        _expect(100, 0, 0);
+        _expect(49, 1, 1); // Low
+        _expect(49, 0, 0);
+        _expect(21, 0, 0); // still Low
+        _expect(19, 1, 2); // Critical
+        _expect(1, 0, 0);
+        _expect(0, 0, 0);
+        _expect(100, 0, 0); // topped up: silent
+        assertEq(_signalled(), 0);
+        _expect(49, 1, 1); // and both tiers are armed again
+        _expect(19, 1, 2);
+    }
+
+    function test_reserve_theEventCarriesTheTierBalanceAndThatTiersThreshold() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        vm.deal(address(w), 30);
+        IReactive.LogRecord memory r;
+        vm.expectEmit(address(w));
+        emit MoochWatcher.ReserveLow(MoochWatcher.ReserveLevel.Low, 30, 50);
+        vm.prank(SYSTEM);
+        w.react(r);
+        vm.deal(address(w), 7);
+        vm.expectEmit(address(w));
+        emit MoochWatcher.ReserveLow(MoochWatcher.ReserveLevel.Critical, 7, 20);
+        vm.prank(SYSTEM);
+        w.react(r);
+    }
+
+    function test_reserve_fallingThroughBothTiersAtOnceIsOneCriticalEvent() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        _expect(5, 1, 2);
+        _expect(5, 0, 0);
+    }
+
+    function test_reserve_aPartialTopUpFromCriticalReArmsOnlyTheCriticalTier() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        _expect(5, 1, 2);
+        _expect(30, 0, 0); // back to Low: no event, the low tier was already passed
+        assertEq(_signalled(), 1);
+        _expect(40, 0, 0);
+        _expect(5, 1, 2); // Critical again
+    }
+
+    function test_reserve_atAThresholdIsNotBelowIt() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        _expect(50, 0, 0);
+        _expect(49, 1, 1);
+        _expect(20, 0, 0);
+        _expect(19, 1, 2);
+        _expect(20, 0, 0);
+        assertEq(_signalled(), 1, "at the critical threshold is Low");
+        _expect(50, 0, 0);
+        assertEq(_signalled(), 0, "at the low threshold is Ok");
+    }
+
+    function test_reserve_eitherTierAlone() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 0);
+        _expect(0, 1, 1); // no critical tier
+        _thresholds(0, 0);
+        _expect(0, 0, 0);
+        vm.deal(address(w), 100);
+        _thresholds(50, 50);
+        _expect(49, 1, 2); // equal thresholds: only critical
+    }
+
+    function test_reserve_settingThresholdsReArmsAndChecksAtOnce() public {
+        vm.deal(address(w), 10);
+        (uint256 n, uint256 level) = _thresholds(50, 20);
+        assertEq(n, 1);
+        assertEq(level, 2);
+        (n,) = _thresholds(50, 20);
+        assertEq(n, 1, "a new setting is a new crossing");
+        (n,) = _thresholds(5, 1);
+        assertEq(n, 0);
+        assertEq(_signalled(), 0);
+        _thresholds(50, 20);
+        (n,) = _thresholds(0, 0);
+        assertEq(n, 0);
+        assertEq(_signalled(), 0, "off clears the stored tier");
+    }
+
+    function test_reserve_everyReactionObserves_pausedAndStaleIncluded() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        w.pause();
+        _expect(30, 1, 1);
+        vm.roll(block.number + 5);
+        _deliver(_swap(leader, kXY, address(X), 1e18), _nextTx()); // raises the paused high block
+        w.unpause();
+        vm.deal(address(w), 5);
+        // a reaction below the pause floor returns early, but has already observed
+        IReactive.LogRecord memory r;
+        r.chainId = ORIGIN;
+        r.blockNumber = 1;
+        vm.recordLogs();
+        vm.prank(SYSTEM);
+        w.react(r);
+        (uint256 n, uint256 level,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1);
+        assertEq(level, 2);
+    }
+
+    function test_reserve_theSignalNeverDisturbsDetection() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        _at(p.out_, t, p.outI, 7);
+        vm.deal(address(w), 0); // crosses on the confirming reaction, with nothing left at all
+        vm.recordLogs();
+        _at(p.in_, t, p.inI, 7);
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        (uint256 n,,,) = _reserveEvents(all);
+        assertEq(n, 1);
+        assertEq(_count(_mine(all), SWAP_DETECTED_SIG), 1);
+        assertEq(sys.cbCount(), 1);
+    }
+
+    function test_reserve_aWithdrawalSignalsAndSeesAnUnobservedTopUp() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        vm.recordLogs();
+        w.withdrawReserve(60);
+        (uint256 n, uint256 level,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1);
+        assertEq(level, 1);
+        vm.deal(address(w), 100); // topped up, no reaction in between
+        vm.recordLogs();
+        w.withdrawReserve(60);
+        (n,,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "re-armed before the transfer, then signalled again");
+    }
+
+    function test_reserve_aPlainTransferOf2300GasStillFundsTheWatcher() public {
+        vm.deal(address(w), 0);
+        _thresholds(50, 20);
+        vm.deal(address(this), 100);
+        payable(address(w)).transfer(100);
+        assertEq(address(w).balance, 100);
+        assertEq(_signalled(), 2, "seen at the next observation, not by receive");
+        _expect(100, 0, 0);
+        assertEq(_signalled(), 0);
+    }
+
+    // ------------------------------------------------------------------ watcher pass: coverDebt
+
+    function test_coverDebt_anyoneCanClearItAndExactlyTheDebtGoesToTheSystem() public {
+        vm.deal(address(w), 1 ether);
+        sys.setDebt(address(w), 3e17);
+        uint256 sysBefore = SYSTEM.balance;
+        vm.prank(other);
+        w.coverDebt();
+        assertEq(sys.debt(address(w)), 0);
+        assertEq(address(w).balance, 7e17);
+        assertEq(SYSTEM.balance - sysBefore, 3e17);
+        assertEq(other.balance, 0);
+    }
+
+    function test_coverDebt_aStrangerCanFundAndClearInOneCall_theExcessStaysForTheOwner() public {
+        vm.deal(address(w), 0);
+        sys.setDebt(address(w), 5);
+        vm.deal(other, 100);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.InsufficientFunds.selector, 5, 4));
+        vm.prank(other);
+        w.coverDebt{value: 4}();
+        assertEq(other.balance, 100, "a call that cannot cover the debt reverts whole");
+        vm.prank(other);
+        w.coverDebt{value: 8}();
+        assertEq(sys.debt(address(w)), 0);
+        assertEq(address(w).balance, 3);
+        w.withdrawReserve(3);
+    }
+
+    function test_coverDebt_shortBalanceReverts_thenAPlainTransferUnsticksIt() public {
+        vm.deal(address(w), 1);
+        sys.setDebt(address(w), 2);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.InsufficientFunds.selector, 2, 1));
+        w.coverDebt();
+        vm.deal(address(w), 2);
+        vm.prank(other);
+        w.coverDebt();
+        assertEq(sys.debt(address(w)), 0);
+    }
+
+    function test_coverDebt_withNoDebtMovesNothing_andWorksPausedOrRetired() public {
+        vm.deal(address(w), 1 ether);
+        uint256 sysBefore = SYSTEM.balance;
+        w.pause();
+        vm.prank(other);
+        w.coverDebt();
+        w.retire();
+        vm.prank(other);
+        w.coverDebt();
+        assertEq(address(w).balance, 1 ether);
+        assertEq(SYSTEM.balance, sysBefore);
+        sys.setDebt(address(w), 4);
+        vm.prank(other);
+        w.coverDebt();
+        assertEq(sys.debt(address(w)), 0, "a retired watcher can still settle");
+    }
+
+    function test_coverDebt_observesTheTopUpItCarriesAndSignalsWhatItSpends() public {
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        sys.setDebt(address(w), 90);
+        vm.recordLogs();
+        w.coverDebt();
+        (uint256 n, uint256 level,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1);
+        assertEq(level, 2);
+        sys.setDebt(address(w), 90);
+        vm.deal(address(this), 100);
+        vm.recordLogs();
+        w.coverDebt{value: 90}(); // 100 in the watcher during the call, 10 after it
+        (n,,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "the carried top-up re-armed the signal");
+    }
+
+    // ------------------------------------------------------------------ watcher pass: gas
+
+    function _coldReact(Vm.Log memory l, uint256 t, uint256 i) internal returns (uint256 used) {
+        IReactive.LogRecord memory r = _record(l, ORIGIN, t, i);
+        r.blockHash = 7;
+        vm.cool(address(w));
+        vm.cool(SYSTEM);
+        vm.prank(SYSTEM);
+        uint256 g = gasleft();
+        w.react(r);
+        used = g - gasleft();
+    }
+
+    /// @dev Both legs of one swap, cold, with the signal off, on and quiet, or crossing on the given leg.
+    function _coldPair(uint256 crossOn) internal returns (uint256 first, uint256 completing) {
+        Parts memory p = _parts(_swap(leader, kXY, address(X), 1e18));
+        uint256 t = _nextTx();
+        if (crossOn == 1) vm.deal(address(w), 1);
+        first = _coldReact(p.out_, t, p.outI);
+        if (crossOn == 2) vm.deal(address(w), 1);
+        completing = _coldReact(p.in_, t, p.inI);
+    }
+
+    function test_gas_reactWithTheReserveSignal() public {
+        uint256 snap = vm.snapshotState();
+        (uint256 offFirst, uint256 offLast) = _coldPair(0);
+        vm.revertToState(snap);
+        vm.deal(address(w), 100);
+        _thresholds(50, 20);
+        snap = vm.snapshotState();
+        (uint256 onFirst, uint256 onLast) = _coldPair(0);
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        (uint256 crossFirst,) = _coldPair(1);
+        vm.revertToState(snap);
+        (, uint256 crossLast) = _coldPair(2);
+        console2.log("react cold, first leg: off / on / crossing", offFirst, onFirst, crossFirst);
+        console2.log("react cold, completing leg: off / on / crossing", offLast, onLast, crossLast);
+        assertLt(crossFirst, offFirst + 15_000);
+        assertLt(crossLast, offLast + 15_000);
+        assertLt(crossLast, 900_000);
     }
 }

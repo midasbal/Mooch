@@ -56,11 +56,17 @@ contract MockSystem is ISystemContract {
         _cbs.push(Cb(c.chainId, c.recipient, c.gasLimit, c.payload));
     }
 
-    function debt(address) external pure returns (uint256) {
-        return 0;
+    /// @dev Zero unless a test sets it. A payment from the indebted contract reduces it, as the system's does.
+    mapping(address => uint256) public debt;
+
+    function setDebt(address who, uint256 amount) external {
+        debt[who] = amount;
     }
 
-    receive() external payable {}
+    receive() external payable {
+        uint256 d = debt[msg.sender];
+        if (d != 0) debt[msg.sender] = msg.value >= d ? 0 : d - msg.value;
+    }
 
     function subCount() external view returns (uint256) {
         return _subs.length;

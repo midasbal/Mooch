@@ -113,6 +113,7 @@ contract MoochForkTest is Test, MoochDeploy {
         c.tokens[1] = tokenT;
         c.callbackGas = 650_000;
         c.reserve = 1 ether;
+        c.owner = address(this);
     }
 
     function test_F1_watcherConstructorSubscribesAgainstTheRealSystemContract() public {
@@ -324,6 +325,89 @@ contract MoochForkTest is Test, MoochDeploy {
         gasUsed = g - gasleft();
     }
 
+    /// @dev The slot of the real system contract in which `debt(who)` lives, found by writing to each slot the call reads.
+    function _debtSlot(address who) internal returns (bytes32 slot) {
+        vm.record();
+        ISystemContract(payable(SYSTEM_ADDR)).debt(who);
+        (bytes32[] memory reads,) = vm.accesses(SYSTEM_ADDR);
+        for (uint256 i = 0; i < reads.length; i++) {
+            bytes32 before_ = vm.load(SYSTEM_ADDR, reads[i]);
+            vm.store(SYSTEM_ADDR, reads[i], bytes32(uint256(424242)));
+            (bool ok, bytes memory ret) = SYSTEM_ADDR.staticcall(abi.encodeWithSignature("debt(address)", who));
+            vm.store(SYSTEM_ADDR, reads[i], before_);
+            if (ok && ret.length >= 32 && abi.decode(ret, (uint256)) == 424242) return reads[i];
+        }
+        revert("debt slot not found");
+    }
+
+    /// @dev `coverDebt` against the REAL system contract's code. The debt itself is planted in its storage: how the
+    ///      network creates one, and whether it resumes deliveries afterwards, cannot be exercised on a fork.
+    function test_F5_coverDebtSettlesADebtOnTheRealSystemContract() public {
+        vm.selectFork(lasnaFork);
+        vm.deal(address(this), 10 ether);
+        MoochWatcher w = _deployWatcher(_watcherConfig(BASE_ID, BASE_PM, leader, BASE_WETH, tok));
+        ISystemContract system = ISystemContract(payable(SYSTEM_ADDR));
+        assertEq(system.debt(address(w)), 0);
+        w.coverDebt(); // nothing owed: reads the real system contract and moves nothing
+        assertEq(address(w).balance, 1 ether);
+
+        bytes32 slot = _debtSlot(address(w));
+        vm.store(SYSTEM_ADDR, slot, bytes32(uint256(0.01 ether)));
+        assertEq(system.debt(address(w)), 0.01 ether, "the contract reports the planted debt");
+        uint256 systemBefore = SYSTEM_ADDR.balance;
+        vm.prank(makeAddr("anyone"));
+        w.coverDebt();
+        assertEq(system.debt(address(w)), 0, "the real receive() credits the payment to the watcher's debt");
+        assertEq(address(w).balance, 0.99 ether, "exactly the debt left the watcher");
+        assertEq(SYSTEM_ADDR.balance - systemBefore, 0.01 ether);
+    }
+
+    /// @dev One reaction on the real system contract with cold storage.
+    function _coldRealReact(IReactive.LogRecord memory r) internal returns (uint256 used) {
+        vm.cool(address(watcher));
+        vm.cool(SYSTEM_ADDR);
+        vm.prank(SYSTEM_ADDR);
+        uint256 g = gasleft();
+        watcher.react(r);
+        used = g - gasleft();
+    }
+
+    function _coldRealPair(IReactive.LogRecord[] memory recs, uint256 crossOn)
+        internal
+        returns (uint256 first, uint256 completing)
+    {
+        if (crossOn == 1) vm.deal(address(watcher), 1);
+        first = _coldRealReact(recs[0]);
+        if (crossOn == 2) vm.deal(address(watcher), 1);
+        completing = _coldRealReact(recs[1]);
+    }
+
+    /// @dev The reserve signal's cost on the real system contract: both legs, off, on and quiet, and crossing.
+    function test_F6_reactGasWithTheReserveSignalOnTheRealSystemContract() public {
+        _deployAll();
+        Vm.Log[] memory logs = _leaderSwapOnBase(router, true, 0.005 ether);
+        IReactive.LogRecord[] memory recs = _toRecords(logs, uint256(keccak256("gas tx")), BASE_ID, BASE_PM);
+        assertEq(recs.length, 2, "the two legs");
+        vm.selectFork(lasnaFork);
+        uint256 snap = vm.snapshotState();
+        (uint256 offFirst, uint256 offLast) = _coldRealPair(recs, 0);
+        vm.revertToState(snap);
+        watcher.setReserveThresholds(0.5 ether, 0.25 ether); // the watcher holds 1 ether
+        snap = vm.snapshotState();
+        (uint256 onFirst, uint256 onLast) = _coldRealPair(recs, 0);
+        vm.revertToState(snap);
+        snap = vm.snapshotState();
+        (uint256 crossFirst,) = _coldRealPair(recs, 1);
+        assertEq(uint256(watcher.reserveSignalled()), 2);
+        vm.revertToState(snap);
+        (, uint256 crossLast) = _coldRealPair(recs, 2);
+        assertEq(uint256(watcher.reserveSignalled()), 2);
+        console2.log("real react cold, first leg: off / on / crossing", offFirst, onFirst, crossFirst);
+        console2.log("real react cold, completing leg: off / on / crossing", offLast, onLast, crossLast);
+        assertLt(crossFirst, 900_000);
+        assertLt(crossLast, 900_000);
+    }
+
     function test_F2_wholePipelineOnRealContracts() public {
         _deployAll();
         // the real callback proxy answers `debt`, which `health` and `coverDebt` depend on
@@ -353,11 +437,7 @@ contract MoochForkTest is Test, MoochDeploy {
         assertEq(d.sold, BASE_WETH);
         assertEq(d.bought, tok);
         assertEq(d.aSold, 0.005 ether, "the leader's real WETH amount");
-        assertEq(
-            d.aBought,
-            leaderGot,
-            "equals what the leader really received, from the leader's real IN leg"
-        );
+        assertEq(d.aBought, leaderGot, "equals what the leader really received, from the leader's real IN leg");
         assertEq(d.prov, PROVENANCE_LEGS);
 
         // ---- Base: the vault mirrors on the real PoolManager
