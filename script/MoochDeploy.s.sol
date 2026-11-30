@@ -65,6 +65,97 @@ abstract contract MoochDeploy is Script {
         bool enable;
     }
 
+    // ------------------------------------------------------------------ the pool the deployment accepts
+
+    /// @dev A swap pays gas for every initialized tick it crosses, and the vault does not bound how many that is (see the
+    ///      vault's "Partial exits" notes). The deployment is contained by its pool instead: with this tick spacing, and own
+    ///      liquidity this many times the largest holding, one sale walks less than one spacing and meets at most one
+    ///      initialized tick, whatever others add. The vault does not enforce any of this: these are checks at deploy and
+    ///      `check()` time, on the state of that moment.
+    int24 public constant REQUIRED_TICK_SPACING = 1_000;
+    uint256 public constant REQUIRED_DEPTH_MULTIPLE = 40;
+    /// @dev How far below the spot the depth must hold: a little over 10 percent of price (1,054 ticks).
+    int24 internal constant DEPTH_REACH_TICKS = 1_060;
+
+    /// @dev What the check needs of a pool: spot, active liquidity, and `liquidityNet` at the two spacing boundaries ahead
+    ///      of the spot in the direction an exit moves the price, nearest first (zero where nothing is initialized).
+    struct PoolShape {
+        uint160 sqrtP;
+        int24 tick;
+        uint128 liquidity;
+        int128 netNear;
+        int128 netFar;
+    }
+
+    /// @dev Selling currency0 lowers the tick, selling currency1 raises it. A boundary at the current tick is ahead of a
+    ///      falling price (it is crossed on the way down) and behind a rising one.
+    function _boundariesAhead(int24 tick, int24 spacing, bool tokenIsCurrency0)
+        internal
+        pure
+        returns (int24 near, int24 far)
+    {
+        int24 floor_ = tick / spacing;
+        if (tick < 0 && tick % spacing != 0) floor_--;
+        floor_ *= spacing;
+        if (tokenIsCurrency0) return (floor_, floor_ - spacing);
+        return (floor_ + spacing, floor_ + 2 * spacing);
+    }
+
+    /// @dev The PoolManager storage slot whose high half is a tick's `liquidityNet`.
+    function _tickSlot(bytes32 poolId, int24 tick) internal pure returns (bytes32) {
+        bytes32 state = keccak256(abi.encodePacked(poolId, bytes32(uint256(6))));
+        return keccak256(abi.encodePacked(int256(tick), bytes32(uint256(state) + 4)));
+    }
+
+    /// @dev How many ticks the vault's exit price limit lies from the spot: the walk of a sale too big for the pool.
+    ///      Zero when the exit tolerance does not clear the pool fee, so that no exit could ever fill.
+    function _floorWalkTicks(uint24 fee, uint16 exitSlippageBps) internal pure returns (uint256) {
+        uint256 floorRatio = uint256(10_000 - exitSlippageBps) * 1e14;
+        uint256 k = FullMath.mulDivRoundingUp(floorRatio + 1e14, 1_000_000, 1_000_000 - fee);
+        if (k >= 1e18) return 0;
+        int24 t = TickMath.getTickAtSqrtPrice(uint160(FullMath.mulDiv(1 << 96, k, 1e18)));
+        return uint256(int256(-t));
+    }
+
+    /// @dev Why this pool and these limits are refused, or the empty string.
+    function _containmentRefusal(
+        PoolShape memory s,
+        uint24 fee,
+        int24 tickSpacing,
+        bool tokenIsCurrency0,
+        MoochVault.Limits memory l
+    ) internal pure returns (string memory) {
+        if (tickSpacing != REQUIRED_TICK_SPACING) return "the pool's tick spacing must be 1000";
+        uint256 holding = l.maxOpenExposure;
+        if (holding == 0) return "maxOpenExposure must be set: the pool depth is judged against it";
+        if (l.perTokenCap != 0 && l.perTokenCap < holding) holding = l.perTokenCap;
+        uint256 walk = _floorWalkTicks(fee, l.exitSlippageBps);
+        if (walk == 0) return "the exit slippage does not clear the pool fee: no exit could fill";
+        // the walk ends a rounding tick short of or past this, hence the margin of one
+        if (walk + 1 >= uint256(int256(tickSpacing))) {
+            return "the exit slippage lets one sale walk a whole tick spacing";
+        }
+        // the liquidity that makes the BASE side of the virtual reserve the required multiple of the holding
+        uint256 need = holding * REQUIRED_DEPTH_MULTIPLE;
+        uint256 required = tokenIsCurrency0
+            ? FullMath.mulDivRoundingUp(need, 1 << 96, s.sqrtP) // base is currency1: reserve is L * sqrtP
+            : FullMath.mulDivRoundingUp(need, s.sqrtP, 1 << 96); // base is currency0: reserve is L / sqrtP
+        if (s.liquidity < required) return "the pool is shallower than 40 times the holding cap at the spot";
+        (int24 near, int24 far) = _boundariesAhead(s.tick, tickSpacing, tokenIsCurrency0);
+        int256 active = int256(uint256(s.liquidity));
+        for (uint256 i = 0; i < 2; i++) {
+            int256 distance = int256(s.tick) - int256(i == 0 ? near : far);
+            if (distance < 0) distance = -distance;
+            if (distance > DEPTH_REACH_TICKS) break;
+            int256 net = i == 0 ? s.netNear : s.netFar;
+            active = tokenIsCurrency0 ? active - net : active + net;
+            if (active < int256(required)) {
+                return "the pool thins below 40 times the holding cap within 10 percent below the spot";
+            }
+        }
+        return "";
+    }
+
     /// @dev Conservative testnet limits (18-decimal WETH): buys up to 0.01, exposure 0.05, 0.05 per hour, 3% buy and 5% exit
     ///      tolerance, breaker after 3 hard failures, drawdown stop at 0.01 of realized loss.
     function defaultLimits() public pure returns (MoochVault.Limits memory l) {
@@ -169,7 +260,11 @@ contract PriceAligner is IUnlockCallback {
 ///      verification read goes through `cast rpc` over `--ffi`, against the RPC named in the environment
 ///      (`LASNA_RPC`, `BASE_SEPOLIA_RPC`, `UNICHAIN_SEPOLIA_RPC`). Reads only; nothing is sent by `check()`.
 ///
-///      Safety properties, each tested on local forks (see REPORT-build13.md):
+///      The vault step and `check()` also refuse a local pool outside the containment rules above (tick spacing 1000, depth
+///      40 times the holding cap, down to 10 percent below the spot).
+///
+///      Safety properties, each tested on local forks (see REPORT-build13.md; the containment refusal was added later and
+///      is tested as a pure function, not through a live run):
 ///      - every step asserts the chain it runs on;
 ///      - deploy steps refuse if their address is already recorded, so a step cannot silently deploy twice;
 ///      - `bind()` runs the whole cross-chain verification itself and sends nothing unless it passes;
@@ -353,6 +448,28 @@ contract Live is MoochDeploy {
         liq = uint128(abi.decode(b, (uint256)));
     }
 
+    /// @dev Reverts unless the local pool, as it is now, is one the deployment accepts (`_containmentRefusal`).
+    function _requireContained(Env memory e) internal {
+        PoolKey memory k = _key(e.localBase, e.localToken, e.localFee, e.localTs);
+        bool tokenIs0 = e.localToken < e.localBase;
+        PoolShape memory s;
+        (s.sqrtP, s.tick, s.liquidity) = _pool("BASE_SEPOLIA_RPC", e.localPm, k);
+        require(s.sqrtP != 0, "NO-GO: the local pool is not initialized (fee or spacing wrong, or it does not exist)");
+        if (e.localTs == REQUIRED_TICK_SPACING) {
+            (int24 near, int24 far) = _boundariesAhead(s.tick, e.localTs, tokenIs0);
+            s.netNear = _netAt("BASE_SEPOLIA_RPC", e.localPm, PoolId.unwrap(k.toId()), near);
+            s.netFar = _netAt("BASE_SEPOLIA_RPC", e.localPm, PoolId.unwrap(k.toId()), far);
+        }
+        string memory why = _containmentRefusal(s, e.localFee, e.localTs, tokenIs0, defaultLimits());
+        require(bytes(why).length == 0, string.concat("REFUSED: ", why));
+    }
+
+    function _netAt(string memory rpcVar, address pm, bytes32 poolId, int24 tick) internal returns (int128) {
+        bytes memory w = _call(rpcVar, pm, abi.encodeWithSignature("extsload(bytes32)", _tickSlot(poolId, tick)));
+        require(w.length >= 32, "NO-GO: the PoolManager's tick state is not readable");
+        return int128(int256(abi.decode(w, (uint256)) >> 128));
+    }
+
     // ------------------------------------------------------------------ the three chain checks
 
     /// @dev Reactive chain. Returns whether the watcher is already bound to VAULT; reverts if it is bound elsewhere.
@@ -471,6 +588,7 @@ contract Live is MoochDeploy {
         (uint160 sqrtP,, uint128 liq) = _pool(R, e.localPm, _key(e.localBase, e.localToken, e.localFee, e.localTs));
         require(sqrtP != 0, "NO-GO: the local pool is not initialized (fee or spacing wrong, or it does not exist)");
         require(liq > 0, "NO-GO: the local pool has no liquidity");
+        _requireContained(e); // `_checkLimits` above made the vault's limits equal `defaultLimits()`
     }
 
     function _checkLimits(Env memory e, string memory R) internal {
@@ -651,6 +769,7 @@ contract Live is MoochDeploy {
         require(
             sqrtP != 0, "REFUSED: the local pool is not initialized, so the token configuration would fail half way"
         );
+        _requireContained(e); // before anything is deployed
         VaultConfig memory c;
         c.owner = e.deployer;
         c.callbackProxy = e.proxy;

@@ -65,8 +65,8 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        token is configured), so the leader's raw ratio carries over unchanged.
 ///        EXITS are priced against this pool. Immediately before the swap the vault reads the pool's current price (slot0 of
 ///        the v4 PoolManager) and requires what is SOLD to average at least that mid price less the wider
-///        `exitSlippageBps`, with no leader floor by default, so a cross-chain price gap does not block an unwind. As much
-///        of the exit as fits above that floor is sold (see "Partial exits"); the rest stays. The reference is read in the
+///        `exitSlippageBps`, with no leader floor by default, so a cross-chain price gap does not block an unwind. An exit
+///        can fill in part, and can fail to run at all for lack of gas (see "Partial exits"). The reference is read in the
 ///        same callback as the swap, so the floor bounds an exit only against the spot it saw: it does not defend against a
 ///        front-run or a pool left manipulated by an earlier block, and with the exit band on, such a pre-moved spot can
 ///        cost up to about the band plus the tolerance against the leader's price. There is no TWAP and no oracle.
@@ -97,29 +97,40 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      that tolerance. With it set an exit must clear BOTH floors, so an exit sandwiched into a price far below what the
 ///      leader got sells nothing (`GuardTripped`) instead of dumping, and only what fits above both is ever sold. The
 ///      trade-off is explicit: ON, a cautious owner on a thin pool gives up some completion (a real cross-chain price gap
-///      wider than the tolerance now holds the unwind back until a later leader sale) for sandwich protection; OFF, an exit
-///      sells whatever fits within `exitSlippageBps` of this pool's own spot.
+///      wider than the tolerance now holds the unwind back until a later leader sale) for sandwich protection; OFF, the
+///      only price floor on an exit is `exitSlippageBps` under this pool's own spot.
 ///
 /// @dev Partial exits
-///      An exit is never all-or-nothing. The swap carries a price limit derived from the floor (`_exitLimits`), so the fill
-///      stops at the boundary; only the input actually consumed leaves the vault, and only that is accounted. With
+///      On PRICE an exit is not all-or-nothing. The swap carries a price limit derived from the floor (`_exitLimits`), so
+///      the fill stops at the boundary; only the input actually consumed leaves the vault, and only that is accounted. With
 ///      constant liquidity, one sale takes up to the amount whose average price meets the floor: at 5 percent and a 0.3
 ///      percent pool fee, about 4.9 percent of the pool's active reserve of the token. With liquidity so uneven that this
-///      fill would average under the floor, the vault retries once at the stricter limit where every unit clears it, which
-///      sells less. Either way, what is sold averages at or above the floor.
-///      What an exit asked for and did not sell is kept in `exitBacklog` and asked for again, on top of its own share, by
-///      the next leader sale of the token into that base. That covers a partial fill, a fill of nothing (`GuardTripped`) and
-///      a failed swap (`SwapFailed`, `CapacityExceeded`). It does NOT cover an exit the vault refused to try (frozen,
-///      unsupported, out of the exit band, a token-for-token sale): those are not carried, and a later leader buy dilutes
-///      them. The backlog is retried only when the leader sells again; nothing else triggers it.
-///      `ExitResidual` is emitted whenever a leader sale leaves the tracked position at zero while the vault still holds the
-///      token: the leader is out and the vault is not. `withdraw` recovers it at any time, and takes it from the backlog
-///      first.
-///      LIMIT, stated plainly: the floor is relative to the spot at each delivery. If nobody arbitrages the pool back
-///      between leader sales, successive partial exits start from successively lower prices and can walk the pool well
-///      past one tolerance. The exit band is what stops that walk (near its own width from the leader's price); with the
-///      band off, nothing does.
-
+///      fill would average under the floor, the vault retries once at the stricter limit where every unit clears it. What
+///      is sold averages at or above the floor. The amount sold is NOT monotone in the amount asked: when a larger request
+///      trips the fallback it can sell about half of what a smaller request would have sold. Liquidity that others ADD
+///      cannot do this to a request that fits the pool's other liquidity on its own.
+///      What an exit asked for and did not sell for a price reason (a partial fill, or `GuardTripped`) or a failed swap
+///      (`SwapFailed`) is kept in `exitBacklog` and asked for again, on top of its own share, by the next leader sale of
+///      the token INTO THE SAME BASE; a sale into another base does not retry it. After `CapacityExceeded` nothing is
+///      carried, including what earlier exits owed, and a later sale asks for its plain share of the whole holding. Nor is
+///      anything added for an exit the vault refused to try (frozen, unsupported, out of the exit band, a token-for-token
+///      sale). What is not carried a later leader buy dilutes. The backlog is retried only when the leader sells again.
+///      `ExitResidual` is emitted when a leader sale leaves the tracked position at zero while the vault still holds the
+///      token (not after `removeToken`, which ends the report). `withdraw` recovers the holding at any time, and takes it
+///      from the backlog first.
+///      LIMIT, gas: a swap pays for every initialized tick its walk crosses, and this vault does not bound how many that
+///      is. In an ORDINARY pool, liquidity boundaries along the path (a few dust positions from anyone, or ordinary LPs)
+///      can make a large exit run out of the callback's gas: it reports `CapacityExceeded` and sells nothing. While the
+///      tracked position is above zero, a later, smaller leader sale can still sell its share if its walk is short enough.
+///      Once the position is zero every later sale asks for the whole holding, so it can stay unsold until the owner
+///      `withdraw`s it. The containment is the pool, not the code: if one sale's walk is shorter than the tick spacing it
+///      crosses at most one initialized tick. The walk is at most the distance to the price limit (about 964 ticks at 5
+///      percent and a 0.3 percent fee), and at most about 20,000 ticks times the share of the pool's active token reserve
+///      being sold. A walk limit in code (a bound on the initialized ticks crossed) is not implemented.
+///      LIMIT, price: the floor is relative to the spot at each delivery. If nobody arbitrages the pool back between
+///      leader sales, successive partial exits start from successively lower prices and can walk the pool well past one
+///      tolerance. The exit band is what stops that walk (near its own width from the leader's price); with the band off,
+///      nothing does.
 ///
 /// @dev Reference bands (legs-only detection: R7 for buys, the exit band for exits)
 ///      The watcher no longer corroborates a swap against the pool's own Swap log: it reports the leader's net exchange of
@@ -146,20 +157,24 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      vault happened to be unable to buy. So: out of band, `RatioOutOfBand` and the position is untouched, whatever else
 ///      would also have skipped the buy; in band, the position rises and the gates then decide whether to buy. A fill that
 ///      cannot be judged is not tracked either: a token with no configured pool against that base (reported by the gates,
-///      normally `UnsupportedToken`), an unreadable pool price (`SwapFailed`), a pool with no active liquidity, whose price
-///      anyone can move without trading a token (`MarketUnfillable`), or an unrepresentable quote (`MarketUnfillable`).
+///      normally `UnsupportedToken`), an unreadable pool price (`SwapFailed`), a pool too thin to judge by
+///      (`MarketUnfillable`: the base side of its active virtual reserve is below `perTradeCap`), or an unrepresentable
+///      quote (`MarketUnfillable`). The thin-pool rule is a threshold, not a guarantee: virtual reserve counts liquidity
+///      concentrated in a narrow range, which meets it with a small fraction of that amount in real capital. It stops an
+///      empty or dust-only pool from judging a fill; it does not stop someone who sets out to pass it. Because it reads
+///      `perTradeCap`, a very large cap (as a way to switch the cap off) leaves every banded buy untracked and skipped.
 ///      With the band off, or for the exempt provenance, every fill with a configured pool is tracked. Under-counting is
 ///      the price: a later sale is sized as a larger fraction of the vault's holding than the leader's true fraction. That
-///      errs towards selling, and since exits fill partially, asking for more never sells less from the same pool state; it
-///      does mean the follower can leave much earlier than the leader. The verdict uses the spot at delivery, which whoever
+///      asks to sell more, which is not always the safer direction: a larger request can sell less (see "Partial exits"),
+///      and the follower can leave much earlier than the leader. The verdict uses the spot at delivery, which whoever
 ///      can move this pool can move, cheaply if the pool is thin; moving it can drop a real buy from tracking, and
 ///      admitting a phantom needs the spot pushed to the phantom's price.
 ///      An EXIT lowers the position whether or not the vault trades: pool or no pool, and even if the exit band then
 ///      refuses it. For a real sale that is simply true. For a PHANTOM the band rejects, the leader sold nothing, and
 ///      lowering the position is the chosen cost: at zero, the next leader sale of that token, however small, asks for the
 ///      whole holding. The other choice, not lowering it, would over-count every real exit the band blocks.
-///      The completion guarantee, stated plainly. An exit is not guaranteed to complete. It sells what fits above the floor
-///      and carries the rest to the leader's later sales; if the leader never sells again, the rest stays until the owner
+///      The completion guarantee, stated plainly. An exit is not guaranteed to complete, or to sell anything (see "Partial
+///      exits": price, gas). What is not sold waits for a later leader sale; if none comes, it stays until the owner
 ///      `withdraw`s it. With the exit band on, a legs-detected exit whose implied price is far from this pool's spot is
 ///      refused altogether. An owner with a thin local pool, which an attacker can move cheaply, should widen the exit band
 ///      or turn it off, weighing that the band is also what limits the walk described under "Partial exits".
@@ -175,7 +190,8 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      skipped. A leader sale into a base of fraction f = min(amountSold / positionBefore, 1) asks the vault to sell its
 ///      backlog (see "Partial exits") plus f of the REST of its own inventory, the part that matches the leader's tracked
 ///      position, so a follower whose buys were capped or skipped still exits in proportion, and one whose exit filled in
-///      part catches up. With no tracked position there is no fraction to compute and the vault asks to sell everything.
+///      part catches up on later sales into that base (unless a capacity failure dropped the backlog). With no tracked
+///      position there is no fraction to compute and the vault asks to sell everything.
 ///      The record can still over-count: a phantom priced inside the band, leader sales the watcher cannot see (other
 ///      venues, native currency, transfers), and leader sales that are never delivered or are lost: while the watcher is
 ///      paused, while either contract is in debt, a callback that reverts, a token the watcher stopped following, or a sale
@@ -223,8 +239,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @dev The reserve for an exit's SECOND attempt (the strict limit). It has to be smaller, or the retry cannot run
     ///      inside the callback budget after the first attempt has been paid for. The work after an exit swap was measured
     ///      at about 79k with two bases (first ever sale, first backlog write, residual report) and 120k with eight; each
-    ///      base adds about 7k through the residual report. An owner with more than eight bases should re-measure.
+    ///      base adds about 7k through the residual report. `MAX_BASES` keeps that within this reserve.
     uint256 internal constant RETRY_GAS_RESERVE = 130_000;
+    /// @dev The most base assets this vault will ever hold a configuration for, removed ones included. Every exit walks
+    ///      them all to report a residual, after the swap, out of the gas kept back: with enough of them a callback whose
+    ///      second attempt ran out of gas reverted as a whole, recording nothing.
+    uint256 internal constant MAX_BASES = 8;
     /// @dev Below this much gas for the swap itself a swap cannot be attempted usefully (the cheapest real swaps need over
     ///      100k), so the mirror reports a capacity skip instead of calling.
     uint256 internal constant MIN_SWAP_GAS = 50_000;
@@ -283,8 +303,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         BreakerTripped, // the failure-streak breaker is latched: buys are halted until `resumeBuys`
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
         DrawdownTripped, // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
-        CapacityExceeded, // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
-        MarketUnfillable, // a market condition, not a malfunction: the pool is at its price limit, has no active liquidity to judge a buy by, or quotes the unrepresentable
+        CapacityExceeded, // too little gas for the swap (a heavy token, or many initialized ticks on its path): not a malfunction
+        MarketUnfillable, // a market condition, not a malfunction: the pool is at its price limit, too thin to judge a buy by, or quotes the unrepresentable
         RatioOutOfBand, // a legs-detected fill whose implied price is outside the band around this pool's own spot
         ExitOnly // a tracked buy not followed because the owner switched on exit-only mode
     }
@@ -317,6 +337,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      ALSO ENFORCED (build 16), as defaults for every token of the base: `perTokenCap` clips a buy so the base deployed
     ///      into one token (its cost basis) never exceeds it, composing with the per-base clips (the tightest binds), and
     ///      `perTokenMaxSlippageBps`, when non-zero, replaces `maxSlippageBps` as the buy tolerance if it is tighter.
+    ///      `perTradeCap` has a second job: it is the least pool depth a banded buy is judged against (see "Classify first").
     struct Limits {
         // The four small fields share one storage slot, so reading any of them costs one load in total.
         uint16 maxSlippageBps; // buy tolerance versus the LEADER's fill price; covers cross-chain basis and drift (enforced)
@@ -377,6 +398,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     error InvalidLimits();
     error InvalidToken();
     error InvalidBase();
+    error TooManyBases();
     error UnknownBase();
     /// @notice The local token's decimals differ from the leader-side token's. The buy floor applies the leader's raw fill
     ///         ratio to local amounts, which is only correct when both chains use the same decimals, so such a pair is
@@ -431,8 +453,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @notice The vault's ETH, which pays for callbacks, was seen below the threshold. Once per dip.
     event EthLow(uint256 balance, uint256 threshold);
     /// @notice After a leader sale the leader's tracked position in this token is zero and the vault still holds `amount`
-    ///         of it against `base` (both local addresses): the leader is out and the vault is not. A later leader sale tries
-    ///         again; `withdraw` recovers it at any time.
+    ///         of it against `base` (both local addresses): the leader is out and the vault is not. A later leader sale into
+    ///         that base tries again, which may never come and may fail again; `withdraw` recovers it at any time. Not
+    ///         emitted for a token removed with `removeToken`.
     event ExitResidual(bytes32 indexed leaderTx, address indexed token, address base, uint256 amount);
     /// @notice The owner discarded the tracked leader position of `token` (origin-chain address).
     event LeaderPositionReset(address indexed token, uint256 positionBefore);
@@ -471,7 +494,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     mapping(address localBase => mapping(address localToken => uint256)) public inventory;
     mapping(bytes32 leaderTx => bool) public processed;
     /// @notice Per local base and local token, the part of `inventory` that earlier exits tried to sell and could not: it is
-    ///         owed to the leader's exits and the next one sells it on top of its own share. See "Partial exits".
+    ///         owed to the leader's exits, and the next one into this base asks for it on top of its own share. Zeroed after
+    ///         a capacity failure. See "Partial exits".
     mapping(address localBase => mapping(address localToken => uint256)) public exitBacklog;
 
     /// @notice The leader's tracked position per origin-chain token, in origin-token units. See the contract notes.
@@ -732,13 +756,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
     /// @notice Recovery for an over-counted leader position (a phantom buy that passed the band, or leader sales the watcher
     ///         cannot see or that were lost), which would otherwise leave every later exit of the token undersized. It can
-    ///         only set the position to zero. From then on every leader sale asks to sell at least as much as it would have
-    ///         without the reset, and because exits fill partially, asking for more never sells less from the same pool
-    ///         state. So with the pool in the same state at each exit and the same buys, the vault never holds more than it
-    ///         would have. The exception: selling more frees room under an exposure or per-token cap (and returns base to
-    ///         spend), so a later leader buy that would have been refused can be followed. The cost: with a zero position the
-    ///         next leader sale of the token, however small, asks for all the vault holds against that base, and keeps
-    ///         asking on later sales until it is gone. It trades nothing itself.
+    ///         only set the position to zero, and trades nothing itself. From then on the next leader sale of the token,
+    ///         however small, asks for all the vault holds against that base, and so does each later one until it is gone.
+    ///         Asking for more does NOT always sell more: the vault can end up HOLDING MORE than without the reset, either
+    ///         because the larger request trips the exit's stricter fallback, or because it runs out of gas where a smaller
+    ///         sale would have fitted (see "Partial exits"). Do NOT use it while exits of the token report
+    ///         `CapacityExceeded`: use `withdraw`. While the whole holding fits one sale from the pool's own liquidity, and
+    ///         gas suffices, a smaller and a larger request both fill in full. Selling more also frees room under an
+    ///         exposure or per-token cap (and returns base to spend), so a later buy can be followed that would not have been.
     function resetLeaderPosition(address remoteToken) external onlyOwner {
         uint256 before_ = leaderPosition[remoteToken];
         leaderPosition[remoteToken] = 0;
@@ -1080,12 +1105,13 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      position in the token before this sale, the leader sold fraction f = min(amountSold / leaderPosBefore, 1) of it,
     ///      and the vault sells f of its OWN inventory (`invBefore`). The denominator is the leader's position and the
     ///      quantity scaled is the follower's holding, so buys that were capped, clipped or skipped do not distort the exit.
-    ///      Rounding is down at both steps; the final exit (f = 1) sells everything that remains, so dust cannot be stranded.
+    ///      Rounding is down at both steps; the final exit (f = 1) asks for everything that remains. What is actually sold
+    ///      depends on the price floor and on gas (see "Partial exits").
     ///
     ///      If the leader's position is zero there is no fraction to compute (the leader sold something this vault never
     ///      saw acquired, or has already sold all it was told about). The vault then exits its ENTIRE remaining inventory of
     ///      the token. This is a deliberate branch that favors reducing risk; it also lets a later leader sale retry an
-    ///      exit that an earlier guard or swap failure left unfinished. `clipped` is true when f was clamped to 1 (the
+    ///      exit that was left unfinished, though a request that large can fail again. `clipped` is true when f was clamped to 1 (the
     ///      leader sold more than its tracked position) or in the zero-position branch.
     ///
     ///      `perTradeCap` is deliberately NOT applied: the cap governs exposure (buys), and exits are never throttled.
@@ -1162,12 +1188,17 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                 floorRatio = ratioOk ? leaderRatio : type(uint128).max; // at or above the spot: nothing can fit
             }
         }
-        // From here the vault is trying to sell `amountIn`. Whatever it does not sell is owed to later exits.
-        uint256 sold = _sellWithinFloor(f, r, sqrtPrice, swapFee, floorRatio, amountIn, minOut, clipped, invBefore);
-        exitBacklog[r.localBase][r.localToken] = amountIn - sold;
+        // From here the vault is trying to sell `amountIn`. What it does not sell is owed to later exits, with one exception:
+        // after a capacity failure nothing is carried, earlier amounts included. An amount too large to sell within the
+        // callback's gas would otherwise be part of every later request, and each of those would fail the same way.
+        (uint256 sold, bool outOfGas) =
+            _sellWithinFloor(f, r, sqrtPrice, swapFee, floorRatio, amountIn, minOut, clipped, invBefore);
+        // `sold` can exceed `amountIn` only with a token that takes more from the sender than it was asked to send
+        exitBacklog[r.localBase][r.localToken] = outOfGas || sold >= amountIn ? 0 : amountIn - sold;
     }
 
-    /// @dev Sell as much of `amountIn` as fits above the floor. Returns the amount that actually left the vault.
+    /// @dev Try to sell `amountIn` above the floor, in part if need be. Returns the amount that actually left the vault, and
+    ///      whether the attempt failed for lack of gas.
     function _sellWithinFloor(
         Fill memory f,
         Route memory r,
@@ -1178,7 +1209,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 minOut,
         bool clipped,
         uint256 invBefore
-    ) private returns (uint256 sold) {
+    ) private returns (uint256 sold, bool outOfGas) {
         bool fits;
         (fits, r.priceLimit, r.strictLimit) =
             _exitLimits(sqrtPrice, r.localToken < r.localBase, floorRatio, swapFee);
@@ -1186,9 +1217,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             // the pool's fee alone, or the leader floor, or the end of the price range already puts the very first unit
             // under the floor
             _skip(f, SkipReason.GuardTripped);
-            return 0;
+            return (0, false);
         }
-        (, sold,,,) = _execute(f, r, false, amountIn, minOut, clipped, invBefore);
+        (, sold,, outOfGas,) = _execute(f, r, false, amountIn, minOut, clipped, invBefore);
     }
 
     /// @dev The two price limits of an exit. Let `k` be the marginal price the pool may reach, as a share of spot, so that
@@ -1349,8 +1380,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ) private returns (bool ok, uint256 spent, bool guardTripped, bool capacitySkip, bool marketSkip) {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
         // Gas capping. The swap gets everything except `SWAP_GAS_RESERVE`, which stays with this function so that, whatever
-        // the swap does (including running out of gas), the bookkeeping and the event below always complete and nothing is
-        // left half written. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
+        // the swap does (including running out of gas), the bookkeeping and the event below complete and nothing is left
+        // half written. For an exit's second attempt, with its smaller reserve, that was measured with up to `MAX_BASES`. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
         // would exceed it, so `cap` is always the gas the swap really receives, and the reserve always exceeds the 1/64
         // that would otherwise bind unless the caller supplied more than 12.8M gas (then 1/64 itself exceeds the reserve).
         uint256 cap = _gasReserve(isBuy, r); // first what to keep back, then what the swap gets
@@ -1503,8 +1534,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      A BUY raises the position only if (1) a pool is configured for this token against this base, so that the fill can
     ///      be judged, and (2) the fill is in band against that pool's spot (or the band does not apply or is off). With no
     ///      configured pool nothing is tracked and the gates report the skip. With a pool, a fill that is out of band, or that
-    ///      cannot be judged because the pool's price is unreadable or the quote is unrepresentable, is reported here and the
-    ///      call ends: returns false.
+    ///      cannot be judged because the pool's price is unreadable, the pool is too thin or the quote is unrepresentable,
+    ///      is reported here and the call ends: returns false.
     function _classifyAndRecord(Fill memory f, address leader) private returns (bool proceed) {
         if (leader != LEADER || f.amountSold == 0 || f.amountBought == 0) return true;
         bool soldIsBase = bases[f.tokenSold].active;
@@ -1536,9 +1567,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                     _skip(f, SkipReason.SwapFailed);
                     return false;
                 }
-                // With no liquidity at the current price, anyone can move that price without trading a single token, so
-                // it can judge nothing.
-                if (POOL_MANAGER.getLiquidity(id) == 0) {
+                // A price with little liquidity behind it is cheap to move, so it can judge nothing: require the base side
+                // of the pool's active virtual reserve to be at least one trade at the per-trade cap. With no active
+                // liquidity that reserve is zero. This is a threshold, not a guarantee (see "Classify first").
+                uint256 depth = POOL_MANAGER.getLiquidity(id);
+                depth = localBase < t.local ? (depth << 96) / sqrtPrice : FullMath.mulDiv(depth, sqrtPrice, 1 << 96);
+                if (depth < limits[f.tokenSold].perTradeCap) {
                     _skip(f, SkipReason.MarketUnfillable);
                     return false;
                 }
@@ -1604,6 +1638,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         if (existing.local != address(0) && existing.local != local) revert InvalidBase(); // a remote keeps its local
         if (existing.local == address(0)) {
             if (_isLocalBase[local]) revert InvalidBase(); // each local base maps from one remote
+            if (_baseRemotes.length == MAX_BASES) revert TooManyBases();
             _baseRemotes.push(remote);
             _isLocalBase[local] = true;
             refBandBps[remote] = REF_BAND_DEFAULT_BPS;

@@ -190,6 +190,8 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     uint256 public nNoPoolBuys;
     uint256 public nEdge;
     uint256 public nUnjudgeable;
+    uint256 public nCapacityExits;
+    uint256 public nCarryDropped;
     uint256 public nCoverDebtPaid;
     uint256 public nCoverDebtShort;
     uint256 public nEthLowEvents;
@@ -414,7 +416,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         uint256 band = p.provenance == PROVENANCE_DIRECT ? 0 : e.vault.refBandBps(p.sold);
         if (band == 0) return Verdict.InBand;
         uint256 pool = _poolIndex(_local(p.sold), _local(p.bought));
-        if (StateLibrary.getLiquidity(e.pm, e.pools[pool].toId()) == 0) return Verdict.Unjudgeable;
+        if (_thinnerThanOneTrade(p.sold, _local(p.sold), _local(p.bought), pool)) return Verdict.Unjudgeable;
         try this.fairFill(_local(p.sold), _local(p.bought), p.amountSold, 10_000) returns (uint256 q) {
             if (q > type(uint240).max) return Verdict.Edge;
             // one basis point plus two units either side of each edge is left unjudged
@@ -428,6 +430,20 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         } catch {
             return Verdict.Unjudgeable;
         }
+    }
+
+    /// @dev The thin-pool rule: the base token's side of the pool's active virtual reserve is below the per-trade cap. In
+    ///      v4 terms that reserve is L / sqrtP for currency0 and L * sqrtP for currency1.
+    function _thinnerThanOneTrade(address remoteBase, address base, address token, uint256 pool)
+        internal
+        view
+        returns (bool)
+    {
+        uint256 active = StateLibrary.getLiquidity(e.pm, e.pools[pool].toId());
+        uint256 sq = _sqrtOf(pool);
+        uint256 reserve = base < token ? FullMath.mulDiv(active, 1 << 96, sq) : FullMath.mulDiv(active, sq, 1 << 96);
+        (,,,,,, uint256 perTradeCap,,,,,) = e.vault.limits(remoteBase);
+        return reserve < perTradeCap;
     }
 
     function _pre(Payload memory p) internal view returns (Pre memory pre) {
@@ -671,7 +687,13 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         if (x.mustSell) nMustSell++;
         // inventory falls by exactly the amount sold
         _check(_inv(x.b, x.t) == x.invBefore - sold, "inventory did not fall by exactly the amount sold");
-        ghostBacklog[base][token] = x.requested - sold;
+        // what was asked and not sold is owed, except after a capacity failure, when nothing is carried at all
+        bool capacity = !mirrored && reason == uint256(MoochVault.SkipReason.CapacityExceeded);
+        if (capacity) {
+            nCapacityExits++;
+            if (x.owed != 0) nCarryDropped++;
+        }
+        ghostBacklog[base][token] = capacity ? 0 : x.requested - sold;
     }
 
     /// @dev A partial fill stops at the boundary: its average is at the floor, or the pool's liquidity ran out. Every pool

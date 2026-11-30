@@ -68,6 +68,10 @@ abstract contract ExitFixture is V4Fixture {
     }
 
     function _setupWithFee(uint256 liquidity, bool tokenIsToken0, uint24 fee) internal {
+        _setupSpacing(liquidity, tokenIsToken0, fee, fee == 10_000 ? int24(200) : int24(60));
+    }
+
+    function _setupSpacing(uint256 liquidity, bool tokenIsToken0, uint24 fee, int24 spacing) internal {
         liq = liquidity;
         pm = _deployPoolManager();
         router = new TestRouter(pm);
@@ -80,12 +84,12 @@ abstract contract ExitFixture is V4Fixture {
         _fund(weth, mm, address(router), 1e33);
         _fund(tok, mm, address(router), 1e33);
         _fund(tokB, mm, address(router), 1e33);
-        int24 spacing = fee == 10_000 ? int24(200) : int24(60);
         k = _key(address(weth), address(tok), fee, spacing);
         kB = _key(address(weth), address(tokB), 3000, 60);
         pm.initialize(k, SQRT_1_1);
+        int24 wide = (6000 / spacing) * spacing;
         vm.prank(mm);
-        router.modify(k, -6000, 6000, int256(liquidity));
+        router.modify(k, -wide, wide, int256(liquidity));
         _seed(pm, router, kB, mm, 1e26, 0);
         vm.etch(proxy, address(new MockCallbackProxy()).code);
         vault = new MoochVault(

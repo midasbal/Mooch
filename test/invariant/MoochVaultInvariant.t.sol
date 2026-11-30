@@ -159,6 +159,8 @@ contract MoochVaultInvariantTest is V4Fixture {
         console2.log("unauthorized attempts", handler.nUnauthorized());
         console2.log("out-of-band buys / in-band tracked", handler.nOutOfBand(), handler.nInBandTracked());
         console2.log("exit attempts / partial / sold nothing", handler.nExitsAttempted(), handler.nPartialExits());
+        console2.log("exits out of gas / of those, with a carry to drop", handler.nCapacityExits(), handler.nCarryDropped());
+        console2.log("buys too thin to judge", handler.nUnjudgeable());
         console2.log(
             "token withdraws / that clamped inventory",
             handler.nOwnerWithdrawTokens(),
