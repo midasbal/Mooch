@@ -12,6 +12,7 @@ import {Currency} from "v4-core/types/Currency.sol";
 import {MoochVault} from "../../src/MoochVault.sol";
 import {PROVENANCE_DIRECT, PROVENANCE_LEGS} from "../../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "../utils/MockERC20.sol";
+import {MockCallbackProxy} from "../utils/MockCallbackProxy.sol";
 import {TestRouter} from "../utils/TestRouter.sol";
 
 /// @dev A token that records, in storage, every transfer made BY the watched account. Storage (unlike recorded EVM logs)
@@ -56,7 +57,31 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     bytes32 internal constant MIRRORED_SIG =
         keccak256("Mirrored(bytes32,bool,address,address,uint256,uint256,bool,uint8)");
     bytes32 internal constant SKIPPED_SIG = keccak256("Skipped(bytes32,uint8,address,address,uint8)");
+    bytes32 internal constant ETH_LOW_SIG = keccak256("EthLow(uint256,uint256)");
     uint256 internal constant NONE = type(uint256).max;
+
+    /// @dev The handler's own verdict on a first-delivery, attributable fill, reached from pre-trade state before the
+    ///      vault is called. `Edge` is too close to a band boundary (or too small) to judge without copying the vault's
+    ///      rounding; there the vault's report is followed.
+    enum Verdict {
+        NotAttributable,
+        Sell,
+        NoPool,
+        OutOfBand,
+        InBand,
+        Edge,
+        Unjudgeable
+    }
+
+    /// @dev What was true just before a delivery.
+    struct Pre {
+        Verdict verdict;
+        bool enabled;
+        bool exitOnly;
+        bool latched;
+        bool noRoom; // no base balance, no exposure room or no window room
+        bool ethFlag;
+    }
 
     struct Env {
         MoochVault vault;
@@ -101,6 +126,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     mapping(address remote => uint256) public ghostPosition;
     mapping(bytes32 => uint256) public mirroredTimes;
     mapping(address remote => bool) public ghostBaseActive;
+    mapping(address remoteToken => mapping(address remoteBase => bool)) public ghostPool;
+    /// @dev Out-of-band buys after which the tracked position had moved. Must stay zero.
+    uint256 public outOfBandAdvances;
     bytes32[] public sentTxs;
     uint256 internal nonce;
 
@@ -123,7 +151,21 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     uint256 public nPauses;
     uint256 public nRouteToggles;
     uint256 public nMarketMoves;
-    uint256[20] public skips;
+    uint256 public nOutOfBand;
+    uint256 public nOutOfBandFrozen;
+    uint256 public nOutOfBandExitOnly;
+    uint256 public nOutOfBandLatched;
+    uint256 public nOutOfBandNoRoom;
+    uint256 public nInBandTracked;
+    uint256 public nInBandTrackedNotBought;
+    uint256 public nNoPoolBuys;
+    uint256 public nEdge;
+    uint256 public nUnjudgeable;
+    uint256 public nCoverDebtPaid;
+    uint256 public nCoverDebtShort;
+    uint256 public nEthLowEvents;
+    uint256 public nResets;
+    uint256[21] public skips;
 
     constructor(Env memory env) {
         e.vault = env.vault;
@@ -143,6 +185,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         }
         ghostBaseActive[env.remotes[0]] = true;
         ghostBaseActive[env.remotes[1]] = true;
+        ghostPool[env.remotes[2]][env.remotes[0]] = true;
+        ghostPool[env.remotes[2]][env.remotes[1]] = true;
+        ghostPool[env.remotes[3]][env.remotes[0]] = true;
     }
 
     function _violate(string memory what) internal {
@@ -302,6 +347,52 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         p.amountBought = _fill(address(e.toks[t]), address(e.toks[b]), p.amountSold, _factor(s, false));
     }
 
+    function _local(address remote) internal view returns (address) {
+        for (uint256 i = 0; i < 4; i++) {
+            if (e.remotes[i] == remote) return address(e.toks[i]);
+        }
+        return address(0);
+    }
+
+    function _attributable(Payload memory p) internal view returns (bool) {
+        return p.leader == e.leader && p.amountSold != 0 && p.amountBought != 0
+            && ghostBaseActive[p.sold] != ghostBaseActive[p.bought];
+    }
+
+    function _verdict(Payload memory p) internal view returns (Verdict) {
+        if (!_attributable(p)) return Verdict.NotAttributable;
+        if (!ghostBaseActive[p.sold]) return Verdict.Sell;
+        if (!ghostPool[p.bought][p.sold]) return Verdict.NoPool;
+        uint256 band = p.provenance == PROVENANCE_DIRECT ? 0 : e.vault.refBandBps(p.sold);
+        if (band == 0) return Verdict.InBand;
+        try this.fairFill(_local(p.sold), _local(p.bought), p.amountSold, 10_000) returns (uint256 q) {
+            if (q > type(uint240).max) return Verdict.Edge;
+            // one basis point plus two units either side of each edge is left unjudged
+            uint256 tol = q / 10_000 + 2;
+            uint256 lo = q * (10_000 - band) / 10_000;
+            uint256 hi = q * (10_000 + band) / 10_000;
+            if (p.amountBought + tol < lo || p.amountBought > hi + tol) return Verdict.OutOfBand;
+            if (p.amountSold < 1e6 || q < 1e6) return Verdict.Edge;
+            if (p.amountBought >= lo + tol && p.amountBought + tol <= hi) return Verdict.InBand;
+            return Verdict.Edge;
+        } catch {
+            return Verdict.Unjudgeable;
+        }
+    }
+
+    function _pre(Payload memory p) internal view returns (Pre memory pre) {
+        pre.verdict = _verdict(p);
+        pre.enabled = e.vault.enabled();
+        pre.exitOnly = e.vault.exitOnly();
+        pre.ethFlag = e.vault.ethLowSignalled();
+        if (pre.verdict != Verdict.NotAttributable && pre.verdict != Verdict.Sell) {
+            MoochVault.BuyControls memory c = e.vault.buyControls(p.sold);
+            pre.latched = c.breakerTripped || c.drawdownTripped;
+            pre.noRoom = c.exposureRoom == 0 || c.windowRemaining == 0
+                || MockERC20(_local(p.sold)).balanceOf(address(e.vault)) == 0;
+        }
+    }
+
     function _snap() internal view returns (Snap memory q) {
         for (uint256 i = 0; i < 4; i++) {
             q.bal[i] = e.toks[i].balanceOf(address(e.vault));
@@ -342,13 +433,14 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         bool starved = _r(s, 13) % 100 < 6;
         uint256 gasGiven = starved ? 120_000 + _r(s, 14) % 480_000 : 3_000_000;
 
+        Pre memory pre = _pre(p);
         vm.recordLogs();
         vm.prank(e.proxy);
         try e.vault.mirror{gas: gasGiven}(
             e.watcher, p.txh, p.leader, p.sold, p.bought, p.amountSold, p.amountBought, p.provenance
         ) {
             if (!wasProcessed) sentTxs.push(p.txh);
-            _afterMirror(p, a, wasProcessed, vm.getRecordedLogs());
+            _afterMirror(p, a, pre, wasProcessed, vm.getRecordedLogs());
         } catch {
             vm.getRecordedLogs();
             _check(starved, "liveness: mirror reverted with ample gas");
@@ -363,7 +455,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         _checkEth(a, "mirror moved ETH");
     }
 
-    function _afterMirror(Payload memory p, Snap memory a, bool wasProcessed, Vm.Log[] memory logs) internal {
+    function _afterMirror(Payload memory p, Snap memory a, Pre memory pre, bool wasProcessed, Vm.Log[] memory logs)
+        internal
+    {
         uint256 found;
         uint256 at;
         for (uint256 i = 0; i < logs.length; i++) {
@@ -396,7 +490,34 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             _checkNothingMoved(a, "a skipped payload moved tokens or inventory");
         }
 
-        _checkPosition(p, a, wasProcessed, reason);
+        _checkModes(pre, mirrored, logs[at]);
+        _checkEthSignal(pre, logs);
+        _checkPosition(p, a, pre, wasProcessed, reason);
+    }
+
+    function _checkModes(Pre memory pre, bool mirrored, Vm.Log memory l) internal {
+        if (!mirrored) return;
+        (bool isBuy,,,,,) = abi.decode(l.data, (bool, address, uint256, uint256, bool, uint8));
+        _check(pre.enabled, "a frozen vault traded");
+        _check(!(pre.exitOnly && isBuy), "a buy was mirrored in exit-only mode");
+    }
+
+    /// @dev A delivery observes the balance once and never changes it: afterwards the flag matches the balance, and the
+    ///      event fired exactly when the flag went up.
+    function _checkEthSignal(Pre memory pre, Vm.Log[] memory logs) internal {
+        uint256 events;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(e.vault) && logs[i].topics[0] == ETH_LOW_SIG) events++;
+        }
+        nEthLowEvents += events;
+        uint256 t = e.vault.ethLowThreshold();
+        if (t == 0) {
+            _check(events == 0, "EthLow with the signal off");
+            return;
+        }
+        bool low = address(e.vault).balance < t;
+        _check(e.vault.ethLowSignalled() == low, "EthLow flag does not match the balance after a delivery");
+        _check(events == (low && !pre.ethFlag ? 1 : 0), "EthLow not exactly once per crossing");
     }
 
     /// @dev The only tokens that may leave on a mirrored trade: exactly the reported input, once, to the PoolManager.
@@ -428,36 +549,65 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         }
     }
 
-    /// @dev The independent model of the leader's position. The only outcome that leaves a recorded fill out of the
-    ///      position is a band-rejected BUY. A band-blocked exit still counts.
-    function _checkPosition(Payload memory p, Snap memory a, bool wasProcessed, uint256 reason) internal {
-        bool soldIsBase = ghostBaseActive[p.sold];
-        bool onePair = soldIsBase != ghostBaseActive[p.bought];
-        bool recorded = !wasProcessed && p.leader == e.leader && p.amountSold != 0 && p.amountBought != 0 && onePair;
-        if (recorded) {
-            address remoteToken = soldIsBase ? p.bought : p.sold;
-            uint256 before = ghostPosition[remoteToken];
-            uint256 next = before;
-            bool bandRejected = reason == uint256(MoochVault.SkipReason.RatioOutOfBand);
-            if (bandRejected) {
-                _check(p.provenance != PROVENANCE_DIRECT, "band applied to the exempt provenance");
-                _checkNothingMoved(a, "a band rejection moved tokens or inventory");
-            }
-            if (soldIsBase) {
-                if (bandRejected) nBandBuys++;
-                else next = before + p.amountBought;
+    /// @dev The independent model of the leader's position. A sell always lowers it. A buy raises it only when a pool is
+    ///      configured and the handler's own verdict is in band, whatever then stops the trade.
+    function _checkPosition(Payload memory p, Snap memory a, Pre memory pre, bool wasProcessed, uint256 reason)
+        internal
+    {
+        bool bandReason = reason == uint256(MoochVault.SkipReason.RatioOutOfBand);
+        if (bandReason) {
+            _check(p.provenance != PROVENANCE_DIRECT, "band applied to the exempt provenance");
+            _checkNothingMoved(a, "a band rejection moved tokens or inventory");
+        }
+        if (!wasProcessed && pre.verdict != Verdict.NotAttributable) {
+            if (pre.verdict == Verdict.Sell) {
+                if (bandReason) nBandExits++;
+                uint256 before = ghostPosition[p.sold];
+                ghostPosition[p.sold] = before > p.amountSold ? before - p.amountSold : 0;
             } else {
-                if (bandRejected) nBandExits++;
-                next = before > p.amountSold ? before - p.amountSold : 0;
+                _modelBuy(p, pre, reason);
             }
-            ghostPosition[remoteToken] = next;
         }
         // all four: a removed base is an ordinary token to the position record until it is configured again
         for (uint256 i = 0; i < 4; i++) {
             _check(
                 e.vault.leaderPosition(e.remotes[i]) == ghostPosition[e.remotes[i]],
-                "leader position differs from the model (band buy advanced, or exit failed to decrement)"
+                "leader position differs from the model"
             );
+        }
+    }
+
+    function _modelBuy(Payload memory p, Pre memory pre, uint256 reason) internal {
+        bool bandReason = reason == uint256(MoochVault.SkipReason.RatioOutOfBand);
+        bool unjudgedReason = reason == uint256(MoochVault.SkipReason.MarketUnfillable)
+            || reason == uint256(MoochVault.SkipReason.SwapFailed);
+        Verdict v = pre.verdict;
+        if (v == Verdict.OutOfBand) {
+            nOutOfBand++;
+            nBandBuys++;
+            if (!pre.enabled) nOutOfBandFrozen++;
+            if (pre.exitOnly) nOutOfBandExitOnly++;
+            if (pre.latched) nOutOfBandLatched++;
+            if (pre.noRoom) nOutOfBandNoRoom++;
+            // the invariant, judged on the position alone, whatever skip path was taken
+            if (e.vault.leaderPosition(p.bought) != ghostPosition[p.bought]) outOfBandAdvances++;
+            _check(bandReason, "an out-of-band buy was not reported as RatioOutOfBand");
+        } else if (v == Verdict.NoPool) {
+            nNoPoolBuys++;
+            _check(!bandReason, "band verdict reported for a buy with no configured pool");
+        } else if (v == Verdict.Unjudgeable) {
+            nUnjudgeable++;
+            _check(bandReason || unjudgedReason, "an unjudgeable buy was not stopped at classification");
+        } else {
+            if (v == Verdict.InBand) _check(!bandReason, "an in-band buy was reported as RatioOutOfBand");
+            // at an edge the vault's report decides; a buy it could not judge or rejected is not tracked
+            bool tracked = v == Verdict.InBand || !bandReason;
+            if (v == Verdict.Edge) nEdge++;
+            if (tracked) {
+                nInBandTracked++;
+                if (reason != NONE) nInBandTrackedNotBought++;
+                ghostPosition[p.bought] += p.amountBought;
+            }
         }
     }
 
@@ -474,7 +624,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         if (_r(s, 3) % 3 == 0 && sentTxs.length != 0) p.txh = sentTxs[_r(s, 4) % sentTxs.length];
         Snap memory a = _snap();
         bool wasProcessed = e.vault.processed(p.txh);
-        uint256 kind = _r(s, 5) % 6;
+        uint256 kind = _r(s, 5) % 9;
         bool succeeded;
         if (kind == 0) {
             // not the callback proxy, naming the right reactive contract
@@ -502,6 +652,22 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             try e.vault.unlockCallback(abi.encode(e.pools[0], true, uint256(1e15))) {
                 succeeded = true;
             } catch {}
+        } else if (kind >= 6) {
+            if (sender == e.owner) sender = e.watcher;
+            vm.prank(sender);
+            if (kind == 6) {
+                try e.vault.setExitOnly(!e.vault.exitOnly()) {
+                    succeeded = true;
+                } catch {}
+            } else if (kind == 7) {
+                try e.vault.setEthLowThreshold(1) {
+                    succeeded = true;
+                } catch {}
+            } else {
+                try e.vault.resetLeaderPosition(e.remotes[2]) {
+                    succeeded = true;
+                } catch {}
+            }
         } else if (kind == 4) {
             if (sender == e.owner) sender = e.watcher;
             vm.prank(sender);
@@ -637,9 +803,14 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         uint256 x = _r(s, 1) % 10;
         vm.startPrank(e.owner);
         if (x == 0) {
-            e.vault.removePool(e.remotes[2], e.remotes[_r(s, 2) % 2]);
+            uint256 base = _r(s, 2) % 2;
+            e.vault.removePool(e.remotes[2], e.remotes[base]);
+            ghostPool[e.remotes[2]][e.remotes[base]] = false;
         } else if (x == 1) {
-            e.vault.removeToken(e.remotes[2 + _r(s, 2) % 2]);
+            uint256 t = 2 + _r(s, 2) % 2;
+            e.vault.removeToken(e.remotes[t]);
+            ghostPool[e.remotes[t]][e.remotes[0]] = false;
+            ghostPool[e.remotes[t]][e.remotes[1]] = false;
         } else if (x == 2) {
             e.vault.removeBase(e.remotes[1]);
             ghostBaseActive[e.remotes[1]] = false;
@@ -659,6 +830,78 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[0], 3000, 60);
         e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[1], 3000, 60);
         e.vault.configureToken(e.remotes[3], address(e.toks[3]), 18, e.remotes[0], 3000, 60);
+        ghostPool[e.remotes[2]][e.remotes[0]] = true;
+        ghostPool[e.remotes[2]][e.remotes[1]] = true;
+        ghostPool[e.remotes[3]][e.remotes[0]] = true;
+    }
+
+    /// @dev Exit-only on and off, mostly off so a run keeps buying.
+    function setExitOnly(uint256 s) external {
+        nCalls++;
+        vm.prank(e.owner);
+        e.vault.setExitOnly(_r(s, 1) % 100 < 25);
+    }
+
+    function setEthLowThreshold(uint256 s) external {
+        nCalls++;
+        Snap memory a = _snap();
+        uint256 t = _r(s, 1) % 5 == 0 ? 0 : _r(s, 2) % (a.eth * 2 + 1e15);
+        vm.prank(e.owner);
+        e.vault.setEthLowThreshold(uint128(t));
+        _check(e.vault.ethLowSignalled() == (t != 0 && a.eth < t), "EthLow flag wrong after setting the threshold");
+        _checkNothingMoved(a, "setting the threshold moved tokens or inventory");
+        _checkEth(a, "setting the threshold moved ETH");
+    }
+
+    /// @dev The owner's recovery tool. Rarely used, so positions mostly live long enough to matter.
+    function resetPosition(uint256 s) external {
+        nCalls++;
+        if (_r(s, 1) % 100 >= 30) return;
+        Snap memory a = _snap();
+        address remote = e.remotes[2 + _r(s, 2) % 2];
+        vm.prank(e.owner);
+        e.vault.resetLeaderPosition(remote);
+        ghostPosition[remote] = 0;
+        nResets++;
+        _check(e.vault.leaderPosition(remote) == 0, "reset did not zero the position");
+        _checkNothingMoved(a, "a position reset moved tokens or inventory");
+        _checkEth(a, "a position reset moved ETH");
+    }
+
+    /// @dev Anyone settles the vault's proxy debt, sometimes sending the ETH for it, sometimes without enough.
+    function coverDebt(uint256 s) external {
+        nCalls++;
+        Snap memory a = _snap();
+        MockCallbackProxy proxy = MockCallbackProxy(payable(e.proxy));
+        uint256 debt = _r(s, 1) % 4 == 0 ? 0 : _r(s, 2) % (a.eth + a.eth / 2 + 1);
+        proxy.setDebt(address(e.vault), debt);
+        _check(
+            e.vault.health(e.remotes[0]).proxyDebtKnown && e.vault.health(e.remotes[0]).proxyDebt == debt,
+            "health misreports the proxy debt"
+        );
+        address sender = address(uint160(_r(s, 3) | 1 << 159));
+        uint256 value = _r(s, 4) % 3 == 0 ? _r(s, 5) % (debt + 1) : 0;
+        vm.deal(sender, value);
+        vm.prank(sender);
+        bool ok;
+        try e.vault.coverDebt{value: value}() {
+            ok = true;
+        } catch {}
+        _check(ok == (a.eth + value >= debt), "coverDebt succeeded or failed against the balance");
+        if (ok) {
+            nCoverDebtPaid++;
+            _check(
+                address(e.vault).balance == a.eth + value - debt && e.proxy.balance == a.proxyEth + debt
+                    && e.owner.balance == a.ownerEth && sender.balance == 0,
+                "coverDebt moved ETH anywhere but the debt to the proxy"
+            );
+            _check(proxy.debt(address(e.vault)) == 0, "debt left after coverDebt");
+        } else {
+            nCoverDebtShort++;
+            _checkEth(a, "a failed coverDebt moved ETH");
+        }
+        proxy.setDebt(address(e.vault), 0);
+        _checkNothingMoved(a, "coverDebt moved tokens or inventory");
     }
 
     // ------------------------------------------------------------------ the world

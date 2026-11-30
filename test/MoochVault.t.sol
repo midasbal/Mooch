@@ -16,6 +16,7 @@ import {MoochVault} from "../src/MoochVault.sol";
 import {V4Swapper} from "../src/libs/V4Swapper.sol";
 import {PROVENANCE_DIRECT, PROVENANCE_LEGS} from "../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
+import {MockCallbackProxy} from "./utils/MockCallbackProxy.sol";
 import {GasHogERC20} from "./utils/GasHogERC20.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
 import {V4Fixture} from "./utils/V4Fixture.sol";
@@ -1111,12 +1112,12 @@ contract MoochVaultTest is V4Fixture {
         assertEq(uint256(_skipped(_buy(5e17, 5e17))), uint256(MoochVault.SkipReason.InsufficientFunds));
         assertEq(_pos(), 3e17 + 2e18 + 1 + 1e17 + 5e17, "no funds");
 
-        // UnsupportedToken: a token that is not allowlisted is still attributed to the leader
+        // the one exception: with no configured pool the fill cannot be classified, so nothing is tracked
         assertEq(
             uint256(_skipped(_mirror(_tx(), rWeth, rOther, 1e18, 7e17))),
             uint256(MoochVault.SkipReason.UnsupportedToken)
         );
-        assertEq(vault.leaderPosition(rOther), 7e17, "unsupported token");
+        assertEq(vault.leaderPosition(rOther), 0, "no configured pool: not tracked");
 
         // no inventory was ever created and nothing was accounted
         assertEq(_inv(), 0);
@@ -2430,26 +2431,22 @@ contract MoochVaultTest is V4Fixture {
         _pinParity();
         // sane: the leader got 1:1, the pool is at 1:1. Leader floor 0.99 binds, the local floor (0.75) is slack.
         vm.expectCall(
-            address(vault),
-            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 99e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 99e15))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 1e17);
         // a leader 20% worse than the pool (normal cross-chain basis, extreme): leader floor 0.792 still above 0.75
         vm.expectCall(
-            address(vault),
-            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 792e14))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 792e14))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 8e16);
         // a leader ratio 30% below the pool: leader floor 0.693 is under 0.75, so the local floor is the effective one
         vm.expectCall(
-            address(vault),
-            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 7e16);
         // an absurd ratio (1e-7 of the price): the leader floor is nothing and the local floor is 0.75
         vm.expectCall(
-            address(vault),
-            abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 1e10);
         vm.clearMockedCalls();
@@ -2487,7 +2484,11 @@ contract MoochVaultTest is V4Fixture {
     ///      not this one, is what refuses a pre-moved pool when the leader's ratio is honest (see P02 of REVIEW-vault.md).
     function test_b14_buyFloor_doesNotDetectAPreMovedSpot_itOnlyBoundsExecutionAgainstTheSpotItSaw() public {
         _push(address(weth) < address(tok), 3e23); // attacker pumps the tok price before the callback
-        assertEq(uint256(_skipped(_buy(1e18, 1e18))), uint256(MoochVault.SkipReason.GuardTripped), "an honest ratio is refused");
+        assertEq(
+            uint256(_skipped(_buy(1e18, 1e18))),
+            uint256(MoochVault.SkipReason.GuardTripped),
+            "an honest ratio is refused"
+        );
         (,, uint256 got,) = _mirrored(_buy(1e18, 1e12)); // an absurd ratio is not
         assertLt(got, 8e17, "filled at the pumped price");
     }
@@ -2524,7 +2525,7 @@ contract MoochVaultTest is V4Fixture {
     }
 
     function test_b14_exitFloor_on_localFloorBindsWhenTheLeaderRatioIsLow() public {
-        _mirrored(_buy(2e18, 2e18) );
+        _mirrored(_buy(2e18, 2e18));
         uint256 inv = _inv();
         MoochVault.Limits memory l = _lim();
         l.exitLeaderFloorBps = 200;
@@ -2533,7 +2534,9 @@ contract MoochVaultTest is V4Fixture {
         // the leader got half the pool's price: leader floor 0.49 is under the local 0.95, which stays effective
         vm.expectCall(
             address(vault),
-            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv / 2, (inv / 2) * 9500 / 10_000))
+            abi.encodeCall(
+                vault.executeSwap, (address(tok), address(weth), 3000, 60, inv / 2, (inv / 2) * 9500 / 10_000)
+            )
         );
         _mirror(_tx(), rTok, rWeth, 1e18, 5e17);
         vm.clearMockedCalls();
@@ -2584,7 +2587,8 @@ contract MoochVaultTest is V4Fixture {
     // ------------------------------------------------------------------ build 15: price-limit market skip
 
     /// @dev PoolManager error raised by Pool.swap when the pool already sits at or beyond the swap's price limit.
-    bytes4 internal constant PRICE_LIMIT_ALREADY_EXCEEDED = bytes4(keccak256("PriceLimitAlreadyExceeded(uint160,uint160)"));
+    bytes4 internal constant PRICE_LIMIT_ALREADY_EXCEEDED =
+        bytes4(keccak256("PriceLimitAlreadyExceeded(uint160,uint160)"));
 
     function _breakerLimits() internal {
         MoochVault.Limits memory l = _lim();
@@ -2679,7 +2683,9 @@ contract MoochVaultTest is V4Fixture {
             abi.encodeWithSelector(PRICE_LIMIT_ALREADY_EXCEEDED, uint160(1), uint160(1))
         );
         for (uint256 i = 0; i < 3; i++) {
-            assertEq(uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed));
+            assertEq(
+                uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed)
+            );
         }
         vm.clearMockedCalls();
         assertEq(_controls().failureStreak, 3, "a look-alike revert from a pool that is not at its limit counts");
@@ -2707,7 +2713,10 @@ contract MoochVaultTest is V4Fixture {
         vm.prank(a);
         router.swapPath(h);
         for (uint256 i = 0; i < 4; i++) {
-            assertEq(uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))), uint256(MoochVault.SkipReason.MarketUnfillable));
+            assertEq(
+                uint256(_skipped(_mirror(_tx(), rWeth, remote, 1e17, 1e17))),
+                uint256(MoochVault.SkipReason.MarketUnfillable)
+            );
         }
         assertEq(_controls().failureStreak, 0);
         assertFalse(_controls().breakerTripped);
@@ -2826,7 +2835,10 @@ contract MoochVaultTest is V4Fixture {
     }
 
     function _setInventory(uint256 v) internal {
-        stdstore.target(address(vault)).sig("inventory(address,address)").with_key(address(weth)).with_key(address(tok))
+        stdstore.target(address(vault))
+            .sig("inventory(address,address)")
+            .with_key(address(weth))
+            .with_key(address(tok))
             .checked_write(v);
     }
 
@@ -2861,7 +2873,10 @@ contract MoochVaultTest is V4Fixture {
         _setLim(l);
         stdstore.target(address(vault)).sig("leaderPosition(address)").with_key(rTok).checked_write(uint256(0));
         // zero tracked position: the exit is the whole inventory (about 1e18); 1e18 * 2^256 / 1 does not fit
-        assertEq(uint256(_skipped(_mirror(_tx(), rTok, rWeth, 1, type(uint256).max))), uint256(MoochVault.SkipReason.InvalidPayload));
+        assertEq(
+            uint256(_skipped(_mirror(_tx(), rTok, rWeth, 1, type(uint256).max))),
+            uint256(MoochVault.SkipReason.InvalidPayload)
+        );
         assertGt(_inv(), 0);
     }
 
@@ -2911,7 +2926,9 @@ contract MoochVaultTest is V4Fixture {
 
     function test_r7_defaultBandsAreSetOnTheBaseAndEmitted() public {
         assertEq(vault.refBandBps(rWeth), vault.REF_BAND_DEFAULT_BPS());
-        assertEq(vault.REF_BAND_DEFAULT_BPS(), 2_000, "20 percent, sized from divergence plus the leader's own price impact");
+        assertEq(
+            vault.REF_BAND_DEFAULT_BPS(), 2_000, "20 percent, sized from divergence plus the leader's own price impact"
+        );
         assertEq(vault.exitBandBps(rWeth), vault.EXIT_BAND_DEFAULT_BPS());
         assertEq(vault.EXIT_BAND_DEFAULT_BPS(), 2_000);
         assertEq(vault.MIN_EXIT_BAND_BPS(), 1_000);
@@ -3164,28 +3181,14 @@ contract MoochVaultTest is V4Fixture {
         }
     }
 
-    function test_r7_aBlockedBuyEmitsACorrectiveLeaderPositionEvent() public {
+    function test_r7_aBlockedBuyNeverTouchesThePosition_noPositionEvent() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
         uint256 posBefore = vault.leaderPosition(rTok);
         vm.recordLogs();
         vm.prank(proxy);
         vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e18, 0.1e18, PROVENANCE_LEGS);
-        Vm.Log[] memory all = vm.getRecordedLogs();
-        bytes32 sig = keccak256("LeaderPositionUpdated(bytes32,address,uint256,uint256)");
-        uint256 n;
-        for (uint256 i = 0; i < all.length; i++) {
-            if (all[i].emitter == address(vault) && all[i].topics[0] == sig) {
-                (uint256 b4, uint256 after_) = abi.decode(all[i].data, (uint256, uint256));
-                n++;
-                if (n == 1) {
-                    assertEq(b4, posBefore);
-                    assertEq(after_, posBefore + 0.1e18, "recorded first");
-                } else {
-                    assertEq(b4, posBefore + 0.1e18, "then corrected");
-                    assertEq(after_, posBefore, "back to the stored prior value");
-                }
-            }
-        }
-        assertEq(n, 2, "the record and its correction");
+        (,, uint256 n) = _positionEvent(_vaultEvents(vm.getRecordedLogs()));
+        assertEq(n, 0, "classified before anything is recorded: no event, so nothing to correct");
         assertEq(vault.leaderPosition(rTok), posBefore);
     }
 
@@ -3213,5 +3216,721 @@ contract MoochVaultTest is V4Fixture {
         (bool isBuy,,) = _mirroredBuy(_legsBuy(1e18, 0.75e18));
         assertTrue(isBuy, "25 percent below passes a 30 percent band");
         assertEq(uint256(_skipped(_legsBuy(1e18, 0.69e18))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+    }
+
+    // ------------------------------------------------------------------ vault pass: classify first
+
+    /// @dev The reproduction from REPORT-verification.md. Before the fix the vault kept 99.9 percent of its holding.
+    function test_regression_aPhantomDeliveredWhileFrozenDoesNotUndersizeTheLeadersFullExit() public {
+        _mirroredBuy(_legsBuy(1e17, 99e15));
+        vm.prank(owner);
+        vault.setEnabled(false);
+        assertEq(
+            uint256(_skipped(_legsBuy(1e17, 100e18))), // about 1000 times off the pool's spot
+            uint256(MoochVault.SkipReason.RatioOutOfBand),
+            "classified before the freeze is looked at"
+        );
+        vm.prank(owner);
+        vault.setEnabled(true);
+        assertEq(_pos(), 99e15, "the phantom never entered the position");
+        _mirroredBuy(_legsSell(99e15, 98e15)); // the leader sells its whole real position
+        assertEq(_inv(), 0, "so the vault sells everything it holds");
+    }
+
+    /// @dev One gate: an out-of-band buy is `RatioOutOfBand` and untracked; an in-band buy is tracked and then stopped by
+    ///      the gate; neither moves a token.
+    function _checkGate(MoochVault.SkipReason gate) internal {
+        uint256 pos = _pos();
+        uint256 wethBefore = weth.balanceOf(address(vault));
+        uint256 tokBefore = tok.balanceOf(address(vault));
+        uint256 invBefore = _inv();
+
+        uint256[2] memory offMarket = [uint256(100e18), 1e15]; // far above and far below the spot
+        for (uint256 i = 0; i < 2; i++) {
+            vm.recordLogs();
+            vm.prank(proxy);
+            vault.mirror(watcher, _tx(), leader, rWeth, rTok, 1e17, offMarket[i], PROVENANCE_LEGS);
+            Vm.Log[] memory all = vm.getRecordedLogs();
+            (,, uint256 events) = _positionEvent(_vaultEvents(all));
+            assertEq(events, 0, "no position event for an out-of-band buy");
+            uint256 outcomes;
+            for (uint256 k = 0; k < all.length; k++) {
+                if (_isOutcome(all[k])) {
+                    outcomes++;
+                    assertEq(uint256(all[k].topics[2]), uint256(MoochVault.SkipReason.RatioOutOfBand));
+                }
+            }
+            assertEq(outcomes, 1);
+            assertEq(_pos(), pos, "an out-of-band buy never advances the position");
+        }
+
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(gate), "the in-band buy reaches the gate");
+        assertEq(_pos(), pos + 1e17, "and is tracked");
+        _unchanged(wethBefore, tokBefore, invBefore);
+    }
+
+    function _oneRealBuy() internal {
+        _mirroredBuy(_legsBuy(5e17, 5e17));
+    }
+
+    function test_classify_underTheFreeze() public {
+        _oneRealBuy();
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _checkGate(MoochVault.SkipReason.Disabled);
+    }
+
+    function test_classify_underExitOnly() public {
+        _oneRealBuy();
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        _checkGate(MoochVault.SkipReason.ExitOnly);
+    }
+
+    function test_classify_underALatchedBreaker() public {
+        _gatedState(true);
+        _checkGate(MoochVault.SkipReason.BreakerTripped);
+    }
+
+    function test_classify_underALatchedDrawdownHalt() public {
+        _gatedState(false);
+        _checkGate(MoochVault.SkipReason.DrawdownTripped);
+    }
+
+    function test_classify_underInsufficientFunds() public {
+        _oneRealBuy();
+        uint256 all = weth.balanceOf(address(vault));
+        vm.prank(owner);
+        vault.withdraw(address(weth), all);
+        _checkGate(MoochVault.SkipReason.InsufficientFunds);
+    }
+
+    function test_classify_underTheExposureCeiling() public {
+        _oneRealBuy();
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = _total();
+        _setLim(l);
+        _checkGate(MoochVault.SkipReason.ExposureExceeded);
+    }
+
+    function test_classify_underThePerTokenCap() public {
+        _oneRealBuy();
+        _tokenLim(_cb(), 0);
+        _checkGate(MoochVault.SkipReason.TokenCapExceeded);
+    }
+
+    function test_classify_underTheWindowCap() public {
+        MoochVault.Limits memory l = _lim();
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 5e17;
+        _setLim(l);
+        vm.warp(5000);
+        _oneRealBuy();
+        _checkGate(MoochVault.SkipReason.WindowCapExceeded);
+    }
+
+    function test_classify_underTheMinimumBuySize() public {
+        _oneRealBuy();
+        MoochVault.Limits memory l = _lim();
+        l.minBuySize = 5e17;
+        _setLim(l);
+        _checkGate(MoochVault.SkipReason.BelowMinBuy);
+    }
+
+    function test_classify_judgesTheLeadersWholeFillNotTheClippedSpend() public {
+        // the leader's notional is 10x the vault's cap: the ratio is what is judged, and it is on market
+        (bool isBuy, uint256 spent,) = _mirroredBuy(_legsBuy(10e18, 10e18));
+        assertTrue(isBuy);
+        assertEq(spent, 1e18);
+        assertEq(_pos(), 10e18);
+    }
+
+    /// @dev At a 1:1 price a quote in the wrong direction looks the same, so judge at 4:1. Frozen, so nothing swaps.
+    function test_classify_quotesInTheDirectionOfTheBuy_atAPriceFarFromParity() public {
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _mockExactSqrtPrice(pm, kPool, SQRT_1_1 * 2); // currency1 per currency0 is 4
+        bool baseIsToken0 = address(weth) < address(tok);
+        uint256 onMarket = baseIsToken0 ? 4e17 : 25e15; // tokens for 1e17 base
+        uint256 inverted = baseIsToken0 ? 25e15 : 4e17;
+        assertEq(uint256(_skipped(_legsBuy(1e17, inverted))), uint256(MoochVault.SkipReason.RatioOutOfBand));
+        assertEq(_pos(), 0);
+        assertEq(uint256(_skipped(_legsBuy(1e17, onMarket))), uint256(MoochVault.SkipReason.Disabled));
+        assertEq(_pos(), onMarket);
+    }
+
+    function test_classify_aTokenWithNoConfiguredPoolIsNeverTracked() public {
+        // never configured
+        assertEq(
+            uint256(_skipped(_mirrorWithProvenance(_tx(), rWeth, rOther, 1e17, 1e17, PROVENANCE_LEGS))),
+            uint256(MoochVault.SkipReason.UnsupportedToken)
+        );
+        assertEq(vault.leaderPosition(rOther), 0);
+        // a token with a pool against one base only, bought with another base
+        _addUsdcBase();
+        vm.prank(owner);
+        vault.removePool(rTok, rUsdc);
+        assertEq(
+            uint256(_skipped(_mirrorWithProvenance(_tx(), rUsdc, rTok, 1e6, 1e17, PROVENANCE_LEGS))),
+            uint256(MoochVault.SkipReason.UnsupportedToken)
+        );
+        assertEq(_pos(), 0, "no pool against the base the leader paid with");
+        // the token removed altogether
+        vm.prank(owner);
+        vault.removeToken(rTok);
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.UnsupportedToken));
+        assertEq(_pos(), 0);
+        // while frozen the reported reason is the freeze, and still nothing is tracked
+        vm.prank(owner);
+        vault.setEnabled(false);
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.Disabled));
+        assertEq(_pos(), 0);
+    }
+
+    function test_classify_anInactivePoolIsNotTrackedEvenWithTheTokenActive() public {
+        vm.prank(owner);
+        vault.removePool(rTok, rWeth);
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.UnsupportedToken));
+        assertEq(_pos(), 0);
+    }
+
+    function test_classify_aSellStillLowersThePositionWithoutAPool() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        vm.prank(owner);
+        vault.removePool(rTok, rWeth);
+        assertEq(uint256(_skipped(_legsSell(4e17, 4e17))), uint256(MoochVault.SkipReason.UnsupportedToken));
+        assertEq(_pos(), 6e17, "the leader did sell: not lowering it would over-count once the pool is back");
+    }
+
+    function test_classify_anUnrepresentableQuoteIsReportedAndNotTracked_evenWhileFrozen() public {
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _mockExactSqrtPrice(pm, kPool, address(weth) < address(tok) ? type(uint160).max : uint160(1));
+        assertEq(uint256(_skipped(_legsBuy(type(uint128).max, 1e18))), uint256(MoochVault.SkipReason.MarketUnfillable));
+        assertEq(_pos(), 0, "a fill that cannot be judged is not tracked");
+    }
+
+    function test_classify_anUnreadablePriceIsReportedAndNotTracked() public {
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        _mockExactSqrtPrice(pm, kPool, 0);
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.SwapFailed));
+        assertEq(_pos(), 0);
+    }
+
+    function test_classify_bandOffOrExemptProvenanceIsTrackedWithoutAQuote() public {
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _mockExactSqrtPrice(pm, kPool, 0); // no price can be read
+        _skipped(_mirrorWithProvenance(_tx(), rWeth, rTok, 1e17, 5e18, PROVENANCE_DIRECT));
+        assertEq(_pos(), 5e18, "exempt provenance");
+        vm.prank(owner);
+        vault.setRefBand(rWeth, 0);
+        _skipped(_legsBuy(1e17, 7e18));
+        assertEq(_pos(), 12e18, "band off");
+    }
+
+    function test_classify_anUnknownProvenanceIsClassified() public {
+        vm.prank(owner);
+        vault.setEnabled(false);
+        assertEq(
+            uint256(_skipped(_mirrorWithProvenance(_tx(), rWeth, rTok, 1e17, 100e18, 77))),
+            uint256(MoochVault.SkipReason.RatioOutOfBand)
+        );
+        assertEq(_pos(), 0);
+    }
+
+    function test_classify_aRejectedBuyIsStillConsumed() public {
+        bytes32 h = _tx();
+        _skipped(_mirrorWithProvenance(h, rWeth, rTok, 1e17, 100e18, PROVENANCE_LEGS));
+        assertTrue(vault.processed(h));
+        assertEq(
+            uint256(_skipped(_mirrorWithProvenance(h, rWeth, rTok, 1e17, 1e17, PROVENANCE_LEGS))),
+            uint256(MoochVault.SkipReason.Duplicate)
+        );
+        assertEq(_pos(), 0);
+    }
+
+    // ------------------------------------------------------------------ vault pass: exit-only
+
+    function test_exitOnly_isOffByDefault_ownerOnly_andAnnounced() public {
+        assertFalse(vault.exitOnly());
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.setExitOnly(true);
+        vm.expectEmit(address(vault));
+        emit MoochVault.ExitOnlyChanged(true);
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        assertTrue(vault.exitOnly());
+        vm.prank(owner);
+        vault.setExitOnly(false);
+        assertFalse(vault.exitOnly());
+        _mirroredBuy(_legsBuy(1e17, 1e17)); // buys again
+    }
+
+    function test_exitOnly_sharesTheSlotWithTheFreezeFlag() public {
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        uint256 word = uint256(vm.load(address(vault), bytes32(uint256(1))));
+        assertEq((word >> 160) & 0xff, 1, "enabled");
+        assertEq((word >> 168) & 0xff, 1, "exitOnly");
+        assertEq(uint256(MoochVault.SkipReason.ExitOnly), 20, "appended: earlier values are unchanged");
+        assertEq(uint256(MoochVault.SkipReason.RatioOutOfBand), 19);
+        assertEq(vault.VERSION(), 2);
+    }
+
+    function test_exitOnly_skippedBuysAreTrackedSoTheLaterExitIsProportional() public {
+        _mirroredBuy(_legsBuy(5e17, 5e17));
+        uint256 held = _inv();
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        assertEq(uint256(_skipped(_legsBuy(5e17, 5e17))), uint256(MoochVault.SkipReason.ExitOnly));
+        assertEq(_pos(), 1e18);
+        // the leader sells half of everything, the half the vault never bought included: the vault sells half of its own
+        (bool isBuy, uint256 sold,) = _mirroredBuy(_legsSell(5e17, 5e17));
+        assertFalse(isBuy, "exits work in exit-only mode");
+        assertEq(sold, held / 2);
+        assertEq(_pos(), 5e17);
+    }
+
+    function test_exitOnly_withdrawWorks() public {
+        _mirroredBuy(_legsBuy(5e17, 5e17));
+        vm.startPrank(owner);
+        vault.setExitOnly(true);
+        vault.withdraw(address(tok), _inv());
+        vault.withdraw(address(weth), weth.balanceOf(address(vault)));
+        vm.stopPrank();
+        assertEq(_inv(), 0);
+        assertEq(tok.balanceOf(address(vault)), 0);
+    }
+
+    function test_exitOnly_theFreezeTakesPrecedence() public {
+        _mirroredBuy(_legsBuy(5e17, 5e17));
+        vm.startPrank(owner);
+        vault.setExitOnly(true);
+        vault.setEnabled(false);
+        vm.stopPrank();
+        uint256 inv = _inv();
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.Disabled));
+        assertEq(uint256(_skipped(_legsSell(1e17, 1e17))), uint256(MoochVault.SkipReason.Disabled), "exits too");
+        assertEq(_inv(), inv);
+    }
+
+    function test_exitOnly_comesAfterThePayloadGates() public {
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        assertEq(
+            uint256(_skipped(_mirrorWithProvenance(_tx(), rWeth, rOther, 1e17, 1e17, PROVENANCE_LEGS))),
+            uint256(MoochVault.SkipReason.UnsupportedToken)
+        );
+        assertEq(uint256(_skipped(_legsBuy(0, 1e17))), uint256(MoochVault.SkipReason.InvalidPayload));
+    }
+
+    function test_exitOnly_evaluatesAndLatchesNothing() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxDrawdown = 1;
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 2e18;
+        _setLim(l);
+        vm.warp(5000);
+        _mirrored(_buy(1e18, 1e18));
+        _mirrored(_sell(1e18 / 4, 1e18 / 4)); // a realized loss: the drawdown condition now holds, not yet latched
+        assertFalse(_controls().drawdownTripped);
+        uint64 windowStart = _controls().windowStart;
+        vm.warp(9000);
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        assertEq(uint256(_skipped(_legsBuy(1e17, 1e17))), uint256(MoochVault.SkipReason.ExitOnly));
+        assertFalse(_controls().drawdownTripped, "no latch set by a buy the mode refused");
+        assertEq(_controls().windowStart, windowStart, "the window is not restarted");
+    }
+
+    // ------------------------------------------------------------------ vault pass: health
+
+    function test_health_reportsEverythingInOneRead() public {
+        vm.deal(address(vault), 3e15);
+        MoochVault.Limits memory l = _lim();
+        l.failureStreakThreshold = 2;
+        _setLim(l);
+        _mirrored(_buy(5e17, 5e17));
+        _failingBuy();
+        MoochVault.Health memory h = vault.health(rWeth);
+        assertEq(h.ethBalance, 3e15);
+        assertTrue(h.enabled);
+        assertFalse(h.exitOnly);
+        assertEq(h.controls.currentExposure, _total());
+        assertGt(h.controls.currentExposure, 0);
+        assertEq(h.controls.failureStreak, 1);
+        assertFalse(h.controls.breakerTripped);
+        assertFalse(h.controls.drawdownTripped);
+        assertEq(keccak256(abi.encode(h.controls)), keccak256(abi.encode(vault.buyControls(rWeth))));
+        _failingBuy();
+        vm.startPrank(owner);
+        vault.setExitOnly(true);
+        vault.setEnabled(false);
+        vault.setEthLowThreshold(1 ether);
+        vm.stopPrank();
+        h = vault.health(rWeth);
+        assertTrue(h.controls.breakerTripped);
+        assertEq(h.controls.failureStreak, 2);
+        assertFalse(h.enabled);
+        assertTrue(h.exitOnly);
+        assertEq(h.ethLowThreshold, 1 ether);
+        assertTrue(h.ethLow);
+    }
+
+    function test_health_showsTheDrawdownLatch() public {
+        _gatedState(false);
+        assertTrue(vault.health(rWeth).controls.drawdownTripped);
+    }
+
+    function test_health_ethLowIsComputedNow() public {
+        vm.deal(address(vault), 2 ether);
+        vm.prank(owner);
+        vault.setEthLowThreshold(1 ether);
+        assertFalse(vault.health(rWeth).ethLow);
+        vm.deal(address(vault), 1 ether);
+        assertFalse(vault.health(rWeth).ethLow, "at the threshold is not low");
+        vm.deal(address(vault), 1 ether - 1);
+        assertTrue(vault.health(rWeth).ethLow, "even though no callback has observed it yet");
+        assertFalse(vault.ethLowSignalled());
+        vm.prank(owner);
+        vault.setEthLowThreshold(0);
+        vm.deal(address(vault), 0);
+        assertFalse(vault.health(rWeth).ethLow, "off");
+    }
+
+    function test_health_proxyDebt_knownOnlyWhenTheProxyAnswers() public {
+        // the test proxy is a plain address: nothing to read, and the view must not revert
+        MoochVault.Health memory h = vault.health(rWeth);
+        assertFalse(h.proxyDebtKnown);
+        assertEq(h.proxyDebt, 0);
+        // a proxy that reverts
+        vm.mockCallRevert(proxy, abi.encodeWithSelector(IPayable.debt.selector), "no");
+        assertFalse(vault.health(rWeth).proxyDebtKnown);
+        vm.clearMockedCalls();
+        _mockProxy().setDebt(address(vault), 123);
+        h = vault.health(rWeth);
+        assertTrue(h.proxyDebtKnown);
+        assertEq(h.proxyDebt, 123);
+        // a short answer is not a debt figure
+        vm.mockCall(proxy, abi.encodeWithSelector(IPayable.debt.selector), hex"01");
+        assertFalse(vault.health(rWeth).proxyDebtKnown);
+    }
+
+    function test_health_anUnknownBaseReadsAsEmptyControls() public view {
+        MoochVault.Health memory h = vault.health(rOther);
+        assertEq(h.controls.currentExposure, 0);
+        assertTrue(h.enabled);
+    }
+
+    // ------------------------------------------------------------------ vault pass: low-ETH signal
+
+    function _ethLowEvents(Vm.Log[] memory all) internal view returns (uint256 n, uint256 bal, uint256 threshold) {
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(vault) && all[i].topics[0] == MoochVault.EthLow.selector) {
+                n++;
+                (bal, threshold) = abi.decode(all[i].data, (uint256, uint256));
+            }
+        }
+    }
+
+    /// @dev One delivery (an unsupported token, so nothing trades), counting `EthLow`.
+    function _tick() internal returns (uint256 n, uint256 bal, uint256 threshold) {
+        vm.recordLogs();
+        vm.prank(proxy);
+        vault.mirror(watcher, _tx(), leader, rWeth, rOther, 1e17, 1e17, PROVENANCE_LEGS);
+        return _ethLowEvents(vm.getRecordedLogs());
+    }
+
+    function _setThreshold(uint128 t) internal returns (uint256 n) {
+        vm.recordLogs();
+        vm.prank(owner);
+        vault.setEthLowThreshold(t);
+        (n,,) = _ethLowEvents(vm.getRecordedLogs());
+    }
+
+    function test_ethLow_isOffByDefault() public {
+        assertEq(vault.ethLowThreshold(), 0);
+        vm.deal(address(vault), 0);
+        (uint256 n,,) = _tick();
+        assertEq(n, 0);
+    }
+
+    function test_ethLow_ownerOnly_andSettingItBelowTheBalanceSignalsAtOnce() public {
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.setEthLowThreshold(1);
+        vm.deal(address(vault), 5);
+        vm.expectEmit(address(vault));
+        emit MoochVault.EthLowThresholdSet(4);
+        vm.prank(owner);
+        vault.setEthLowThreshold(4);
+        assertFalse(vault.ethLowSignalled());
+        assertEq(_setThreshold(6), 1);
+        assertTrue(vault.ethLowSignalled());
+        assertEq(_setThreshold(7), 1, "a new threshold re-arms: it is a new crossing");
+        assertEq(_setThreshold(0), 0);
+        assertFalse(vault.ethLowSignalled());
+    }
+
+    function test_ethLow_oneEventPerDownwardCrossing_rearmedByATopUp() public {
+        vm.deal(address(vault), 2 ether);
+        assertEq(_setThreshold(1 ether), 0);
+        (uint256 n,,) = _tick();
+        assertEq(n, 0);
+        // the proxy collects gas for that callback: below the threshold, seen by the next one
+        vm.prank(proxy);
+        vault.pay(1 ether + 1);
+        uint256 bal;
+        uint256 threshold;
+        (n, bal, threshold) = _tick();
+        assertEq(n, 1);
+        assertEq(bal, 1 ether - 1);
+        assertEq(threshold, 1 ether);
+        (n,,) = _tick();
+        assertEq(n, 0, "only once per dip");
+        // topped back up to exactly the threshold (a plain transfer, as from a wallet): re-armed by the next observation
+        vm.deal(stranger, 1);
+        vm.prank(stranger);
+        payable(address(vault)).transfer(1);
+        (n,,) = _tick();
+        assertEq(n, 0);
+        assertFalse(vault.ethLowSignalled(), "at the threshold re-arms");
+        vm.prank(proxy);
+        vault.pay(1);
+        (n,,) = _tick();
+        assertEq(n, 1, "the second dip signals again");
+    }
+
+    function test_ethLow_everyDeliveryObserves_duplicatesAndFrozenIncluded() public {
+        vm.deal(address(vault), 2);
+        _setThreshold(2);
+        bytes32 h = _tx();
+        _mirror(h, rWeth, rOther, 1e17, 1e17);
+        vm.prank(proxy);
+        vault.pay(1);
+        vm.recordLogs();
+        _mirrorNoRecord(h);
+        (uint256 n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "a duplicate delivery");
+        vm.deal(address(vault), 2);
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _tick();
+        vm.prank(proxy);
+        vault.pay(1);
+        (n,,) = _tick();
+        assertEq(n, 1, "a frozen vault still pays for callbacks");
+    }
+
+    function _mirrorNoRecord(bytes32 h) internal {
+        vm.prank(proxy);
+        vault.mirror(watcher, h, leader, rWeth, rOther, 1e17, 1e17, PROV);
+    }
+
+    function test_ethLow_anEthWithdrawalSignalsAndSeesAnUnobservedTopUp() public {
+        vm.deal(address(vault), 10);
+        _setThreshold(5);
+        vm.recordLogs();
+        vm.prank(owner);
+        vault.withdraw(address(0), 6);
+        (uint256 n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "crossed by the withdrawal itself");
+        vm.deal(address(vault), 10); // topped up, no callback in between
+        vm.recordLogs();
+        vm.prank(owner);
+        vault.withdraw(address(0), 6);
+        (n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "re-armed before the transfer, then signalled again");
+    }
+
+    // ------------------------------------------------------------------ vault pass: coverDebt
+
+    function _mockProxy() internal returns (MockCallbackProxy) {
+        vm.etch(proxy, address(new MockCallbackProxy()).code);
+        return MockCallbackProxy(payable(proxy));
+    }
+
+    function test_coverDebt_anyoneCanClearItAndExactlyTheDebtLeaves() public {
+        MockCallbackProxy p = _mockProxy();
+        vm.deal(address(vault), 1 ether);
+        p.setDebt(address(vault), 3e17);
+        vm.prank(stranger);
+        vault.coverDebt();
+        assertEq(p.debt(address(vault)), 0);
+        assertEq(address(vault).balance, 7e17);
+        assertEq(proxy.balance, 3e17);
+        assertEq(stranger.balance, 0);
+    }
+
+    function test_coverDebt_aStrangerCanFundAndClearInOneCall_theExcessStaysInTheVault() public {
+        MockCallbackProxy p = _mockProxy();
+        vm.deal(address(vault), 0);
+        p.setDebt(address(vault), 5);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.InsufficientFunds.selector, 5, 4));
+        vm.deal(stranger, 100);
+        vm.prank(stranger);
+        vault.coverDebt{value: 4}();
+        assertEq(stranger.balance, 100, "a call that cannot cover the debt reverts whole");
+        vm.prank(stranger);
+        vault.coverDebt{value: 8}();
+        assertEq(p.debt(address(vault)), 0, "never stuck in debt");
+        assertEq(address(vault).balance, 3);
+        assertEq(proxy.balance, 5);
+    }
+
+    function test_coverDebt_revertsWhenTheBalanceIsShort_andSucceedsAfterAPlainTopUp() public {
+        MockCallbackProxy p = _mockProxy();
+        vm.deal(address(vault), 1);
+        p.setDebt(address(vault), 2);
+        vm.expectRevert(abi.encodeWithSelector(AbstractPayer.InsufficientFunds.selector, 2, 1));
+        vault.coverDebt();
+        vm.deal(address(vault), 2);
+        vault.coverDebt();
+        assertEq(p.debt(address(vault)), 0);
+    }
+
+    function test_coverDebt_withNoDebtMovesNothing_evenWhileFrozen() public {
+        _mockProxy();
+        vm.deal(address(vault), 1 ether);
+        vm.prank(owner);
+        vault.setEnabled(false);
+        vm.prank(stranger);
+        vault.coverDebt();
+        assertEq(address(vault).balance, 1 ether);
+        assertEq(proxy.balance, 0);
+    }
+
+    function test_coverDebt_signalsLowEthAndSeesTheTopUpItCarries() public {
+        MockCallbackProxy p = _mockProxy();
+        vm.deal(address(vault), 10);
+        _setThreshold(5);
+        p.setDebt(address(vault), 6);
+        vm.recordLogs();
+        vault.coverDebt();
+        (uint256 n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1);
+        p.setDebt(address(vault), 6);
+        vm.deal(address(this), 100);
+        vm.recordLogs();
+        vault.coverDebt{value: 6}(); // 10 in the vault during the call, 4 after it
+        (n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "the carried top-up re-armed the signal");
+    }
+
+    // ------------------------------------------------------------------ vault pass: position reset
+
+    function test_reset_isOwnerOnly_zeroesAndAnnounces_andMovesNothing() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        uint256 inv = _inv();
+        uint256 cb = _cb();
+        vm.prank(stranger);
+        vm.expectRevert(MoochVault.NotOwner.selector);
+        vault.resetLeaderPosition(rTok);
+        vm.expectEmit(address(vault));
+        emit MoochVault.LeaderPositionReset(rTok, 1e18);
+        vm.prank(owner);
+        vault.resetLeaderPosition(rTok);
+        assertEq(_pos(), 0);
+        assertEq(_inv(), inv);
+        assertEq(_cb(), cb);
+    }
+
+    function test_reset_recoversFromAnInBandPhantomThatOverCounted() public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        // a phantom priced on market passes classification: the documented residual
+        _skipped(_legsBuy(99e18, 99e18));
+        uint256 inv = _inv();
+        _mirroredBuy(_legsSell(1e18, 1e18)); // the leader's whole real holding
+        assertApproxEqRel(inv - _inv(), inv / 100, 0.01e18, "undersized: the vault sold about one percent");
+        vm.prank(owner);
+        vault.resetLeaderPosition(rTok);
+        _mirroredBuy(_legsSell(1e12, 1e12));
+        assertEq(_inv(), 0, "after the reset the next leader sale exits everything");
+    }
+
+    /// @dev The property that makes the reset safe: whatever follows, a reset never makes a later exit sell less.
+    function testFuzz_reset_neverMakesALaterExitSmaller(uint256 later, uint256 sale) public {
+        _mirroredBuy(_legsBuy(1e18, 1e18));
+        later = bound(later, 0, 1e18);
+        sale = bound(sale, 1, 3e18);
+        if (later > 1e12) _mirroredBuy(_legsBuy(later, later)); // clipped to the cap, fully tracked
+        uint256 snap = vm.snapshotState();
+        uint256 inv = _inv();
+        _legsSell(sale, sale);
+        uint256 soldWithout = inv - _inv();
+        vm.revertToState(snap);
+        vm.prank(owner);
+        vault.resetLeaderPosition(rTok);
+        _legsSell(sale, sale);
+        assertGe(inv - _inv(), soldWithout);
+    }
+
+    // ------------------------------------------------------------------ vault pass: gas
+
+    /// @dev One cold delivery with exactly the gas the vault really receives. Returns the gas used and the outcome:
+    ///      `traded`, or the skip reason.
+    function _coldMirror(address sold, address bought, uint256 a, uint256 b)
+        internal
+        returns (uint256 used, bool traded, uint256 reason)
+    {
+        bytes32 h = _tx();
+        vm.cool(address(vault));
+        vm.cool(address(pm));
+        vm.cool(address(weth));
+        vm.cool(address(tok));
+        vm.recordLogs();
+        vm.prank(proxy);
+        uint256 g = gasleft();
+        vault.mirror{gas: 520_000}(watcher, h, leader, sold, bought, a, b, PROVENANCE_LEGS);
+        used = g - gasleft();
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        for (uint256 i = 0; i < all.length; i++) {
+            if (!_isOutcome(all[i])) continue;
+            traded = all[i].topics[0] == MIRRORED_SIG;
+            if (!traded) reason = uint256(all[i].topics[2]);
+        }
+    }
+
+    /// @dev The callback budget is what the vault really receives: 650,000 requested less the proxy's 130,000.
+    function test_gas_vaultPassWorstCasesFitTheCallbackBudget() public {
+        MoochVault.Limits memory l = _lim();
+        l.maxOpenExposure = 10e18;
+        l.perTokenCap = 10e18;
+        l.rollingWindow = 1000;
+        l.rollingWindowBuyCap = 10e18;
+        l.failureStreakThreshold = 3;
+        l.maxDrawdown = 1e18;
+        _setLim(l);
+        vm.warp(5000);
+        vm.deal(address(vault), 2);
+        _setThreshold(2);
+        vm.prank(proxy);
+        vault.pay(1); // so the first callback also fires `EthLow`: a fresh flag write and an event
+        (uint256 firstBuy, bool traded,) = _coldMirror(rWeth, rTok, 5e17, 5e17);
+        assertTrue(traded, "the first buy executes inside the budget, no capacity skip");
+        assertTrue(vault.ethLowSignalled());
+        (uint256 steadyBuy, bool traded2,) = _coldMirror(rWeth, rTok, 1e17, 1e17);
+        assertTrue(traded2);
+        (uint256 exit_, bool traded3,) = _coldMirror(rTok, rWeth, 3e17, 3e17);
+        assertTrue(traded3);
+        (uint256 rejected,, uint256 why) = _coldMirror(rWeth, rTok, 1e17, 100e18);
+        assertEq(why, uint256(MoochVault.SkipReason.RatioOutOfBand));
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        (uint256 exitOnlySkip,, uint256 why2) = _coldMirror(rWeth, rTok, 1e17, 1e17);
+        assertEq(why2, uint256(MoochVault.SkipReason.ExitOnly));
+        console2.log("gas first buy, all controls on, EthLow firing", firstBuy);
+        console2.log("gas steady buy", steadyBuy);
+        console2.log("gas proportional exit", exit_);
+        console2.log("gas out-of-band skip", rejected);
+        console2.log("gas exit-only skip", exitOnlySkip);
+        assertLt(firstBuy, 520_000 - 100_000, "100k of margin under the callback budget");
+        assertLt(steadyBuy, 420_000);
+        assertLt(exit_, 420_000);
     }
 }

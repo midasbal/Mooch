@@ -10,6 +10,7 @@ import {MoochVault} from "../../src/MoochVault.sol";
 import {TestRouter} from "../utils/TestRouter.sol";
 import {V4Fixture} from "../utils/V4Fixture.sol";
 import {MoochVaultHandler, TrackedERC20} from "./MoochVaultHandler.sol";
+import {MockCallbackProxy} from "../utils/MockCallbackProxy.sol";
 
 /// @dev Bounded stateful invariants for the vault against a real v4 PoolManager: two bases, two mirrored tokens, three
 ///      pools (one of them thin, so fills fail, go partial and move the price). `MoochVaultHandler` also checks each
@@ -30,6 +31,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         env.pm = pm;
         env.router = router;
         env.proxy = makeAddr("proxy");
+        vm.etch(env.proxy, address(new MockCallbackProxy()).code); // a proxy that keeps a debt, for `coverDebt`
         env.watcher = makeAddr("watcher");
         env.owner = makeAddr("owner");
         env.leader = makeAddr("leader");
@@ -72,7 +74,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         handler = new MoochVaultHandler(env);
 
         targetContract(address(handler));
-        bytes4[] memory sel = new bytes4[](16);
+        bytes4[] memory sel = new bytes4[](20);
         sel[0] = handler.leaderBuy.selector;
         sel[1] = handler.leaderBuyAgain.selector;
         sel[2] = handler.leaderExit.selector;
@@ -89,6 +91,10 @@ contract MoochVaultInvariantTest is V4Fixture {
         sel[13] = handler.callbackPayment.selector;
         sel[14] = handler.passTime.selector;
         sel[15] = handler.toggleFreeze.selector;
+        sel[16] = handler.setExitOnly.selector;
+        sel[17] = handler.setEthLowThreshold.selector;
+        sel[18] = handler.coverDebt.selector;
+        sel[19] = handler.resetPosition.selector;
         targetSelector(FuzzSelector(address(handler), sel));
     }
 
@@ -99,6 +105,9 @@ contract MoochVaultInvariantTest is V4Fixture {
         // Per-step checks: token destinations (owner on withdraw, PoolManager inside a swap), ETH destinations (owner,
         // or the callback proxy as gas payment), the leader position model, replays, unauthorized calls, liveness.
         assertEq(handler.violation(), "", "step check");
+        // a buy the handler itself classified as out of band never advanced the tracked position, whatever skip path
+        // the vault took (frozen, exit-only, latched, capped, unfunded or none)
+        assertEq(handler.outOfBandAdvances(), 0, "an out-of-band buy advanced the tracked position");
 
         for (uint256 t = 2; t < 4; t++) {
             // inventory never exceeds what the vault holds, summed over both bases
@@ -136,6 +145,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         console2.log("band-rejected buys / blocked exits", handler.nBandBuys(), handler.nBandExits());
         console2.log("replays / of a mirrored tx", handler.nReplays(), handler.nReplaysOfMirrored());
         console2.log("unauthorized attempts", handler.nUnauthorized());
+        console2.log("out-of-band buys / in-band tracked", handler.nOutOfBand(), handler.nInBandTracked());
         console2.log(
             "token withdraws / that clamped inventory",
             handler.nOwnerWithdrawTokens(),

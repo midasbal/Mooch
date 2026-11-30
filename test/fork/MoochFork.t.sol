@@ -326,6 +326,12 @@ contract MoochForkTest is Test, MoochDeploy {
 
     function test_F2_wholePipelineOnRealContracts() public {
         _deployAll();
+        // the real callback proxy answers `debt`, which `health` and `coverDebt` depend on
+        MoochVault.Health memory h = vault.health(BASE_WETH);
+        assertTrue(h.proxyDebtKnown, "the real proxy's debt is readable");
+        assertEq(h.proxyDebt, 0);
+        vm.prank(makeAddr("anyone"));
+        vault.coverDebt(); // nothing owed: reads the real proxy and moves nothing
         // ---- the leader buys with WETH on the real pool
         Vm.Log[] memory logs = _leaderSwapOnBase(router, true, 0.005 ether);
         uint256 leaderGot = IERC20Like(tok).balanceOf(leader);
