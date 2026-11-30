@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.29;
 
+import {MoochVaultAnyPool} from "./utils/MoochVaultAnyPool.sol";
 import {Vm} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
@@ -133,7 +134,7 @@ abstract contract LegsGateBase is V4Fixture {
         tokens[1] = address(Y);
         tokens[2] = address(Z);
         w = new MoochWatcher(ORIGIN, DEST, leader, address(pmU), tokens, 650_000, address(this));
-        vault = new MoochVault(
+        vault = new MoochVaultAnyPool(
             IPayable(payable(proxy)),
             address(w),
             pmB,

@@ -87,13 +87,12 @@ contract MoochWatcher is AbstractReactive {
     ///         sets aside `_extraGas` (80,000) for its own accounting and `_maxChargeGas` (50,000) for settling payment, 130k
     ///         in all (read from the proxy on 2026-11-18; the values are per-proxy and owner-changeable, so re-read them
     ///         before deployment). A request of 650,000 therefore forwards 520,000 to the vault. How much an exit needs
-    ///         depends on the vault's POOL, because a swap pays for every initialized tick it crosses. Measured on a Base
-    ///         Sepolia fork with the deployed test tokens: in the pool the deploy script requires (tick spacing 1,000, deep),
-    ///         the heaviest exit found needs 403,000 to run. Two attempts crossing one such tick, with a holding too large
-    ///         for that pool rule, need 472,000. In an ordinary pool there is no such bound: enough initialized ticks on the
-    ///         path and a large exit does not fit at all (see the vault's "Partial exits"). Heavier tokens cost more.
-    ///         Reactive bills on gas used plus a fixed surcharge, not gas requested, so the higher ceiling costs nothing at
-    ///         steady state.
+    ///         depends on the vault's POOL, because a swap pays for every initialized tick it crosses; the vault accepts only
+    ///         pools and settings under which one exit attempt crosses at most one (its "Containment" notes). Measured on a
+    ///         Base Sepolia fork with the deployed test tokens, in a deep pool at tick spacing 1,000: the heaviest exit found
+    ///         needs 403,000 to run. Two attempts crossing one such tick, with a holding too large for one sale, need
+    ///         472,000. Heavier tokens cost more. Reactive bills on gas used plus a fixed surcharge, not gas requested, so
+    ///         the higher ceiling costs nothing at steady state.
     uint64 public constant MIN_CALLBACK_GAS = 650_000;
     /// @notice Maximum callback gas limit, kept at the 900k react cap.
     uint64 public constant MAX_CALLBACK_GAS = 900_000;

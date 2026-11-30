@@ -894,7 +894,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             } catch {}
         } else if (kind == 2) {
             vm.prank(sender);
-            try e.vault.executeSwap(address(e.toks[0]), address(e.toks[2]), 3000, 60, 1e15, 0, 0) {
+            try e.vault.executeSwap(address(e.toks[0]), address(e.toks[2]), 3000, 1000, 1e15, 0, 0) {
                 succeeded = true;
             } catch {}
         } else if (kind == 3) {
@@ -1002,9 +1002,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     }
 
     function _randomLimits(uint256 s) internal pure returns (MoochVault.Limits memory l) {
-        l.maxSlippageBps = uint16(50 + _r(s, 1) % 951);
+        l.maxSlippageBps = uint16(50 + _r(s, 1) % 451); // the real vault: at most 500, exits and so buys
         if (_r(s, 2) % 4 == 0) l.perTokenMaxSlippageBps = uint16(20 + _r(s, 3) % 500);
-        l.exitSlippageBps = uint16(l.maxSlippageBps + _r(s, 4) % (1_001 - l.maxSlippageBps));
+        l.exitSlippageBps = uint16(l.maxSlippageBps + _r(s, 4) % (501 - l.maxSlippageBps));
         if (_r(s, 5) % 6 == 0) l.exitLeaderFloorBps = uint16(100 + _r(s, 6) % 4_900);
         l.perTradeCap = 1e16 + _r(s, 7) % 2e18;
         if (_r(s, 8) % 3 == 0) l.perTokenCap = 1e17 + _r(s, 9) % 8e18;
@@ -1086,9 +1086,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             e.vault.configureBase(e.remotes[1], address(e.toks[1]), 18, _randomLimits(s));
             ghostBaseActive[e.remotes[1]] = true;
         }
-        e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[0], 3000, 60);
-        e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[1], 3000, 60);
-        e.vault.configureToken(e.remotes[3], address(e.toks[3]), 18, e.remotes[0], 3000, 60);
+        e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[0], 3000, 1000);
+        e.vault.configureToken(e.remotes[2], address(e.toks[2]), 18, e.remotes[1], 3000, 1000);
+        e.vault.configureToken(e.remotes[3], address(e.toks[3]), 18, e.remotes[0], 3000, 1000);
         ghostPool[e.remotes[2]][e.remotes[0]] = true;
         ghostPool[e.remotes[2]][e.remotes[1]] = true;
         ghostPool[e.remotes[3]][e.remotes[0]] = true;

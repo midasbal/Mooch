@@ -18,6 +18,11 @@ contract MoochContainmentTest is GasPathFixture {
     uint256 internal constant L = 1e20;
     int24 internal constant S = 1000;
 
+    /// @dev These run on the REAL vault. The one test that goes beyond its rules says so and switches to the override.
+    function setUp() public {
+        realVault = true;
+    }
+
     /// @dev Own liquidity L over [-30000, 30000], and a holding of one fortieth of the base reserve at the buy price 1.
     function _contained(bool t0, uint24 fee, uint16 exitSlippageBps) internal {
         _setupSpacing(L, t0, fee, S);
@@ -88,9 +93,11 @@ contract MoochContainmentTest is GasPathFixture {
         _wholeHolding(false, 6_931);
     }
 
-    /// @dev The amount sold bounds the walk even when the price floor would allow far more than one spacing: the widest
-    ///      exit tolerance (a floor walk of about 2,000 ticks), and a 0.05 percent pool (about 1,013 ticks at 5 percent).
-    function test_containment_doesNotRestOnTheSlippageSettingOrTheFee() public {
+    /// @dev BEYOND THE DEPLOYED VAULT'S RULES (test override): the amount sold also bounds the walk on its own, where the
+    ///      price floor would allow more than one spacing: a 10 percent exit tolerance (a floor walk of about 2,000 ticks)
+    ///      and a 0.05 percent pool (about 1,013 ticks at 5 percent). The real vault refuses both settings.
+    function test_containment_beyondTheRules_theAmountAloneBoundsTheWalk() public {
+        realVault = false;
         _contained(true, 3000, 1000);
         _everyBoundary();
         _priceOfTokenAt(true, 90);
@@ -150,15 +157,10 @@ contract MoochContainmentTest is GasPathFixture {
     }
 
     /// @dev Random third-party liquidity of any size on any boundaries, any spot, the token's price from 25 percent down to
-    ///      doubled, both orderings, a narrow and a wide exit tolerance.
-    function testFuzz_containment_thirdPartyLiquidityNeverStopsAFullExit(
-        uint256 seed,
-        bool t0,
-        int24 rise,
-        bool wide
-    ) public {
+    ///      doubled, both orderings, at the widest exit tolerance the vault accepts.
+    function testFuzz_containment_thirdPartyLiquidityNeverStopsAFullExit(uint256 seed, bool t0, int24 rise) public {
         rise = int24(bound(rise, -2_876, 6_931));
-        _contained(t0, 3000, wide ? 1000 : 500);
+        _contained(t0, 3000, 500);
         _everyBoundary();
         for (uint256 i = 0; i < seed % 8; i++) {
             uint256 x = uint256(keccak256(abi.encode(seed, i)));

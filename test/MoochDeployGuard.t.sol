@@ -10,6 +10,8 @@ import {PoolId} from "v4-core/types/PoolId.sol";
 import {MoochDeploy} from "../script/MoochDeploy.s.sol";
 import {MoochVault} from "../src/MoochVault.sol";
 import {GasPathFixture} from "./utils/GasPathFixture.sol";
+import {MockERC20} from "./utils/MockERC20.sol";
+import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
 
 /// @dev The deploy script's containment check, reached through a harness.
 contract GuardHarness is MoochDeploy {
@@ -29,8 +31,8 @@ contract GuardHarness is MoochDeploy {
         return _tickSlot(id, tick);
     }
 
-    function floorWalk(uint24 fee, uint16 slip) external pure returns (uint256) {
-        return _floorWalkTicks(fee, slip);
+    function anExitCanFill(uint24 fee, uint16 slip) external pure returns (bool) {
+        return _anExitCanFill(fee, slip);
     }
 }
 
@@ -179,26 +181,72 @@ contract MoochDeployGuardTest is GasPathFixture {
         );
     }
 
-    function test_guard_theFloorWalk() public {
-        assertApproxEqAbs(guard.floorWalk(3000, 500), 964, 1);
-        assertApproxEqAbs(guard.floorWalk(500, 500), 1_014, 1);
-        assertEq(guard.floorWalk(10_000, 100), 0, "a tolerance at the fee: nothing can fill");
+    function _slippage(uint16 buy, uint16 exit) internal view returns (MoochVault.Limits memory l) {
+        l = _limitsAsDeployed();
+        l.maxSlippageBps = buy;
+        l.exitSlippageBps = exit;
+    }
+
+    function test_guard_theVaultsFeeAndSlippageRules() public {
         _pool(ENOUGH, true, 1000);
         MoochDeploy.PoolShape memory s = _shape(true);
         MoochVault.Limits memory l = _limitsAsDeployed();
-        assertEq(
-            guard.refusal(s, 500, 1000, true, l), "the exit slippage lets one sale walk a whole tick spacing"
+        assertEq(guard.refusal(s, 1189, 1000, true, l), "the pool fee is below the vault's minimum");
+        assertEq(guard.refusal(s, 1190, 1000, true, l), "");
+        string memory cap = "the slippage limits are outside the vault's cap";
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(300, 501)), cap);
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(501, 500)), cap, "a buy tolerance wider than the exit");
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(501, 501)), cap);
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(500, 500)), "");
+    }
+
+    /// @dev A tolerance at or within 1 bp of the fee can never fill. At a 0.3 percent fee, 31 bps lands on it exactly.
+    function test_guard_aToleranceThatCannotClearTheFee() public {
+        _pool(ENOUGH, true, 1000);
+        MoochDeploy.PoolShape memory s = _shape(true);
+        string memory why = "the exit slippage does not clear the pool fee: no exit could fill";
+        assertEq(guard.refusal(s, 10_000, 1000, true, _slippage(50, 100)), why);
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(31, 31)), why);
+        assertEq(guard.refusal(s, 3000, 1000, true, _slippage(32, 32)), "");
+        assertFalse(guard.anExitCanFill(3000, 31));
+        assertTrue(guard.anExitCanFill(3000, 32));
+    }
+
+    /// @dev The script's constants match the vault's, shown by behaviour: on fee and slippage, the script refuses exactly
+    ///      what the REAL vault refuses.
+    function test_guard_agreesWithTheRealVaultAtEveryBoundary() public {
+        _pool(ENOUGH, true, 1000);
+        MoochDeploy.PoolShape memory s = _shape(true);
+        MoochVault real = new MoochVault(
+            IPayable(payable(proxy)), watcherAddr, pm, owner, leader, address(weth), rWeth, 18, _limitsAsDeployed()
         );
-        l.exitSlippageBps = 517;
-        assertEq(
-            guard.refusal(s, 3000, 1000, true, l), "the exit slippage lets one sale walk a whole tick spacing"
-        );
-        l.exitSlippageBps = 515;
-        assertEq(guard.refusal(s, 3000, 1000, true, l), "");
-        assertEq(
-            guard.refusal(s, 10_000, 1000, true, _tolerance(100)),
-            "the exit slippage does not clear the pool fee: no exit could fill"
-        );
+        uint24[4] memory fees = [uint24(1188), 1189, 1190, 1191];
+        for (uint256 i = 0; i < 4; i++) {
+            MockERC20 t = _token("N", 18);
+            pm.initialize(_key(address(weth), address(t), fees[i], 1000), SQRT_1_1);
+            vm.prank(owner);
+            bool vaultTakes = true;
+            try real.configureToken(address(t), address(t), 18, rWeth, fees[i], 1000) {}
+            catch {
+                vaultTakes = false;
+            }
+            bool scriptTakes = bytes(guard.refusal(s, fees[i], 1000, true, _limitsAsDeployed())).length == 0;
+            assertEq(scriptTakes, vaultTakes, "fee");
+            assertEq(vaultTakes, fees[i] >= guard.MIN_POOL_FEE());
+        }
+        uint16[2][6] memory pairs =
+            [[uint16(300), 499], [uint16(300), 500], [uint16(300), 501], [uint16(500), 500], [uint16(501), 500], [uint16(501), 501]];
+        for (uint256 i = 0; i < 6; i++) {
+            MoochVault.Limits memory l = _slippage(pairs[i][0], pairs[i][1]);
+            vm.prank(owner);
+            bool vaultTakes = true;
+            try real.setLimits(rWeth, l) {}
+            catch {
+                vaultTakes = false;
+            }
+            assertEq(bytes(guard.refusal(s, 3000, 1000, true, l)).length == 0, vaultTakes, "slippage");
+        }
+        assertEq(guard.MAX_EXIT_SLIPPAGE_BPS(), 500);
     }
 
     function _tolerance(uint16 bps) internal view returns (MoochVault.Limits memory l) {
@@ -261,6 +309,7 @@ contract MoochDeployGuardTest is GasPathFixture {
     /// @dev What the check accepts, the vault sells in one sale: the deploy limits, a full holding, the exit delivered
     ///      with the callback's real gas.
     function test_guard_anAcceptedPoolLetsAFullHoldingExitInOneSale() public {
+        realVault = true;
         _pool(ENOUGH, true, 1000);
         _own(-30_000, 30_000);
         _accepted(true);

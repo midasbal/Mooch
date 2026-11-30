@@ -49,22 +49,22 @@ contract MoochVaultInvariantTest is V4Fixture {
             env.toks[i] = toks[i];
             env.remotes[i] = remotes[i];
         }
-        env.pools[0] = _key(address(toks[0]), address(toks[2]), 3000, 60);
-        env.pools[1] = _key(address(toks[1]), address(toks[2]), 3000, 60);
-        env.pools[2] = _key(address(toks[0]), address(toks[3]), 3000, 60);
+        env.pools[0] = _key(address(toks[0]), address(toks[2]), 3000, 1000);
+        env.pools[1] = _key(address(toks[1]), address(toks[2]), 3000, 1000);
+        env.pools[2] = _key(address(toks[0]), address(toks[3]), 3000, 1000);
         _seed(pm, router, env.pools[0], env.marketMaker, 1e23, 0);
         _seed(pm, router, env.pools[1], env.marketMaker, 1e23, 0);
         _seed(pm, router, env.pools[2], env.marketMaker, 2e19, 0); // thin
 
-        MoochVault.Limits memory lim = MoochVault.Limits(300, 0, 0, 0, 800, 0, 1e18, 0, 0, 0, 0, 0);
+        MoochVault.Limits memory lim = MoochVault.Limits(300, 0, 0, 0, 500, 0, 1e18, 0, 0, 0, 0, 0);
         vault = new MoochVault(
             IPayable(payable(env.proxy)), env.watcher, pm, env.owner, env.leader, address(toks[0]), remotes[0], 18, lim
         );
         vm.startPrank(env.owner);
         vault.configureBase(remotes[1], address(toks[1]), 18, lim);
-        vault.configureToken(remotes[2], address(toks[2]), 18, remotes[0], 3000, 60);
-        vault.configureToken(remotes[2], address(toks[2]), 18, remotes[1], 3000, 60);
-        vault.configureToken(remotes[3], address(toks[3]), 18, remotes[0], 3000, 60);
+        vault.configureToken(remotes[2], address(toks[2]), 18, remotes[0], 3000, 1000);
+        vault.configureToken(remotes[2], address(toks[2]), 18, remotes[1], 3000, 1000);
+        vault.configureToken(remotes[3], address(toks[3]), 18, remotes[0], 3000, 1000);
         vault.setEnabled(true);
         vm.stopPrank();
 

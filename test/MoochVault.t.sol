@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.29;
 
+import {MoochVaultAnyPool} from "./utils/MoochVaultAnyPool.sol";
 import {Vm, stdStorage, StdStorage} from "forge-std/Test.sol";
 import {console2} from "forge-std/console2.sol";
 import {Pool} from "v4-core/libraries/Pool.sol";
@@ -73,7 +74,7 @@ contract MoochVaultTest is V4Fixture {
         kPool = _key(address(weth), address(tok), 3000, 60);
         _seed(pm, router, kPool, lp, 1e24, 0);
 
-        vault = new MoochVault(
+        vault = new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         vm.startPrank(owner);
@@ -193,7 +194,7 @@ contract MoochVaultTest is V4Fixture {
     }
 
     function test_mirroringStartsDisabled() public {
-        MoochVault fresh = new MoochVault(
+        MoochVault fresh = new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         assertFalse(fresh.enabled());
@@ -201,31 +202,31 @@ contract MoochVaultTest is V4Fixture {
 
     function test_constructor_rejectsBadArguments() public {
         vm.expectRevert(MoochVault.ZeroAddress.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(address(0))), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         vm.expectRevert(MoochVault.ZeroAddress.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(proxy)), address(0), pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         vm.expectRevert(MoochVault.ZeroAddress.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, address(0), leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         vm.expectRevert(MoochVault.ZeroAddress.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, address(0), address(weth), rWeth, 18, _limits(CAP, 100)
         );
         vm.expectRevert(MoochVault.ZeroAddress.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), address(0), 18, _limits(CAP, 100)
         );
         vm.expectRevert(abi.encodeWithSelector(MoochVault.DecimalsMismatch.selector, 18, 6));
-        new MoochVault(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 6, _limits(CAP, 100));
+        new MoochVaultAnyPool(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 6, _limits(CAP, 100));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        new MoochVault(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(0, 100));
+        new MoochVaultAnyPool(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(0, 100));
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        new MoochVault(
+        new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 1001)
         );
     }
@@ -2821,7 +2822,7 @@ contract MoochVaultTest is V4Fixture {
         MoochVault.Limits memory l = _limits(CAP, 100);
         l.maxDrawdown = type(uint256).max;
         vm.expectRevert(MoochVault.InvalidLimits.selector);
-        new MoochVault(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, l);
+        new MoochVaultAnyPool(IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, l);
     }
 
     function mulDivExt(uint256 a, uint256 b, uint256 d) external pure returns (uint256) {
@@ -2930,7 +2931,7 @@ contract MoochVaultTest is V4Fixture {
         assertEq(vault.exitBandBps(rWeth), vault.EXIT_BAND_DEFAULT_BPS());
         assertEq(vault.EXIT_BAND_DEFAULT_BPS(), 2_000);
         assertEq(vault.MIN_EXIT_BAND_BPS(), 1_000);
-        MoochVault fresh = new MoochVault(
+        MoochVault fresh = new MoochVaultAnyPool(
             IPayable(payable(proxy)), watcher, pm, owner, leader, address(weth), rWeth, 18, _limits(CAP, 100)
         );
         assertEq(fresh.refBandBps(rWeth), 2_000, "the constructor's base gets the defaults");

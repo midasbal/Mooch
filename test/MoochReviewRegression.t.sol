@@ -11,7 +11,10 @@ import {GasPathFixture} from "./utils/GasPathFixture.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 
 /// @dev The reproductions of the review of the partial-exit change, kept as regression tests. `_fixed_` asserts the
-///      repaired behaviour; `_limit_` asserts a limit that is documented and NOT repaired.
+///      repaired behaviour; `_limit_` asserts a limit that is documented and NOT repaired in the exit logic.
+///      These run on the TEST-ONLY vault with the containment rules off (tick spacing 60). The deployed vault refuses
+///      such pools, which is how F1 is now prevented (MoochEnforcement.t.sol); the tests record what the exit logic does
+///      there, and why the rule exists.
 contract MoochReviewRegressionTest is GasPathFixture {
     uint256 internal constant L = 1e20;
     uint256 internal constant CAPACITY = uint256(MoochVault.SkipReason.CapacityExceeded);

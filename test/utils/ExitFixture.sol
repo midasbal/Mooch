@@ -11,6 +11,7 @@ import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
 import {MoochVault} from "../../src/MoochVault.sol";
 import {PROVENANCE_LEGS} from "../../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./MockERC20.sol";
+import {MoochVaultAnyPool} from "./MoochVaultAnyPool.sol";
 import {MockCallbackProxy} from "./MockCallbackProxy.sol";
 import {TestRouter} from "./TestRouter.sol";
 import {PriceTool} from "./PriceTool.sol";
@@ -36,6 +37,10 @@ abstract contract ExitFixture is V4Fixture {
         uint256 residualEvents;
         uint256 residual; // the last residual amount reported
     }
+
+    /// @dev False (the default): the test-only vault without containment rules, so ordinary pools can be used. True: the
+    ///      real vault, with its second pool at a spacing it accepts. Set it before `_setup`.
+    bool internal realVault;
 
     IPoolManager internal pm;
     TestRouter internal router;
@@ -85,22 +90,27 @@ abstract contract ExitFixture is V4Fixture {
         _fund(tok, mm, address(router), 1e33);
         _fund(tokB, mm, address(router), 1e33);
         k = _key(address(weth), address(tok), fee, spacing);
-        kB = _key(address(weth), address(tokB), 3000, 60);
+        int24 spacingB = realVault ? int24(1000) : int24(60);
+        kB = _key(address(weth), address(tokB), 3000, spacingB);
         pm.initialize(k, SQRT_1_1);
         int24 wide = (6000 / spacing) * spacing;
         vm.prank(mm);
         router.modify(k, -wide, wide, int256(liquidity));
         _seed(pm, router, kB, mm, 1e26, 0);
         vm.etch(proxy, address(new MockCallbackProxy()).code);
-        vault = new MoochVault(
-            IPayable(payable(proxy)), watcherAddr, pm, owner, leader, address(weth), rWeth, 18, _limits(liquidity / 200)
-        );
+        vault = _newVault(_limits(liquidity / 200));
         vm.startPrank(owner);
         vault.configureToken(rTok, address(tok), 18, rWeth, fee, spacing);
-        vault.configureToken(rTokB, address(tokB), 18, rWeth, 3000, 60);
+        vault.configureToken(rTokB, address(tokB), 18, rWeth, 3000, spacingB);
         vault.setEnabled(true);
         vm.stopPrank();
         weth.mint(address(vault), 1e30);
+    }
+
+    function _newVault(MoochVault.Limits memory l) internal returns (MoochVault) {
+        IPayable p = IPayable(payable(proxy));
+        if (realVault) return new MoochVault(p, watcherAddr, pm, owner, leader, address(weth), rWeth, 18, l);
+        return new MoochVaultAnyPool(p, watcherAddr, pm, owner, leader, address(weth), rWeth, 18, l);
     }
 
     // ------------------------------------------------------------------ the pool

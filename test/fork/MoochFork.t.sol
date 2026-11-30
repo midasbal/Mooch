@@ -8,6 +8,7 @@ import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {Currency} from "v4-core/types/Currency.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
 import {PoolId, PoolIdLibrary} from "v4-core/types/PoolId.sol";
+import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {IReactive} from "reactive-lib-omni/interfaces/IReactive.sol";
 import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
@@ -32,7 +33,9 @@ interface IERC20Like {
     function decimals() external view returns (uint8);
 }
 
-/// @dev Fork-based validation against the REAL deployed contracts. Skipped unless both RPC endpoints are configured
+/// @dev Fork-based validation against the REAL deployed contracts, with the REAL vault (deployed by the deploy script). The
+///      vault trades only pools with tick spacing at least 1,000, and none exists yet for these pairs on Base Sepolia, so
+///      each test creates one on the fork, for the same two real tokens, at the live pool's current price. Skipped unless both RPC endpoints are configured
 ///      (`BASE_SEPOLIA_RPC`, `LASNA_RPC`). Nothing here sends a transaction to a live network: a fork is a local copy.
 ///      Addresses come from the official deployment sources: Uniswap v4 deployments page (Base Sepolia), Reactive's
 ///      Origins and Destinations page (callback proxy) and the Reactive system contract address.
@@ -44,8 +47,9 @@ contract MoochForkTest is Test, MoochDeploy {
     address constant BASE_PM = 0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408;
     address constant BASE_PROXY = 0x476F44b11F5C942c58f4c8E3d0300E5710743585;
     address constant BASE_WETH = 0x4200000000000000000000000000000000000006;
-    // Hookless WETH pools that exist on Base Sepolia with active liquidity (found by scanning Initialize logs).
-    // TEST_V1: a plain ERC20, 1.2% fee pool with about 4e21 of liquidity: the pool the dry run trades against.
+    // Hookless WETH pools that exist on Base Sepolia with active liquidity (found by scanning Initialize logs). Their tick
+    // spacings are below the vault's minimum: they give each test's own pool its price.
+    // TEST_V1: a plain ERC20, 1.2% fee pool with about 4e21 of liquidity.
     address constant TEST_V1 = 0xBB7FE630aCF5f482A76b145A6969465376373d78;
     // MEME: a compliance and vote-checkpoint token whose transfer alone costs about 600k gas. Used to show the gas effect.
     address constant MEME = 0xa6EDf18899449715A93503c5F4D251Ce0D837869;
@@ -59,7 +63,9 @@ contract MoochForkTest is Test, MoochDeploy {
     uint256 lasnaFork;
     address tok = TEST_V1; // the token traded in the current test
     uint24 poolFee = 12_000;
-    int24 poolTs = 200;
+    int24 liveTs = 200; // the live pool's tick spacing
+    int24 constant POOL_TS = 1_000; // the pool each test creates and trades
+    address liquidityProvider = makeAddr("liquidityProvider");
     address leader = makeAddr("leader");
     address deployer = makeAddr("deployer");
 
@@ -71,9 +77,65 @@ contract MoochForkTest is Test, MoochDeploy {
         lasnaFork = vm.createFork(l);
     }
 
-    function _key() internal view returns (PoolKey memory) {
+    function _keyAt(int24 tickSpacing) internal view returns (PoolKey memory) {
         (address a, address c) = BASE_WETH < tok ? (BASE_WETH, tok) : (tok, BASE_WETH);
-        return PoolKey(Currency.wrap(a), Currency.wrap(c), poolFee, poolTs, IHooks(address(0)));
+        return PoolKey(Currency.wrap(a), Currency.wrap(c), poolFee, tickSpacing, IHooks(address(0)));
+    }
+
+    /// @dev The pool under test.
+    function _key() internal view returns (PoolKey memory) {
+        return _keyAt(POOL_TS);
+    }
+
+    /// @dev On the Base fork: create the spacing-1,000 pool at the live pool's price and seed it with a base-side virtual
+    ///      reserve of 20 WETH, about the live TEST_V1 pool's depth, over about 10,000 ticks each side. WETH is wrapped from
+    ///      fork ether. TEST_V1 is a plain ERC20 and its balance is set directly. MEME keeps vote checkpoints, so a balance
+    ///      set that way does not transfer: it is bought from the live pool, through the token's own transfers.
+    function _createPool() internal {
+        assertEq(block.chainid, BASE_ID);
+        IPoolManager pm = IPoolManager(BASE_PM);
+        (uint160 sqrtP, int24 tick,,) = pm.getSlot0(_keyAt(liveTs).toId());
+        assertTrue(sqrtP != 0, "the live pool this one takes its price from");
+        PoolKey memory k = _key();
+        (uint160 already,,,) = pm.getSlot0(k.toId());
+        assertEq(already, 0, "no such pool on the live chain yet");
+        pm.initialize(k, sqrtP);
+
+        TestRouter lpRouter = new TestRouter(pm);
+        vm.deal(liquidityProvider, 100 ether);
+        vm.startPrank(liquidityProvider);
+        IWETH(BASE_WETH).deposit{value: 60 ether}();
+        IWETH(BASE_WETH).approve(address(lpRouter), type(uint256).max);
+        IERC20Like(tok).approve(address(lpRouter), type(uint256).max);
+        vm.stopPrank();
+        if (tok == MEME) {
+            TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+            h[0] = TestRouter.Hop(_keyAt(liveTs), true, 20 ether); // WETH is currency0
+            vm.prank(liquidityProvider);
+            lpRouter.swapPath(h);
+        } else {
+            deal(tok, liquidityProvider, 2_000_000 ether);
+        }
+        assertTrue(BASE_WETH < tok);
+        int24 mid = (tick / POOL_TS) * POOL_TS;
+        uint256 liquidity = FullMath.mulDiv(20 ether, sqrtP, 1 << 96); // base is currency0: reserve = L / sqrtP
+        vm.prank(liquidityProvider);
+        lpRouter.modify(k, mid - 10_000, mid + 11_000, int256(liquidity));
+    }
+
+    /// @dev The pool under test as the deploy script's second check sees it.
+    function _scriptRefusal() internal view returns (string memory) {
+        IPoolManager pm = IPoolManager(BASE_PM);
+        PoolKey memory k = _key();
+        PoolShape memory shape;
+        (shape.sqrtP, shape.tick,,) = pm.getSlot0(k.toId());
+        shape.liquidity = pm.getLiquidity(k.toId());
+        bool tokenIs0 = tok < BASE_WETH;
+        (int24 near, int24 far) = _boundariesAhead(shape.tick, POOL_TS, tokenIs0);
+        bytes32 id = PoolId.unwrap(k.toId());
+        shape.netNear = int128(int256(uint256(pm.extsload(_tickSlot(id, near))) >> 128));
+        shape.netFar = int128(int256(uint256(pm.extsload(_tickSlot(id, far))) >> 128));
+        return _containmentRefusal(shape, poolFee, POOL_TS, tokenIs0, defaultLimits());
     }
 
     // ------------------------------------------------------------------ feasibility facts
@@ -84,6 +146,7 @@ contract MoochForkTest is Test, MoochDeploy {
         assertGt(BASE_PM.code.length, 0, "PoolManager has code");
         assertGt(BASE_PROXY.code.length, 0, "callback proxy has code");
         IPoolManager pm = IPoolManager(BASE_PM);
+        _createPool();
         PoolKey memory k = _key();
         (uint160 sqrtP, int24 tick,,) = pm.getSlot0(k.toId());
         uint128 liq = pm.getLiquidity(k.toId());
@@ -93,6 +156,7 @@ contract MoochForkTest is Test, MoochDeploy {
         assertTrue(sqrtP != 0, "pool initialized");
         assertGt(liq, 0, "active liquidity");
         assertEq(IERC20Like(tok).decimals(), 18);
+        assertEq(_scriptRefusal(), "", "the deploy script accepts the pool");
         vm.selectFork(lasnaFork);
         assertEq(block.chainid, LASNA_ID);
         assertGt(SYSTEM_ADDR.code.length, 0, "Reactive system contract has code on Lasna");
@@ -238,7 +302,7 @@ contract MoochForkTest is Test, MoochDeploy {
         c.remoteToken = tok;
         c.tokenDecimals = 18;
         c.fee = poolFee;
-        c.tickSpacing = poolTs;
+        c.tickSpacing = POOL_TS;
         c.limits = defaultLimits();
         c.enable = true;
     }
@@ -255,6 +319,7 @@ contract MoochForkTest is Test, MoochDeploy {
         vm.deal(address(this), 10 ether);
         watcher = _deployWatcher(_watcherConfig(BASE_ID, BASE_PM, leader, BASE_WETH, tok));
         vm.selectFork(baseFork);
+        _createPool();
         vault = _deployVault(_vaultConfig(address(watcher)));
         vm.selectFork(lasnaFork);
         assertEq(address(vault).code.length, 0, "the vault does not exist on the Reactive network");
@@ -488,6 +553,9 @@ contract MoochForkTest is Test, MoochDeploy {
         assertEq(h.proxyDebt, 0);
         vm.prank(makeAddr("anyone"));
         vault.coverDebt(); // nothing owed: reads the real proxy and moves nothing
+        // the live pool for this pair has tick spacing 200: the deployed vault refuses it
+        vm.expectRevert(MoochVault.OutsideContainment.selector);
+        vault.configureToken(tok, tok, 18, BASE_WETH, poolFee, liveTs);
         // ---- the leader buys with WETH on the real pool
         Vm.Log[] memory logs = _leaderSwapOnBase(router, true, 0.005 ether);
         uint256 leaderGot = IERC20Like(tok).balanceOf(leader);
@@ -578,7 +646,7 @@ contract MoochForkTest is Test, MoochDeploy {
         // MEME is a compliance and vote-checkpoint token: its transfer costs about 600k gas inside the PoolManager's take.
         tok = MEME;
         poolFee = 3000;
-        poolTs = 60;
+        liveTs = 60;
         _deployAll();
         vm.selectFork(baseFork);
         Relayed memory buy = _relayToWatcher(_leaderSwapOnBase(router, true, 0.005 ether));

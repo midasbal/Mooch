@@ -6,7 +6,6 @@ import {console2} from "forge-std/console2.sol";
 import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {PoolIdLibrary, PoolId} from "v4-core/types/PoolId.sol";
-import {TickMath} from "v4-core/libraries/TickMath.sol";
 import {SwapParams} from "v4-core/types/PoolOperation.sol";
 import {BalanceDelta} from "v4-core/types/BalanceDelta.sol";
 import {IUnlockCallback} from "v4-core/interfaces/callback/IUnlockCallback.sol";
@@ -67,12 +66,14 @@ abstract contract MoochDeploy is Script {
 
     // ------------------------------------------------------------------ the pool the deployment accepts
 
-    /// @dev A swap pays gas for every initialized tick it crosses, and the vault does not bound how many that is (see the
-    ///      vault's "Partial exits" notes). The deployment is contained by its pool instead: with this tick spacing, and own
-    ///      liquidity this many times the largest holding, one sale walks less than one spacing and meets at most one
-    ///      initialized tick, whatever others add. The vault does not enforce any of this: these are checks at deploy and
-    ///      `check()` time, on the state of that moment.
+    /// @dev The vault itself enforces the containment rules on pools and slippage (see its "Containment" notes). These
+    ///      checks are the second line, run before the vault exists and again by `check()`. `MIN_POOL_FEE` and
+    ///      `MAX_EXIT_SLIPPAGE_BPS` equal the vault's (internal) constants. The spacing is stricter here: exactly the
+    ///      vault's minimum of 1,000. The DEPTH rule is checked here only, on the state of that moment: the vault does not
+    ///      enforce it. Own liquidity this many times the largest holding lets the whole holding exit in one sale.
     int24 public constant REQUIRED_TICK_SPACING = 1_000;
+    uint24 public constant MIN_POOL_FEE = 1_190;
+    uint16 public constant MAX_EXIT_SLIPPAGE_BPS = 500;
     uint256 public constant REQUIRED_DEPTH_MULTIPLE = 40;
     /// @dev How far below the spot the depth must hold: a little over 10 percent of price (1,054 ticks).
     int24 internal constant DEPTH_REACH_TICKS = 1_060;
@@ -107,14 +108,11 @@ abstract contract MoochDeploy is Script {
         return keccak256(abi.encodePacked(int256(tick), bytes32(uint256(state) + 4)));
     }
 
-    /// @dev How many ticks the vault's exit price limit lies from the spot: the walk of a sale too big for the pool.
-    ///      Zero when the exit tolerance does not clear the pool fee, so that no exit could ever fill.
-    function _floorWalkTicks(uint24 fee, uint16 exitSlippageBps) internal pure returns (uint256) {
+    /// @dev False when the exit tolerance does not clear the pool fee (by the vault's 1 bp margin), so that no exit could
+    ///      ever fill. The vault accepts such a setting: its exits would all be refused by the price guard.
+    function _anExitCanFill(uint24 fee, uint16 exitSlippageBps) internal pure returns (bool) {
         uint256 floorRatio = uint256(10_000 - exitSlippageBps) * 1e14;
-        uint256 k = FullMath.mulDivRoundingUp(floorRatio + 1e14, 1_000_000, 1_000_000 - fee);
-        if (k >= 1e18) return 0;
-        int24 t = TickMath.getTickAtSqrtPrice(uint160(FullMath.mulDiv(1 << 96, k, 1e18)));
-        return uint256(int256(-t));
+        return FullMath.mulDivRoundingUp(floorRatio + 1e14, 1_000_000, 1_000_000 - fee) < 1e18;
     }
 
     /// @dev Why this pool and these limits are refused, or the empty string.
@@ -126,14 +124,16 @@ abstract contract MoochDeploy is Script {
         MoochVault.Limits memory l
     ) internal pure returns (string memory) {
         if (tickSpacing != REQUIRED_TICK_SPACING) return "the pool's tick spacing must be 1000";
+        if (fee < MIN_POOL_FEE) return "the pool fee is below the vault's minimum";
+        // a buy tolerance may not be wider than the exit one, so the cap on exits is a cap on buys
+        if (l.exitSlippageBps > MAX_EXIT_SLIPPAGE_BPS || l.maxSlippageBps > l.exitSlippageBps) {
+            return "the slippage limits are outside the vault's cap";
+        }
         uint256 holding = l.maxOpenExposure;
         if (holding == 0) return "maxOpenExposure must be set: the pool depth is judged against it";
         if (l.perTokenCap != 0 && l.perTokenCap < holding) holding = l.perTokenCap;
-        uint256 walk = _floorWalkTicks(fee, l.exitSlippageBps);
-        if (walk == 0) return "the exit slippage does not clear the pool fee: no exit could fill";
-        // the walk ends a rounding tick short of or past this, hence the margin of one
-        if (walk + 1 >= uint256(int256(tickSpacing))) {
-            return "the exit slippage lets one sale walk a whole tick spacing";
+        if (!_anExitCanFill(fee, l.exitSlippageBps)) {
+            return "the exit slippage does not clear the pool fee: no exit could fill";
         }
         // the liquidity that makes the BASE side of the virtual reserve the required multiple of the holding
         uint256 need = holding * REQUIRED_DEPTH_MULTIPLE;
@@ -260,8 +260,8 @@ contract PriceAligner is IUnlockCallback {
 ///      verification read goes through `cast rpc` over `--ffi`, against the RPC named in the environment
 ///      (`LASNA_RPC`, `BASE_SEPOLIA_RPC`, `UNICHAIN_SEPOLIA_RPC`). Reads only; nothing is sent by `check()`.
 ///
-///      The vault step and `check()` also refuse a local pool outside the containment rules above (tick spacing 1000, depth
-///      40 times the holding cap, down to 10 percent below the spot).
+///      The vault step and `check()` also refuse a local pool outside the containment rules above (tick spacing 1000, the
+///      vault's fee and slippage limits, and depth 40 times the holding cap down to 10 percent below the spot).
 ///
 ///      Safety properties, each tested on local forks (see REPORT-build13.md; the containment refusal was added later and
 ///      is tested as a pure function, not through a live run):
