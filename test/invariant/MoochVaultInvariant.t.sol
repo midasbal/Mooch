@@ -11,6 +11,8 @@ import {TestRouter} from "../utils/TestRouter.sol";
 import {V4Fixture} from "../utils/V4Fixture.sol";
 import {MoochVaultHandler, TrackedERC20} from "./MoochVaultHandler.sol";
 import {MockCallbackProxy} from "../utils/MockCallbackProxy.sol";
+import {PriceTool} from "../utils/PriceTool.sol";
+import {SwapProbe} from "../utils/SwapProbe.sol";
 
 /// @dev Bounded stateful invariants for the vault against a real v4 PoolManager: two bases, two mirrored tokens, three
 ///      pools (one of them thin, so fills fail, go partial and move the price). `MoochVaultHandler` also checks each
@@ -36,6 +38,8 @@ contract MoochVaultInvariantTest is V4Fixture {
         env.owner = makeAddr("owner");
         env.leader = makeAddr("leader");
         env.marketMaker = makeAddr("marketMaker");
+        env.tool = new PriceTool(pm);
+        env.probe = new SwapProbe(pm);
 
         string[4] memory names = ["WETH", "USD", "A", "B"];
         for (uint256 i = 0; i < 4; i++) {
@@ -74,7 +78,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         handler = new MoochVaultHandler(env);
 
         targetContract(address(handler));
-        bytes4[] memory sel = new bytes4[](20);
+        bytes4[] memory sel = new bytes4[](21);
         sel[0] = handler.leaderBuy.selector;
         sel[1] = handler.leaderBuyAgain.selector;
         sel[2] = handler.leaderExit.selector;
@@ -95,6 +99,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         sel[17] = handler.setEthLowThreshold.selector;
         sel[18] = handler.coverDebt.selector;
         sel[19] = handler.resetPosition.selector;
+        sel[20] = handler.toggleLiquidity.selector;
         targetSelector(FuzzSelector(address(handler), sel));
     }
 
@@ -114,6 +119,13 @@ contract MoochVaultInvariantTest is V4Fixture {
             uint256 held = vault.inventory(address(toks[0]), address(toks[t]))
                 + vault.inventory(address(toks[1]), address(toks[t]));
             assertLe(held, toks[t].balanceOf(address(vault)), "inventory exceeds balance");
+            for (uint256 b = 0; b < 2; b++) {
+                assertLe(
+                    vault.exitBacklog(address(toks[b]), address(toks[t])),
+                    vault.inventory(address(toks[b]), address(toks[t])),
+                    "backlog exceeds the holding it is part of"
+                );
+            }
         }
         for (uint256 b = 0; b < 2; b++) {
             uint256 sumCost;
@@ -146,6 +158,7 @@ contract MoochVaultInvariantTest is V4Fixture {
         console2.log("replays / of a mirrored tx", handler.nReplays(), handler.nReplaysOfMirrored());
         console2.log("unauthorized attempts", handler.nUnauthorized());
         console2.log("out-of-band buys / in-band tracked", handler.nOutOfBand(), handler.nInBandTracked());
+        console2.log("exit attempts / partial / sold nothing", handler.nExitsAttempted(), handler.nPartialExits());
         console2.log(
             "token withdraws / that clamped inventory",
             handler.nOwnerWithdrawTokens(),

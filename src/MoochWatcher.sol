@@ -53,9 +53,13 @@ import {IMoochVault, PROVENANCE_LEGS} from "./interfaces/IMoochVault.sol";
 ///
 ///      Lifecycle. The parameters of every subscription are stored, so the owner can add or remove followed tokens, pause
 ///      and resume callbacks, retire the watcher (remove every subscription, irreversibly) and take the lREACT reserve
-///      back. The owner cannot touch any vault's funds; the worst it can do is stop the watcher. Ownership moves in two
-///      steps (`transferOwnership`, then `acceptOwnership` from the new account, which needs lREACT for gas on this
-///      network), so it cannot be lost to a mistyped address.
+///      back. The owner cannot touch any vault's funds, but it does steer what the vault is told: pausing, retiring or
+///      draining the watcher cuts the vault's exit signals as well as its buys (sales missed meanwhile leave the vault's
+///      record of the leader too high, and missed buys leave it too low), and changing the followed tokens changes which
+///      legs can pair. This ownership is separate from the vault's: a follower should hold both, and move them together.
+///      A TRANSFER of ownership takes two steps (`transferOwnership`, then `acceptOwnership` from the new account, which
+///      needs lREACT for gas on this network), so a transfer cannot be lost to a mistyped address. The constructor's
+///      `owner_` is taken as given, in one step: a wrong value there locks `setVault` and the reserve.
 ///
 ///      Funding. "Reserve" here means this contract's own lREACT BALANCE. FUND IT BY DIRECT TRANSFER (the constructor's
 ///      value, or a plain send). The system contract charges for each reaction after it returns and, when it holds no
@@ -83,9 +87,10 @@ contract MoochWatcher is AbstractReactive {
     ///         sets aside `_extraGas` (80,000) for its own accounting and `_maxChargeGas` (50,000) for settling payment, 130k
     ///         in all (read from the proxy on 2026-11-18; the values are per-proxy and owner-changeable, so re-read them
     ///         before deployment). A request of 650,000 therefore forwards 520,000 to the vault. The costliest measured vault
-    ///         callback is the first-ever buy with every buy control enabled, 367k in the unit environment, which leaves
-    ///         about 150k of margin. Reactive bills on gas used plus a fixed surcharge, not gas requested, so the higher
-    ///         ceiling costs nothing at steady state.
+    ///         callback is an exit that has to try twice (uneven liquidity). With mock tokens it used about 395k on the
+    ///         deployed Base Sepolia PoolManager (on a fork), and on a local one it needed about 418k to run at all, which
+    ///         leaves about 100k of margin; heavier tokens cost more. Reactive bills on gas used plus a fixed surcharge, not
+    ///         gas requested, so the higher ceiling costs nothing at steady state.
     uint64 public constant MIN_CALLBACK_GAS = 650_000;
     /// @notice Maximum callback gas limit, kept at the 900k react cap.
     uint64 public constant MAX_CALLBACK_GAS = 900_000;
@@ -311,12 +316,12 @@ contract MoochWatcher is AbstractReactive {
     ///         reserve means it can no longer pay for reactions.
     function withdrawReserve(uint256 amount) external onlyOwner {
         if (amount > address(this).balance) revert InsufficientReserve();
-        _observeReserve(); // see a top-up before spending it, so the tiers re-arm
+        _observeReserve(address(this).balance); // see a top-up before spending it, so the tiers re-arm
         address to = OWNER;
         (bool ok,) = payable(to).call{value: amount}("");
         if (!ok) revert WithdrawFailed();
         emit ReserveWithdrawn(to, amount);
-        _observeReserve();
+        _observeReserve(address(this).balance);
     }
 
     // ------------------------------------------------------------------ ownership (two steps)
@@ -354,25 +359,26 @@ contract MoochWatcher is AbstractReactive {
         reserveCriticalThreshold = critical;
         reserveSignalled = ReserveLevel.Ok;
         emit ReserveThresholdsSet(low, critical);
-        _observeReserve();
+        _observeReserve(address(this).balance);
     }
 
     /// @notice Pay this watcher's whole outstanding debt to the system contract from its balance. Anyone may call it, and
     ///         may send lREACT with the call to fund the payment; anything beyond the debt stays here, for the owner.
     ///         Reverts if the balance is below the debt.
     function coverDebt() external payable {
-        _observeReserve(); // see a top-up before spending it
+        // see an earlier top-up before spending it; the value sent with this call only passes through to the system
+        // contract, so it is left out of this first look
+        _observeReserve(address(this).balance - msg.value);
         _coverDebt();
-        _observeReserve();
+        _observeReserve(address(this).balance);
     }
 
     /// @dev Compare the balance with the thresholds and move the signalled tier: an event when it gets worse, silently back
     ///      when it gets better. Never reverts, so it can never cost a reaction. With the signal off it costs one read.
-    function _observeReserve() private {
+    function _observeReserve(uint256 bal) private {
         uint256 low = reserveLowThreshold;
         if (low == 0) return;
         uint256 critical = reserveCriticalThreshold;
-        uint256 bal = address(this).balance;
         ReserveLevel level = bal < critical ? ReserveLevel.Critical : bal < low ? ReserveLevel.Low : ReserveLevel.Ok;
         ReserveLevel last = reserveSignalled;
         if (level == last) return;
@@ -421,7 +427,7 @@ contract MoochWatcher is AbstractReactive {
 
     /// @notice Entry point for subscribed logs, called by the Reactive system contract.
     function react(LogRecord calldata log_) external onlySystem {
-        _observeReserve(); // first, so every billed reaction observes, whatever it goes on to do
+        _observeReserve(address(this).balance); // first, so every billed reaction observes, whatever it goes on to do
         if (log_.chainId != ORIGIN_CHAIN_ID) return;
         // One slot holds the pause state and the block floor; the confirmation path reads it for `vault` anyway.
         uint256 bn = log_.blockNumber;

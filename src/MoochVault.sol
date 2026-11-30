@@ -10,6 +10,9 @@ import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {SafeCast} from "v4-core/libraries/SafeCast.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
+import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {ProtocolFeeLibrary} from "v4-core/libraries/ProtocolFeeLibrary.sol";
+import {PoolId} from "v4-core/types/PoolId.sol";
 
 import {IMoochVault, PROVENANCE_DIRECT} from "./interfaces/IMoochVault.sol";
 import {IERC20Min} from "./interfaces/IERC20Min.sol";
@@ -24,7 +27,7 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      - The owner is the only account that can move funds out, and `withdraw` always pays the owner. The only other way
 ///        value leaves, apart from mirrored swaps, is callback gas: ETH paid to the callback proxy, either collected by the
 ///        proxy or, for an outstanding debt, pushed by anyone through `coverDebt`.
-///      - The only other caller that can make the vault act is the Reactive callback proxy, and only when the callback
+///      - The only other caller that can make the vault TRADE is the Reactive callback proxy, and only when the callback
 ///        comes from the one watcher this vault was deployed against (`_CALLBACK_SENDER`, immutable). The worst a
 ///        compromised or misbehaving watcher can do is cause bad swaps inside the owner's limits: base asset spent per
 ///        trade is capped, swaps must clear a minimum output derived from the leader's own fill price, and the vault
@@ -49,22 +52,24 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///        leader's own notional in base-asset terms, clipped to the base's `perTradeCap` and to what the vault can afford,
 ///        so a follower never buys more than the leader did nor more than the cap. A mirrored SELL is proportional: it sells
 ///        the fraction of the follower's own inventory that the leader sold of the leader's tracked position (see
-///        "Leader position and proportional exits"). The cap limits exposure; exits are never throttled.
+///        "Leader position and proportional exits"). The cap limits exposure; exits are never throttled by the buy limits.
 ///      - Price safety differs by direction, on purpose.
 ///        BUYS are priced against the leader's fill. The minimum output is the leader's fill ratio (amountBought over
 ///        amountSold) times the spend, less `maxSlippageBps`. The leader's price lives on another chain, so nobody on this
 ///        chain can move it: a front-run that pushes this pool against the buy makes the swap miss that floor and the buy
-///        is skipped as a guard trip, which is harmless and makes sandwiching the callback unprofitable. The tolerance
-///        therefore has to absorb normal cross-chain basis and settlement drift as well as execution; a buy more than the
-///        tolerance worse than the leader's price is not followed. A second, wide floor from this pool's own spot also applies (see "Dual floors"). Token decimals must match across chains (enforced when a
+///        is skipped, so the vault never pays the pushed price. The push is still NOT harmless: beyond the reference band it
+///        also keeps the real buy out of the tracked leader position (see "Classify first"), so later partial exits are
+///        sized larger than the leader's true proportion, at worst the whole holding. The tolerance has to absorb normal
+///        cross-chain basis and settlement drift as well as execution; a buy more than the tolerance worse than the leader's
+///        price is not followed. A second, wide floor from this pool's own spot also applies (see "Dual floors"). Token decimals must match across chains (enforced when a
 ///        token is configured), so the leader's raw ratio carries over unchanged.
 ///        EXITS are priced against this pool. Immediately before the swap the vault reads the pool's current price (slot0 of
-///        the v4 PoolManager) and sets the minimum output to the output expected at that mid price less the wider
-///        `exitSlippageBps`, with no leader floor, so a price gap can never block an unwind. The reference is read in the
-///        same callback as the swap, so an exit accepts local execution to guarantee completion: it does not defend against
-///        a front-run or a pool left manipulated by an earlier block. The per-trade cap, the exposure ceiling and the other
-///        buy limits bound what a manipulated pool can cost on the way in; the exit cost is bounded by `exitSlippageBps`
-///        per exit. There is no TWAP and no oracle.
+///        the v4 PoolManager) and requires what is SOLD to average at least that mid price less the wider
+///        `exitSlippageBps`, with no leader floor by default, so a cross-chain price gap does not block an unwind. As much
+///        of the exit as fits above that floor is sold (see "Partial exits"); the rest stays. The reference is read in the
+///        same callback as the swap, so the floor bounds an exit only against the spot it saw: it does not defend against a
+///        front-run or a pool left manipulated by an earlier block, and with the exit band on, such a pre-moved spot can
+///        cost up to about the band plus the tolerance against the leader's price. There is no TWAP and no oracle.
 ///      - Idempotency: each leader transaction is handled at most once (`processed`).
 ///      - Every delivery that is not a trade is an event, so a skipped fill is observable.
 ///      - Three modes. Frozen (`enabled == false`): nothing trades. Exit-only (`exitOnly`): buys skip as `ExitOnly`, exits
@@ -90,10 +95,31 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      EXITS keep the completion-biased local-only floor by default. Per base, `exitLeaderFloorBps` (0 = off, today's
 ///      behavior exactly) adds a second exit floor: the leader's fill ratio (base per token) times the amount sold, less
 ///      that tolerance. With it set an exit must clear BOTH floors, so an exit sandwiched into a price far below what the
-///      leader got skips (`GuardTripped`) instead of dumping. The trade-off is explicit: ON, a cautious owner on a thin pool
-///      trades some completion guarantee (a real cross-chain price gap wider than the tolerance now blocks the unwind until
-///      a later leader sale retries it) for sandwich protection; OFF, exits always complete at whatever the local pool
-///      gives within `exitSlippageBps` of its own spot.
+///      leader got sells nothing (`GuardTripped`) instead of dumping, and only what fits above both is ever sold. The
+///      trade-off is explicit: ON, a cautious owner on a thin pool gives up some completion (a real cross-chain price gap
+///      wider than the tolerance now holds the unwind back until a later leader sale) for sandwich protection; OFF, an exit
+///      sells whatever fits within `exitSlippageBps` of this pool's own spot.
+///
+/// @dev Partial exits
+///      An exit is never all-or-nothing. The swap carries a price limit derived from the floor (`_exitLimits`), so the fill
+///      stops at the boundary; only the input actually consumed leaves the vault, and only that is accounted. With
+///      constant liquidity, one sale takes up to the amount whose average price meets the floor: at 5 percent and a 0.3
+///      percent pool fee, about 4.9 percent of the pool's active reserve of the token. With liquidity so uneven that this
+///      fill would average under the floor, the vault retries once at the stricter limit where every unit clears it, which
+///      sells less. Either way, what is sold averages at or above the floor.
+///      What an exit asked for and did not sell is kept in `exitBacklog` and asked for again, on top of its own share, by
+///      the next leader sale of the token into that base. That covers a partial fill, a fill of nothing (`GuardTripped`) and
+///      a failed swap (`SwapFailed`, `CapacityExceeded`). It does NOT cover an exit the vault refused to try (frozen,
+///      unsupported, out of the exit band, a token-for-token sale): those are not carried, and a later leader buy dilutes
+///      them. The backlog is retried only when the leader sells again; nothing else triggers it.
+///      `ExitResidual` is emitted whenever a leader sale leaves the tracked position at zero while the vault still holds the
+///      token: the leader is out and the vault is not. `withdraw` recovers it at any time, and takes it from the backlog
+///      first.
+///      LIMIT, stated plainly: the floor is relative to the spot at each delivery. If nobody arbitrages the pool back
+///      between leader sales, successive partial exits start from successively lower prices and can walk the pool well
+///      past one tolerance. The exit band is what stops that walk (near its own width from the leader's price); with the
+///      band off, nothing does.
+
 ///
 /// @dev Reference bands (legs-only detection: R7 for buys, the exit band for exits)
 ///      The watcher no longer corroborates a swap against the pool's own Swap log: it reports the leader's net exchange of
@@ -120,34 +146,40 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      vault happened to be unable to buy. So: out of band, `RatioOutOfBand` and the position is untouched, whatever else
 ///      would also have skipped the buy; in band, the position rises and the gates then decide whether to buy. A fill that
 ///      cannot be judged is not tracked either: a token with no configured pool against that base (reported by the gates,
-///      normally `UnsupportedToken`), an unreadable pool price (`SwapFailed`) or an unrepresentable quote
-///      (`MarketUnfillable`). With the band off, or for the exempt provenance, every fill with a configured pool is
-///      tracked. Under-counting is the price: a later sale can be sized as a larger fraction of the vault's holding than the
-///      leader's true fraction, which over-exits and is safe. The verdict uses the spot at delivery, which whoever can move
-///      this pool can move; moving it can drop a real buy from tracking (safe direction), and admitting a phantom needs the
-///      spot pushed to the phantom's price.
-///      An EXIT always lowers the position, because the leader did sell: pool or no pool, and even if the exit band then
-///      skips the trade. That leaves the vault holding inventory with a position that may be zero, and the zero-position
-///      branch sells the whole inventory on the next leader sale of that token.
-///      The softened completion guarantee. Exits are otherwise priced off this pool alone and always complete. With the exit
-///      band on, a legs-detected exit whose implied price is far from this pool's spot is skipped. If the leader has already
-///      left entirely there is no later sale to retry against and the vault keeps the position until the owner acts: `withdraw`
-///      moves the tokens to the owner at any time, at any price. An owner with a thin local pool, which an attacker can move
-///      cheaply, should widen the exit band or turn it off, because the band makes the exit depend on this pool's spot.
+///      normally `UnsupportedToken`), an unreadable pool price (`SwapFailed`), a pool with no active liquidity, whose price
+///      anyone can move without trading a token (`MarketUnfillable`), or an unrepresentable quote (`MarketUnfillable`).
+///      With the band off, or for the exempt provenance, every fill with a configured pool is tracked. Under-counting is
+///      the price: a later sale is sized as a larger fraction of the vault's holding than the leader's true fraction. That
+///      errs towards selling, and since exits fill partially, asking for more never sells less from the same pool state; it
+///      does mean the follower can leave much earlier than the leader. The verdict uses the spot at delivery, which whoever
+///      can move this pool can move, cheaply if the pool is thin; moving it can drop a real buy from tracking, and
+///      admitting a phantom needs the spot pushed to the phantom's price.
+///      An EXIT lowers the position whether or not the vault trades: pool or no pool, and even if the exit band then
+///      refuses it. For a real sale that is simply true. For a PHANTOM the band rejects, the leader sold nothing, and
+///      lowering the position is the chosen cost: at zero, the next leader sale of that token, however small, asks for the
+///      whole holding. The other choice, not lowering it, would over-count every real exit the band blocks.
+///      The completion guarantee, stated plainly. An exit is not guaranteed to complete. It sells what fits above the floor
+///      and carries the rest to the leader's later sales; if the leader never sells again, the rest stays until the owner
+///      `withdraw`s it. With the exit band on, a legs-detected exit whose implied price is far from this pool's spot is
+///      refused altogether. An owner with a thin local pool, which an attacker can move cheaply, should widen the exit band
+///      or turn it off, weighing that the band is also what limits the walk described under "Partial exits".
 ///      Both bands are a backstop, not a proof: a phantom whose ratio lands inside the band passes. They read the pool spot
 ///      the trade already reads, so they add no external call, and a band skip is not a failure and never feeds the breaker.
 ///
 /// @dev Leader position and proportional exits
 ///      `leaderPosition[remoteToken]` is a running record, in origin-token units, of what the leader holds of a token as
 ///      far as this vault can credit it: it rises by `amountBought` on a leader buy that passes classification (see
-///      "Classify first") and falls by `amountSold` (floored at zero) on every leader sell into an active base. Apart from
-///      that verdict it does not depend on whether the follower's trade executes, is clipped or is skipped. A leader sell
-///      of fraction f = min(amountSold / positionBefore, 1) makes the vault sell f of its OWN inventory, so a follower
-///      whose buys were capped or skipped still exits in proportion to what the leader sold. With no tracked position there
-///      is no fraction to compute and the vault sells its whole remaining inventory.
+///      "Classify first") and falls by `amountSold` (floored at zero) on every leader sale the vault is told of: into a base,
+///      or into another token (including a base since removed), where nothing is mirrored and what was received is not
+///      tracked. Apart from the buy verdict it does not depend on whether the follower's trade executes, is clipped or is
+///      skipped. A leader sale into a base of fraction f = min(amountSold / positionBefore, 1) asks the vault to sell its
+///      backlog (see "Partial exits") plus f of the REST of its own inventory, the part that matches the leader's tracked
+///      position, so a follower whose buys were capped or skipped still exits in proportion, and one whose exit filled in
+///      part catches up. With no tracked position there is no fraction to compute and the vault asks to sell everything.
 ///      The record can still over-count: a phantom priced inside the band, leader sales the watcher cannot see (other
-///      venues, native currency, transfers), or sales into a base the owner has since removed. `resetLeaderPosition` is
-///      the owner's recovery; it can only zero the record.
+///      venues, native currency, transfers), and leader sales that are never delivered or are lost: while the watcher is
+///      paused, while either contract is in debt, a callback that reverts, a token the watcher stopped following, or a sale
+///      it skipped as ambiguous. `resetLeaderPosition` is the owner's recovery; it can only zero the record.
 ///
 /// @dev Cost basis and realized PnL (accounting only; nothing reads these yet)
 ///      Per local base and local token the vault keeps `costBasis` (base spent on the inventory still held), per base
@@ -174,6 +206,8 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     using SafeTransfer for address;
     using StateLibrary for IPoolManager;
+    using ProtocolFeeLibrary for uint24;
+    using ProtocolFeeLibrary for uint16;
 
     /// @notice Version marker for scripts and readers. 2: legs-only bands with classify-first position tracking, exit-only
     ///         mode, `health`, the low-ETH signal and `coverDebt`.
@@ -186,11 +220,21 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      of any realistic callback gas (a 650k request forwards 520k, whose 1/64 is about 8k), so the cap, not the 63/64
     ///      rule, decides how much the swap gets.
     uint256 internal constant SWAP_GAS_RESERVE = 200_000;
+    /// @dev The reserve for an exit's SECOND attempt (the strict limit). It has to be smaller, or the retry cannot run
+    ///      inside the callback budget after the first attempt has been paid for. The work after an exit swap was measured
+    ///      at about 79k with two bases (first ever sale, first backlog write, residual report) and 120k with eight; each
+    ///      base adds about 7k through the residual report. An owner with more than eight bases should re-measure.
+    uint256 internal constant RETRY_GAS_RESERVE = 130_000;
     /// @dev Below this much gas for the swap itself a swap cannot be attempted usefully (the cheapest real swaps need over
     ///      100k), so the mirror reports a capacity skip instead of calling.
     uint256 internal constant MIN_SWAP_GAS = 50_000;
-    /// @dev Fixed-point scale for the exit fraction.
+    /// @dev Fixed-point scale for the exit fraction and the exit floor ratio.
     uint256 internal constant WAD = 1e18;
+    /// @dev How far inside the exit floor the exit price limit is set (1 bp), so that rounding in the swap cannot leave a
+    ///      limit-bound fill a few wei under the floor, which the check after the swap would then reject outright.
+    uint256 internal constant EXIT_LIMIT_MARGIN = 1e14;
+    /// @dev The swap fee is in hundredths of a basis point.
+    uint256 internal constant FEE_DENOMINATOR = 1_000_000;
     /// @notice Upper bound the owner can set for any slippage tolerance (10%).
     uint16 public constant MAX_SLIPPAGE_BPS = 1_000;
     /// @notice The wide sanity tolerance (25%) of the local-price floor every BUY must also clear: the executed output may be
@@ -231,7 +275,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         InsufficientFunds, // the vault holds none of the base asset
         InsufficientInventory, // a SELL with nothing acquired by mirroring against this base
         ZeroSize, // the computed trade rounds to nothing
-        GuardTripped, // the swap would have returned less than the minimum output
+        GuardTripped, // the price guard: a buy would return less than its minimum, or not even part of an exit fits
         SwapFailed, // the swap reverted for another reason (for example no liquidity)
         ExposureExceeded, // a buy is clipped to zero (or below `minBuySize`) because the base is at its max open exposure
         TokenCapExceeded, // a buy is clipped to zero (or below `minBuySize`) because this token is at its per-token cap
@@ -240,7 +284,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         BelowMinBuy, // the buy is below `minBuySize` with no tighter limit to blame (the leader's own size, or the cap)
         DrawdownTripped, // the drawdown halt is latched (or tripped on this buy): buys are halted until `resumeBuys`
         CapacityExceeded, // the swap needed more gas than the callback can spare (a heavy token): not a malfunction
-        MarketUnfillable, // the pool already sits at its price limit in the swap's direction: a market condition, not a malfunction
+        MarketUnfillable, // a market condition, not a malfunction: the pool is at its price limit, has no active liquidity to judge a buy by, or quotes the unrepresentable
         RatioOutOfBand, // a legs-detected fill whose implied price is outside the band around this pool's own spot
         ExitOnly // a tracked buy not followed because the owner switched on exit-only mode
     }
@@ -386,6 +430,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     event EthLowThresholdSet(uint128 threshold);
     /// @notice The vault's ETH, which pays for callbacks, was seen below the threshold. Once per dip.
     event EthLow(uint256 balance, uint256 threshold);
+    /// @notice After a leader sale the leader's tracked position in this token is zero and the vault still holds `amount`
+    ///         of it against `base` (both local addresses): the leader is out and the vault is not. A later leader sale tries
+    ///         again; `withdraw` recovers it at any time.
+    event ExitResidual(bytes32 indexed leaderTx, address indexed token, address base, uint256 amount);
     /// @notice The owner discarded the tracked leader position of `token` (origin-chain address).
     event LeaderPositionReset(address indexed token, uint256 positionBefore);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
@@ -422,6 +470,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @notice Per local base, per local token: the amount acquired by mirroring against that base and not yet sold.
     mapping(address localBase => mapping(address localToken => uint256)) public inventory;
     mapping(bytes32 leaderTx => bool) public processed;
+    /// @notice Per local base and local token, the part of `inventory` that earlier exits tried to sell and could not: it is
+    ///         owed to the leader's exits and the next one sells it on top of its own share. See "Partial exits".
+    mapping(address localBase => mapping(address localToken => uint256)) public exitBacklog;
 
     /// @notice The leader's tracked position per origin-chain token, in origin-token units. See the contract notes.
     mapping(address remoteToken => uint256) public leaderPosition;
@@ -466,6 +517,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint16 maxSlippageBps; // buys
         uint16 exitSlippageBps; // sells
         uint16 exitLeaderFloorBps; // sells, 0 = off
+        uint160 priceLimit; // exits only (0 on a buy, which is all-or-nothing): where the fill stops
+        uint160 strictLimit; // exits only: the fallback limit at which every unit clears the floor
     }
 
     /// @param callbackProxy_ The Reactive callback proxy on this chain.
@@ -613,6 +666,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
 
     /// @notice The vault's operating state in one read. The per-base figures in `controls` are for `remoteBase` (its
     ///         origin-chain address); the rest is vault-wide. Never reverts because of the callback proxy.
+    ///         What it does not show: `controls.drawdownTripped` is the LATCH, set only when a buy evaluates the condition
+    ///         (never in exit-only mode), so it can read false while the next buy would trip it. An unconfigured base reads
+    ///         as empty controls with unlimited room, which is not the same as healthy.
     function health(address remoteBase) external view returns (Health memory h) {
         h.ethBalance = address(this).balance;
         // a low-level call: `try` would still revert on a proxy that returns nothing
@@ -671,14 +727,18 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         ethLowThreshold = threshold;
         ethLowSignalled = false;
         emit EthLowThresholdSet(threshold);
-        _observeEth();
+        _observeEth(address(this).balance);
     }
 
     /// @notice Recovery for an over-counted leader position (a phantom buy that passed the band, or leader sales the watcher
-    ///         cannot see), which would otherwise leave every later exit of the token undersized. It can only set the
-    ///         position to zero. From then on every exit sells at least as large a fraction of the vault's holding as it
-    ///         would have without the reset, so it cannot make the vault keep more. The cost: with a zero position the next
-    ///         leader sale of the token, however small, sells all the vault holds against that base. It trades nothing itself.
+    ///         cannot see or that were lost), which would otherwise leave every later exit of the token undersized. It can
+    ///         only set the position to zero. From then on every leader sale asks to sell at least as much as it would have
+    ///         without the reset, and because exits fill partially, asking for more never sells less from the same pool
+    ///         state. So with the pool in the same state at each exit and the same buys, the vault never holds more than it
+    ///         would have. The exception: selling more frees room under an exposure or per-token cap (and returns base to
+    ///         spend), so a later leader buy that would have been refused can be followed. The cost: with a zero position the
+    ///         next leader sale of the token, however small, asks for all the vault holds against that base, and keeps
+    ///         asking on later sales until it is gone. It trades nothing itself.
     function resetLeaderPosition(address remoteToken) external onlyOwner {
         uint256 before_ = leaderPosition[remoteToken];
         leaderPosition[remoteToken] = 0;
@@ -689,9 +749,11 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///         may send ETH with the call to fund the payment. ETH goes only to the proxy, which can already collect it;
     ///         anything sent beyond the debt stays in the vault, for the owner. Reverts if the balance is below the debt.
     function coverDebt() external payable {
-        _observeEth(); // see a top-up before spending it, so the signal re-arms
+        // see an earlier top-up before spending it, so the signal re-arms; the value sent with this call only passes
+        // through to the proxy, so it is left out of this first look
+        _observeEth(address(this).balance - msg.value);
         _coverDebt();
-        _observeEth();
+        _observeEth(address(this).balance);
     }
 
     function transferOwnership(address newOwner) external onlyOwner {
@@ -719,10 +781,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///         leave the vault other than mirrored swaps and callback gas payments.
     function withdraw(address token, uint256 amount) external onlyOwner {
         if (token == address(0)) {
-            _observeEth();
+            _observeEth(address(this).balance);
             (bool ok,) = payable(owner).call{value: amount}("");
             if (!ok) revert TransferFailed();
-            _observeEth();
+            _observeEth(address(this).balance);
         } else {
             token.safeTransfer(owner, amount);
             // Inventory can never exceed what the vault holds: clamp each base's ledger in turn to what remains.
@@ -740,6 +802,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                     uint256 total = totalCostBasis[localBase];
                     totalCostBasis[localBase] = total > cb - keptCb ? total - (cb - keptCb) : 0;
                     inventory[localBase][token] = kept;
+                    // what the owner takes comes out of the unsold backlog first: it is the part the vault meant to be out of
+                    uint256 owed = exitBacklog[localBase][token];
+                    if (owed != 0) {
+                        uint256 taken = inv - kept;
+                        exitBacklog[localBase][token] = owed > taken ? owed - taken : 0;
+                    }
                 }
                 remaining -= kept;
             }
@@ -762,7 +830,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint256 amountBought,
         uint8 provenance
     ) external onlyServiceProvider onlyCallbackSender(reactive) {
-        _observeEth(); // every delivery, duplicates included: this sees what the previous callback cost
+        _observeEth(address(this).balance); // every delivery, duplicates included: sees what the previous callback cost
         Fill memory f = Fill(leaderTx, tokenSold, tokenBought, amountSold, amountBought, provenance, 0);
         if (processed[leaderTx]) {
             _skip(f, SkipReason.Duplicate);
@@ -777,6 +845,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         // verdict decides what enters the tracked leader position, so it cannot depend on whether this vault would trade.
         // A buy that fails classification ends here, reported and untracked.
         if (!_classifyAndRecord(f, leader)) return;
+        _follow(f, leader);
+        _reportResidual(f, leader);
+    }
+
+    /// @dev The gates on the follower's trade, in order, then the trade.
+    function _follow(Fill memory f, address leader) private {
         if (!enabled) {
             _skip(f, SkipReason.Disabled);
             return;
@@ -785,18 +859,18 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.WrongLeader);
             return;
         }
-        if (amountSold == 0 || amountBought == 0) {
+        if (f.amountSold == 0 || f.amountBought == 0) {
             _skip(f, SkipReason.InvalidPayload);
             return;
         }
 
-        bool soldIsBase = bases[tokenSold].active;
-        if (soldIsBase == bases[tokenBought].active) {
+        bool soldIsBase = bases[f.tokenSold].active;
+        if (soldIsBase == bases[f.tokenBought].active) {
             _skip(f, SkipReason.NotBasePair); // neither side, or both sides, is a base asset
             return;
         }
-        address remoteBase = soldIsBase ? tokenSold : tokenBought;
-        address remoteToken = soldIsBase ? tokenBought : tokenSold;
+        address remoteBase = soldIsBase ? f.tokenSold : f.tokenBought;
+        address remoteToken = soldIsBase ? f.tokenBought : f.tokenSold;
         TokenConfig memory t = tokens[remoteToken];
         PoolConfig memory p = pools[remoteToken][remoteBase];
         if (!t.active || !p.active) {
@@ -816,11 +890,27 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             p.tickSpacing,
             buySlippage,
             lim.exitSlippageBps,
-            lim.exitLeaderFloorBps
+            lim.exitLeaderFloorBps,
+            0,
+            0
         );
 
         if (soldIsBase) _mirrorBuy(f, r);
         else _mirrorSell(f, r);
+    }
+
+    /// @dev After a leader sale (into a base or into another token), whatever became of the follower's own trade: if the
+    ///      leader's tracked position in the token is now zero, report what the vault still holds of it against each base.
+    function _reportResidual(Fill memory f, address leader) private {
+        if (leader != LEADER || f.amountSold == 0 || f.amountBought == 0) return;
+        if (bases[f.tokenSold].active) return; // a buy, or one base for another
+        address local = tokens[f.tokenSold].local;
+        if (local == address(0) || leaderPosition[f.tokenSold] != 0) return;
+        for (uint256 i = 0; i < _baseRemotes.length; i++) {
+            address localBase = bases[_baseRemotes[i]].local;
+            uint256 held = inventory[localBase][local];
+            if (held != 0) emit ExitResidual(f.leaderTx, local, localBase, held);
+        }
     }
 
     /// @dev The leader sold a base asset for a token. The fill is already classified and tracked. The buy path, in this
@@ -1005,6 +1095,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.InsufficientInventory);
             return;
         }
+        // What this exit asks for: everything still owed from earlier exits, plus the leader's fraction of the rest. The rest
+        // is the holding that matches the leader's tracked position, so the vault stays proportional to it and catches up.
+        uint256 owed = exitBacklog[r.localBase][r.localToken];
+        if (owed > invBefore) owed = invBefore;
         uint256 amountIn;
         bool clipped;
         if (f.leaderPosBefore == 0) {
@@ -1020,7 +1114,7 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             } else {
                 fraction = FullMath.mulDiv(f.amountSold, WAD, f.leaderPosBefore);
             }
-            amountIn = FullMath.mulDiv(invBefore, fraction, WAD);
+            amountIn = owed + FullMath.mulDiv(invBefore - owed, fraction, WAD);
         }
         if (amountIn == 0) {
             _skip(f, SkipReason.ZeroSize); // a tiny fraction of a tiny inventory rounds to nothing; a later exit finishes it
@@ -1029,18 +1123,19 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         // The exit reference is the local pre-trade price: by default no leader floor and no chase check, so cross-chain basis
         // can never block an unwind. The tolerance is the wider exit tolerance. An owner who prefers sandwich protection on a
         // thin pool can switch on the leader-ratio floor (`exitLeaderFloorBps`, below).
-        uint160 sqrtPrice = _sqrtPrice(r);
+        (uint160 sqrtPrice, uint24 swapFee) = _spotAndFee(r);
         if (sqrtPrice == 0) {
             _skip(f, SkipReason.SwapFailed);
             return;
         }
-        (bool quoteOk, uint256 expectedOut) = _quote(sqrtPrice, r.localToken < r.localBase, amountIn);
+        bool zeroForOne = r.localToken < r.localBase;
+        (bool quoteOk, uint256 expectedOut) = _quote(sqrtPrice, zeroForOne, amountIn);
         if (!quoteOk) {
             _skip(f, SkipReason.MarketUnfillable); // an extreme pool price: the expected output is not representable
             return;
         }
-        // The exit band (legs-detected payloads only): the leader's implied sale price against this pool's spot. A skipped exit
-        // still counts in the tracked position: the leader did sell, and an under-count is the safe direction.
+        // The exit band (legs-detected payloads only): the leader's implied sale price against this pool's spot. A refused exit
+        // still counts in the tracked position. It adds nothing to the backlog: the vault refused it, it did not try.
         if (_bandsApply(f.provenance) && !_inRefBand(f, amountIn, expectedOut, exitBandBps[r.remoteBase])) {
             _skip(f, SkipReason.RatioOutOfBand);
             return;
@@ -1050,9 +1145,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             _skip(f, SkipReason.ZeroSize);
             return;
         }
+        // The floor as a share of the spot value, for the price limit.
+        uint256 floorRatio = uint256(BPS - r.exitSlippageBps) * (WAD / BPS);
         // Optional second floor (off when 0): the leader's fill ratio (base per token) applied to what is being sold, less
-        // the configured tolerance. The effective floor is the higher of the two, so a sandwiched exit trips the guard and
-        // skips instead of dumping.
+        // the configured tolerance. The effective floor is the higher of the two, so a sandwiched exit does not dump.
         uint16 leaderFloorBps = r.exitLeaderFloorBps;
         if (leaderFloorBps != 0) {
             (bool leaderOk, uint256 leaderMin) = _leaderMinOut(amountIn, f.amountBought, f.amountSold, leaderFloorBps);
@@ -1060,9 +1156,77 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                 _skip(f, SkipReason.InvalidPayload);
                 return;
             }
-            if (leaderMin > minOut) minOut = leaderMin;
+            if (leaderMin > minOut) {
+                minOut = leaderMin;
+                (bool ratioOk, uint256 leaderRatio) = _tryMulDiv(leaderMin, WAD, expectedOut);
+                floorRatio = ratioOk ? leaderRatio : type(uint128).max; // at or above the spot: nothing can fit
+            }
         }
-        _execute(f, r, false, amountIn, minOut, clipped, invBefore);
+        // From here the vault is trying to sell `amountIn`. Whatever it does not sell is owed to later exits.
+        uint256 sold = _sellWithinFloor(f, r, sqrtPrice, swapFee, floorRatio, amountIn, minOut, clipped, invBefore);
+        exitBacklog[r.localBase][r.localToken] = amountIn - sold;
+    }
+
+    /// @dev Sell as much of `amountIn` as fits above the floor. Returns the amount that actually left the vault.
+    function _sellWithinFloor(
+        Fill memory f,
+        Route memory r,
+        uint160 sqrtPrice,
+        uint24 swapFee,
+        uint256 floorRatio,
+        uint256 amountIn,
+        uint256 minOut,
+        bool clipped,
+        uint256 invBefore
+    ) private returns (uint256 sold) {
+        bool fits;
+        (fits, r.priceLimit, r.strictLimit) =
+            _exitLimits(sqrtPrice, r.localToken < r.localBase, floorRatio, swapFee);
+        if (!fits) {
+            // the pool's fee alone, or the leader floor, or the end of the price range already puts the very first unit
+            // under the floor
+            _skip(f, SkipReason.GuardTripped);
+            return 0;
+        }
+        (, sold,,,) = _execute(f, r, false, amountIn, minOut, clipped, invBefore);
+    }
+
+    /// @dev The two price limits of an exit. Let `k` be the marginal price the pool may reach, as a share of spot, so that
+    ///      what is received after the swap fee is the floor (plus `EXIT_LIMIT_MARGIN`). In square-root price terms:
+    ///      `limit` is spot times `k` (down for a sale of currency0, up for currency1). With constant liquidity the AVERAGE
+    ///      price of a fill ending there is exactly spot times `k`, so this sells the most that keeps the whole fill above
+    ///      the floor. `strict` is spot times `(1 + k) / 2`, which never passes the square root of `k`: every single unit
+    ///      sold before it clears the floor, whatever the shape of the liquidity. It is the fallback when uneven liquidity
+    ///      would pull the average of the first under the floor. `fits` is false when not even the first unit clears it.
+    function _exitLimits(uint160 sqrtPrice, bool zeroForOne, uint256 floorRatio, uint24 swapFee)
+        private
+        pure
+        returns (bool fits, uint160 limit, uint160 strict)
+    {
+        if (floorRatio >= WAD || swapFee >= FEE_DENOMINATOR) return (false, 0, 0);
+        uint256 k = FullMath.mulDivRoundingUp(floorRatio + EXIT_LIMIT_MARGIN, FEE_DENOMINATOR, FEE_DENOMINATOR - swapFee);
+        if (k >= WAD) return (false, 0, 0);
+        uint256 a;
+        uint256 b;
+        if (zeroForOne) {
+            // the price falls: round the limits up, which stops the swap earlier
+            a = FullMath.mulDivRoundingUp(sqrtPrice, k, WAD);
+            b = FullMath.mulDivRoundingUp(sqrtPrice, WAD + k, 2 * WAD);
+            uint256 lowest = TickMath.MIN_SQRT_PRICE + 1;
+            if (a < lowest) a = lowest;
+            if (b < lowest) b = lowest;
+            fits = b < sqrtPrice;
+        } else {
+            // the price rises: round the limits down
+            a = FullMath.mulDiv(sqrtPrice, WAD, k);
+            b = FullMath.mulDiv(sqrtPrice, 2 * WAD, WAD + k);
+            uint256 highest = TickMath.MAX_SQRT_PRICE - 1;
+            if (a > highest) a = highest;
+            if (b > highest) b = highest;
+            fits = b > sqrtPrice;
+        }
+        // `fits` guarantees `strict` is strictly beyond the spot, and `limit` is at least as far
+        return (fits, uint160(a), uint160(b));
     }
 
     /// @dev The bands apply to every provenance except an explicit exemption list, which holds only the retired value
@@ -1121,6 +1285,17 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     }
 
     /// @dev The current sqrt price (slot0) of the pool this route trades.
+    /// @dev The route pool's current sqrt price and the swap fee (LP fee plus any protocol fee, in pips) for a sale of the
+    ///      token for the base.
+    function _spotAndFee(Route memory r) private view returns (uint160 sqrtPriceX96, uint24 swapFee) {
+        uint24 protocolFee;
+        uint24 lpFee;
+        (sqrtPriceX96,, protocolFee, lpFee) =
+            POOL_MANAGER.getSlot0(_poolKey(r.localBase, r.localToken, r.fee, r.tickSpacing).toId());
+        uint16 directional = r.localToken < r.localBase ? protocolFee.getZeroForOneFee() : protocolFee.getOneForZeroFee();
+        swapFee = directional == 0 ? lpFee : directional.calculateSwapFee(lpFee);
+    }
+
     function _sqrtPrice(Route memory r) private view returns (uint160) {
         return _spotSqrtPrice(r.localBase, r.localToken, r.fee, r.tickSpacing);
     }
@@ -1178,16 +1353,17 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         // left half written. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
         // would exceed it, so `cap` is always the gas the swap really receives, and the reserve always exceeds the 1/64
         // that would otherwise bind unless the caller supplied more than 12.8M gas (then 1/64 itself exceeds the reserve).
+        uint256 cap = _gasReserve(isBuy, r); // first what to keep back, then what the swap gets
         uint256 gasBefore = gasleft();
-        if (gasBefore < SWAP_GAS_RESERVE + MIN_SWAP_GAS) {
+        if (gasBefore < cap + MIN_SWAP_GAS) {
             // The callback was provisioned with too little gas to run a swap and still finish: report, do not attempt.
             _skip(f, SkipReason.CapacityExceeded);
             return (false, 0, false, true, false);
         }
-        uint256 cap = gasBefore - SWAP_GAS_RESERVE;
+        cap = gasBefore - cap;
         uint256 maxForward = gasBefore - gasBefore / 64;
         if (cap > maxForward) cap = maxForward;
-        try this.executeSwap{gas: cap}(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut) returns (
+        try this.executeSwap{gas: cap}(tokenIn, tokenOut, r.fee, r.tickSpacing, amountIn, minOut, r.priceLimit) returns (
             uint256 out, uint256 used
         ) {
             ok = true;
@@ -1204,6 +1380,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         } catch (bytes memory reason) {
             guardTripped = reason.length >= 4 && bytes4(reason) == BelowMinimumOut.selector;
             if (guardTripped) {
+                if (r.priceLimit != r.strictLimit) {
+                    // an exit whose liquidity is too uneven for the average-price limit: retry once at the limit where
+                    // every unit clears the floor (`_exitLimits`)
+                    r.priceLimit = r.strictLimit;
+                    return _execute(f, r, isBuy, amountIn, minOut, clipped, invBefore);
+                }
                 _skip(f, SkipReason.GuardTripped);
                 return (false, 0, true, false, false);
             }
@@ -1213,6 +1395,12 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             if (_atPriceLimit(reason, tokenIn, tokenOut, r.fee, r.tickSpacing)) {
                 _skip(f, SkipReason.MarketUnfillable);
                 return (false, 0, false, false, true);
+            }
+            // An exit's limit is derived from the price read just above, so the pool can only report it as already passed if
+            // the price it swaps at is not the one it reported: the price guard, not a malfunction.
+            if (!isBuy && reason.length >= 4 && bytes4(reason) == PRICE_LIMIT_ALREADY_EXCEEDED) {
+                _skip(f, SkipReason.GuardTripped);
+                return (false, 0, true, false, false);
             }
             // A failure that consumed most of the gas it was given is the swap running out of gas, not a malfunction. It
             // cannot be told apart by the revert data: a plain out of gas inside the swap often surfaces as an empty or
@@ -1227,6 +1415,10 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
             }
             _skip(f, SkipReason.SwapFailed);
         }
+    }
+
+    function _gasReserve(bool isBuy, Route memory r) private pure returns (uint256) {
+        return !isBuy && r.priceLimit == r.strictLimit ? RETRY_GAS_RESERVE : SWAP_GAS_RESERVE;
     }
 
     /// @dev True when a swap revert is the market refusing the direction rather than a malfunction: the revert is
@@ -1277,14 +1469,27 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         uint24 fee,
         int24 tickSpacing,
         uint256 amountIn,
-        uint256 minOut
+        uint256 minOut,
+        uint160 priceLimit
     ) external returns (uint256 out, uint256 spent) {
         if (msg.sender != address(this)) revert NotSelf();
         uint256 inBefore = IERC20Min(tokenIn).balanceOf(address(this));
         uint256 outBefore = IERC20Min(tokenOut).balanceOf(address(this));
-        _swapExactIn(_poolKey(tokenIn, tokenOut, fee, tickSpacing), tokenIn < tokenOut, amountIn);
+        bool zeroForOne = tokenIn < tokenOut;
+        _swapExactIn(
+            _poolKey(tokenIn, tokenOut, fee, tickSpacing),
+            zeroForOne,
+            amountIn,
+            priceLimit == 0 ? _priceLimit(zeroForOne) : priceLimit
+        );
         out = IERC20Min(tokenOut).balanceOf(address(this)) - outBefore;
         spent = inBefore - IERC20Min(tokenIn).balanceOf(address(this));
+        if (priceLimit != 0) {
+            // An exit may fill in part: the floor applies, pro rata, to what was actually sold. Selling nothing, or giving
+            // tokens for nothing, is not a fill.
+            if (spent == 0 || out == 0) revert BelowMinimumOut(out, minOut);
+            minOut = FullMath.mulDiv(minOut, spent, amountIn);
+        }
         if (out < minOut) revert BelowMinimumOut(out, minOut);
     }
 
@@ -1293,8 +1498,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     /// @dev The one place the tracked leader position is written by a fill. Runs once per leader transaction, before every
     ///      gate on the follower's trade, and sets `f.leaderPosBefore`. A fill that cannot be attributed (wrong leader, zero
     ///      amount, not exactly one base side) is left to the gates in `mirror` to report.
-    ///      A SELL always lowers the position (floored at zero), pool or no pool, in band or not: the leader did sell, and an
-    ///      under-count is the safe direction.
+    ///      A SALE always lowers the position (floored at zero), pool or no pool, in band or not, whether the leader sold into
+    ///      a base or into another token. A band-rejected phantom sale lowers it too (see "Classify first").
     ///      A BUY raises the position only if (1) a pool is configured for this token against this base, so that the fill can
     ///      be judged, and (2) the fill is in band against that pool's spot (or the band does not apply or is off). With no
     ///      configured pool nothing is tracked and the gates report the skip. With a pool, a fill that is out of band, or that
@@ -1303,7 +1508,15 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     function _classifyAndRecord(Fill memory f, address leader) private returns (bool proceed) {
         if (leader != LEADER || f.amountSold == 0 || f.amountBought == 0) return true;
         bool soldIsBase = bases[f.tokenSold].active;
-        if (soldIsBase == bases[f.tokenBought].active) return true;
+        if (soldIsBase == bases[f.tokenBought].active) {
+            // One base for another says nothing about a token. Neither side a base (one token for another, or a sale into a
+            // base since removed) is still a sale of `tokenSold`: lower its position. What was received is not tracked.
+            if (!soldIsBase) {
+                uint256 held = leaderPosition[f.tokenSold];
+                if (held != 0) _setPosition(f, f.tokenSold, held, held > f.amountSold ? held - f.amountSold : 0);
+            }
+            return true;
+        }
         address remoteToken = soldIsBase ? f.tokenBought : f.tokenSold;
         uint256 posBefore = leaderPosition[remoteToken];
         f.leaderPosBefore = posBefore;
@@ -1317,9 +1530,16 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
                 // The band compares prices, so the leader's whole fill is judged, independently of how much the vault would
                 // spend: the leader's output against what this pool's spot quotes for the leader's input.
                 address localBase = bases[f.tokenSold].local;
-                uint160 sqrtPrice = _spotSqrtPrice(localBase, t.local, p.fee, p.tickSpacing);
+                PoolId id = _poolKey(localBase, t.local, p.fee, p.tickSpacing).toId();
+                (uint160 sqrtPrice,,,) = POOL_MANAGER.getSlot0(id);
                 if (sqrtPrice == 0) {
                     _skip(f, SkipReason.SwapFailed);
+                    return false;
+                }
+                // With no liquidity at the current price, anyone can move that price without trading a single token, so
+                // it can judge nothing.
+                if (POOL_MANAGER.getLiquidity(id) == 0) {
+                    _skip(f, SkipReason.MarketUnfillable);
                     return false;
                 }
                 (bool quoteOk, uint256 quoted) = _quote(sqrtPrice, localBase < t.local, f.amountSold);
@@ -1336,21 +1556,25 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         } else {
             posAfter = posBefore > f.amountSold ? posBefore - f.amountSold : 0; // a sell subtracts, floored at zero
         }
-        leaderPosition[remoteToken] = posAfter;
-        emit LeaderPositionUpdated(f.leaderTx, remoteToken, posBefore, posAfter);
+        _setPosition(f, remoteToken, posBefore, posAfter);
         return true;
+    }
+
+    function _setPosition(Fill memory f, address remoteToken, uint256 before_, uint256 after_) private {
+        leaderPosition[remoteToken] = after_;
+        emit LeaderPositionUpdated(f.leaderTx, remoteToken, before_, after_);
     }
 
     /// @dev Observe the ETH balance against the low threshold. Emits `EthLow` once when the balance is first seen below it,
     ///      and re-arms the first time it is seen at or above it again. The vault cannot hook the proxy's `pay` (not virtual
     ///      in the library), so a payment is seen at the next observation: the next callback, ETH withdrawal or `coverDebt`.
-    function _observeEth() private {
+    function _observeEth(uint256 balance) private {
         uint256 threshold = ethLowThreshold;
         if (threshold == 0) return;
-        if (address(this).balance < threshold) {
+        if (balance < threshold) {
             if (!ethLowSignalled) {
                 ethLowSignalled = true;
-                emit EthLow(address(this).balance, threshold);
+                emit EthLow(balance, threshold);
             }
         } else if (ethLowSignalled) {
             ethLowSignalled = false;

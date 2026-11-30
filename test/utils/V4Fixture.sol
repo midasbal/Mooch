@@ -47,7 +47,7 @@ abstract contract V4Fixture is Test {
         );
     }
 
-    function _deployPoolManager() internal returns (IPoolManager) {
+    function _deployPoolManager() internal virtual returns (IPoolManager) {
         return IPoolManager(deployCode("PoolManager.sol:PoolManager", abi.encode(address(this))));
     }
 

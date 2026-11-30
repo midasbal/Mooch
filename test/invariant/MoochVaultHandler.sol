@@ -7,12 +7,15 @@ import {StdUtils} from "forge-std/StdUtils.sol";
 import {FullMath} from "v4-core/libraries/FullMath.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
+import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {Currency} from "v4-core/types/Currency.sol";
 
 import {MoochVault} from "../../src/MoochVault.sol";
 import {PROVENANCE_DIRECT, PROVENANCE_LEGS} from "../../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "../utils/MockERC20.sol";
 import {MockCallbackProxy} from "../utils/MockCallbackProxy.sol";
+import {PriceTool} from "../utils/PriceTool.sol";
+import {SwapProbe} from "../utils/SwapProbe.sol";
 import {TestRouter} from "../utils/TestRouter.sol";
 
 /// @dev A token that records, in storage, every transfer made BY the watched account. Storage (unlike recorded EVM logs)
@@ -57,6 +60,9 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     bytes32 internal constant MIRRORED_SIG =
         keccak256("Mirrored(bytes32,bool,address,address,uint256,uint256,bool,uint8)");
     bytes32 internal constant SKIPPED_SIG = keccak256("Skipped(bytes32,uint8,address,address,uint8)");
+    bytes32 internal constant RESIDUAL_SIG = keccak256("ExitResidual(bytes32,address,address,uint256)");
+    /// @dev The size of the probe swap, and the smallest exit request for which a fill is demanded.
+    uint256 internal constant PROBE = 1e12;
     bytes32 internal constant ETH_LOW_SIG = keccak256("EthLow(uint256,uint256)");
     uint256 internal constant NONE = type(uint256).max;
 
@@ -70,7 +76,22 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         OutOfBand,
         InBand,
         Edge,
-        Unjudgeable
+        Unjudgeable,
+        TokenSale // one token for another (or into a removed base)
+    }
+
+    /// @dev What the handler works out about a sale into a base before the vault sees it.
+    struct ExitPre {
+        uint256 b; // base index
+        uint256 t; // token index
+        uint256 invBefore;
+        uint256 owed; // carried from earlier exits
+        uint256 requested;
+        uint256 sqrtBefore;
+        uint256 floorBps; // 10_000 less the exit tolerance
+        uint256 leaderFloorBps;
+        bool mustSell; // some part of the request could be sold above the floor
+        bool frozenIn; // the vault cannot send the token
     }
 
     /// @dev What was true just before a delivery.
@@ -81,6 +102,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         bool latched;
         bool noRoom; // no base balance, no exposure room or no window room
         bool ethFlag;
+        ExitPre x;
     }
 
     struct Env {
@@ -92,6 +114,8 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         address owner;
         address leader;
         address marketMaker; // holds and has approved all tokens to the router
+        PriceTool tool;
+        SwapProbe probe;
         TrackedERC20[4] toks; // 0 = WETH (base), 1 = USD (base), 2 = A, 3 = B
         address[4] remotes; // origin-chain address of each, same order
         PoolKey[3] pools; // (WETH, A), (USD, A), (WETH, B)
@@ -129,6 +153,11 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     mapping(address remoteToken => mapping(address remoteBase => bool)) public ghostPool;
     /// @dev Out-of-band buys after which the tracked position had moved. Must stay zero.
     uint256 public outOfBandAdvances;
+    /// @dev What each (base, token) pair still owes to exits, by the handler's own model of partial fills.
+    mapping(address localBase => mapping(address localToken => uint256)) public ghostBacklog;
+    /// @dev Each pool's liquidity now: 0 = as seeded, 1 = thinned (exits fill in part), 2 = pulled.
+    uint8[3] public depth;
+    bool internal starvedNow;
     bytes32[] public sentTxs;
     uint256 internal nonce;
 
@@ -165,6 +194,15 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     uint256 public nCoverDebtShort;
     uint256 public nEthLowEvents;
     uint256 public nResets;
+    uint256 public nExitsAttempted;
+    uint256 public nPartialExits;
+    uint256 public nAttemptsSoldNothing;
+    uint256 public nMustSell;
+    uint256 public nCatchUps;
+    uint256 public nBoundaryChecks;
+    uint256 public nResidualReports;
+    uint256 public nTokenSales;
+    uint256 public nLiquidityPulls;
     uint256[21] public skips;
 
     constructor(Env memory env) {
@@ -176,6 +214,8 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         e.owner = env.owner;
         e.leader = env.leader;
         e.marketMaker = env.marketMaker;
+        e.tool = env.tool;
+        e.probe = env.probe;
         for (uint256 i = 0; i < 4; i++) {
             e.toks[i] = env.toks[i];
             e.remotes[i] = env.remotes[i];
@@ -337,6 +377,11 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         (p.txh, p.leader, p.provenance) = _meta(s);
         p.sold = e.remotes[t];
         p.bought = e.remotes[b];
+        // sometimes the leader swaps the token for the other token
+        if (t >= 2 && _r(s, 15) % 100 < 8) {
+            b = t == 2 ? 3 : 2;
+            p.bought = e.remotes[b];
+        }
         uint256 pos = e.vault.leaderPosition(e.remotes[t]);
         uint256 x = _r(s, 11) % 100;
         if (pos == 0) p.amountSold = _size(s);
@@ -360,11 +405,16 @@ contract MoochVaultHandler is CommonBase, StdUtils {
     }
 
     function _verdict(Payload memory p) internal view returns (Verdict) {
+        if (p.leader == e.leader && p.amountSold != 0 && p.amountBought != 0) {
+            if (!ghostBaseActive[p.sold] && !ghostBaseActive[p.bought]) return Verdict.TokenSale;
+        }
         if (!_attributable(p)) return Verdict.NotAttributable;
         if (!ghostBaseActive[p.sold]) return Verdict.Sell;
         if (!ghostPool[p.bought][p.sold]) return Verdict.NoPool;
         uint256 band = p.provenance == PROVENANCE_DIRECT ? 0 : e.vault.refBandBps(p.sold);
         if (band == 0) return Verdict.InBand;
+        uint256 pool = _poolIndex(_local(p.sold), _local(p.bought));
+        if (StateLibrary.getLiquidity(e.pm, e.pools[pool].toId()) == 0) return Verdict.Unjudgeable;
         try this.fairFill(_local(p.sold), _local(p.bought), p.amountSold, 10_000) returns (uint256 q) {
             if (q > type(uint240).max) return Verdict.Edge;
             // one basis point plus two units either side of each edge is left unjudged
@@ -385,11 +435,81 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         pre.enabled = e.vault.enabled();
         pre.exitOnly = e.vault.exitOnly();
         pre.ethFlag = e.vault.ethLowSignalled();
-        if (pre.verdict != Verdict.NotAttributable && pre.verdict != Verdict.Sell) {
+        if (pre.verdict != Verdict.NotAttributable && pre.verdict != Verdict.Sell && pre.verdict != Verdict.TokenSale) {
             MoochVault.BuyControls memory c = e.vault.buyControls(p.sold);
             pre.latched = c.breakerTripped || c.drawdownTripped;
             pre.noRoom = c.exposureRoom == 0 || c.windowRemaining == 0
                 || MockERC20(_local(p.sold)).balanceOf(address(e.vault)) == 0;
+        }
+    }
+
+    function _poolIndex(address a, address b) internal view returns (uint256) {
+        for (uint256 i = 0; i < 3; i++) {
+            address c0 = Currency.unwrap(e.pools[i].currency0);
+            address c1 = Currency.unwrap(e.pools[i].currency1);
+            if ((c0 == a && c1 == b) || (c0 == b && c1 == a)) return i;
+        }
+        return 3;
+    }
+
+    function _sqrtOf(uint256 pool) internal view returns (uint256) {
+        (uint160 sq,,,) = StateLibrary.getSlot0(e.pm, e.pools[pool].toId());
+        return sq;
+    }
+
+    /// @dev The value of `amount` of `tokenIn` at sqrt price `sq`.
+    function _valueAt(uint256 sq, address tokenIn, address tokenOut, uint256 amount) internal pure returns (uint256) {
+        if (tokenIn < tokenOut) return FullMath.mulDiv(FullMath.mulDiv(amount, sq, 1 << 96), sq, 1 << 96);
+        return FullMath.mulDiv(FullMath.mulDiv(amount, 1 << 96, sq), 1 << 96, sq);
+    }
+
+    /// @dev For a sale into a base: what the specification says the exit should ask for, and whether any of it could be
+    ///      sold above the floor, found by really swapping a tiny amount and reverting.
+    function _preExit(Payload memory p, ExitPre memory x) internal {
+        x.b = p.bought == e.remotes[0] ? 0 : 1;
+        x.t = p.sold == e.remotes[2] ? 2 : p.sold == e.remotes[3] ? 3 : 4;
+        if (x.t == 4 || !ghostPool[p.sold][p.bought]) return;
+        address token = address(e.toks[x.t]);
+        address base = address(e.toks[x.b]);
+        x.invBefore = _inv(x.b, x.t);
+        x.owed = ghostBacklog[base][token];
+        if (x.owed > x.invBefore) x.owed = x.invBefore;
+        uint256 position = ghostPosition[p.sold];
+        if (position == 0) {
+            x.requested = x.invBefore;
+        } else {
+            uint256 fraction = p.amountSold >= position ? 1e18 : FullMath.mulDiv(p.amountSold, 1e18, position);
+            x.requested = x.owed + FullMath.mulDiv(x.invBefore - x.owed, fraction, 1e18);
+        }
+        uint256 pool = _poolIndex(token, base);
+        x.sqrtBefore = _sqrtOf(pool);
+        (,,,, uint16 exitSlip, uint16 leaderFloor,,,,,,) = e.vault.limits(p.bought);
+        x.floorBps = 10_000 - exitSlip;
+        x.leaderFloorBps = leaderFloor;
+        x.frozenIn = e.toks[x.t].frozen();
+        if (x.requested < PROBE || x.frozenIn) return;
+        (uint256 spent, uint256 got) = e.probe.quote(e.pools[pool], token < base, PROBE);
+        if (spent == 0 || got == 0) return;
+        try this.floorValue(x, token, base, spent, p.amountSold, p.amountBought, 3) returns (uint256 needed) {
+            x.mustSell = needed >= 1e6 && got >= needed;
+        } catch {}
+    }
+
+    /// @dev The least a sale of `spent` must receive: the tighter of the spot floor and the leader floor, plus `marginBps`.
+    function floorValue(
+        ExitPre memory x,
+        address token,
+        address base,
+        uint256 spent,
+        uint256 leaderSold,
+        uint256 leaderBought,
+        uint256 marginBps
+    ) external pure returns (uint256 needed) {
+        needed = _valueAt(x.sqrtBefore, token, base, spent) * (x.floorBps + marginBps) / 10_000;
+        if (x.leaderFloorBps != 0) {
+            uint256 theirs = FullMath.mulDiv(spent, leaderBought, leaderSold);
+            theirs = FullMath.mulDiv(theirs, 10_000 - x.leaderFloorBps + marginBps, 10_000);
+            if (theirs > needed) needed = theirs;
         }
     }
 
@@ -431,9 +551,11 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         bool wasProcessed = e.vault.processed(p.txh);
         // usually ample gas; sometimes a starved callback
         bool starved = _r(s, 13) % 100 < 6;
+        starvedNow = starved;
         uint256 gasGiven = starved ? 120_000 + _r(s, 14) % 480_000 : 3_000_000;
 
         Pre memory pre = _pre(p);
+        if (pre.verdict == Verdict.Sell) _preExit(p, pre.x);
         vm.recordLogs();
         vm.prank(e.proxy);
         try e.vault.mirror{gas: gasGiven}(
@@ -493,6 +615,113 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         _checkModes(pre, mirrored, logs[at]);
         _checkEthSignal(pre, logs);
         _checkPosition(p, a, pre, wasProcessed, reason);
+        if (!wasProcessed && pre.verdict == Verdict.Sell) _checkExit(p, pre.x, mirrored, logs[at], reason, starvedNow);
+        _checkResiduals(p, pre, wasProcessed, logs);
+        _checkBacklogs();
+    }
+
+    /// @dev Reasons for which the vault refused the exit without trying it: nothing is carried.
+    function _refused(uint256 reason) internal pure returns (bool) {
+        return reason == uint256(MoochVault.SkipReason.Disabled)
+            || reason == uint256(MoochVault.SkipReason.InvalidPayload)
+            || reason == uint256(MoochVault.SkipReason.NotBasePair)
+            || reason == uint256(MoochVault.SkipReason.UnsupportedToken)
+            || reason == uint256(MoochVault.SkipReason.InsufficientInventory)
+            || reason == uint256(MoochVault.SkipReason.ZeroSize)
+            || reason == uint256(MoochVault.SkipReason.RatioOutOfBand);
+    }
+
+    function _checkExit(
+        Payload memory p,
+        ExitPre memory x,
+        bool mirrored,
+        Vm.Log memory l,
+        uint256 reason,
+        bool starved
+    ) internal {
+        if (x.t == 4 || x.requested == 0 || (!mirrored && _refused(reason))) return;
+        nExitsAttempted++;
+        address token = address(e.toks[x.t]);
+        address base = address(e.toks[x.b]);
+        uint256 sold;
+        if (mirrored) {
+            uint256 received;
+            (,, sold, received,,) = abi.decode(l.data, (bool, address, uint256, uint256, bool, uint8));
+            _check(sold != 0 && sold <= x.requested, "an exit sold nothing as a fill, or more than it should ask for");
+            // never below the floor, on what was actually sold
+            _check(
+                received + 2 >= this.floorValue(x, token, base, sold, p.amountSold, p.amountBought, 0),
+                "an exit filled below its floor"
+            );
+            if (x.owed != 0) nCatchUps++;
+            if (sold + 1 < x.requested) {
+                nPartialExits++;
+                _checkBoundary(p, x, sold, received);
+            }
+        } else {
+            nAttemptsSoldNothing++;
+            // nothing sold is acceptable only when nothing could be: or the callback was starved of gas
+            if (x.mustSell) {
+                _check(
+                    starved && reason == uint256(MoochVault.SkipReason.CapacityExceeded),
+                    "an exit sold nothing although a partial fill within the limit was possible"
+                );
+            }
+        }
+        if (x.mustSell) nMustSell++;
+        // inventory falls by exactly the amount sold
+        _check(_inv(x.b, x.t) == x.invBefore - sold, "inventory did not fall by exactly the amount sold");
+        ghostBacklog[base][token] = x.requested - sold;
+    }
+
+    /// @dev A partial fill stops at the boundary: its average is at the floor, or the pool's liquidity ran out. Every pool
+    ///      here is a single range of even liquidity.
+    function _checkBoundary(Payload memory p, ExitPre memory x, uint256 sold, uint256 received) internal {
+        uint256 pool = _poolIndex(address(e.toks[x.t]), address(e.toks[x.b]));
+        if (sold < PROBE || StateLibrary.getLiquidity(e.pm, e.pools[pool].toId()) == 0) return;
+        nBoundaryChecks++;
+        uint256 atMost =
+            this.floorValue(x, address(e.toks[x.t]), address(e.toks[x.b]), sold, p.amountSold, p.amountBought, 10);
+        _check(received <= atMost + 2, "a partial exit stopped well short of its floor with liquidity left");
+    }
+
+    /// @dev After a leader sale that leaves the tracked position at zero, each base still holding the token is reported
+    ///      once, with the amount held. No other delivery reports anything.
+    function _checkResiduals(Payload memory p, Pre memory pre, bool wasProcessed, Vm.Log[] memory logs) internal {
+        uint256 seen;
+        uint256 expected;
+        bool sale = !wasProcessed && (pre.verdict == Verdict.Sell || pre.verdict == Verdict.TokenSale);
+        uint256 t = p.sold == e.remotes[2] ? 2 : p.sold == e.remotes[3] ? 3 : 4;
+        if (sale && t != 4) {
+            (, bool active) = e.vault.tokens(p.sold);
+            if (active && ghostPosition[p.sold] == 0) {
+                for (uint256 b = 0; b < 2; b++) {
+                    if (_inv(b, t) != 0) expected++;
+                }
+            }
+        }
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter != address(e.vault) || logs[i].topics[0] != RESIDUAL_SIG) continue;
+            seen++;
+            (address base, uint256 amount) = abi.decode(logs[i].data, (address, uint256));
+            address token = address(uint160(uint256(logs[i].topics[2])));
+            _check(amount != 0 && amount == e.vault.inventory(base, token), "residual report differs from the holding");
+        }
+        nResidualReports += seen;
+        _check(seen == expected, "residual reported when it should not be, or missed");
+        if (pre.verdict == Verdict.TokenSale && !wasProcessed) nTokenSales++;
+    }
+
+    function _checkBacklogs() internal {
+        for (uint256 b = 0; b < 2; b++) {
+            for (uint256 t = 2; t < 4; t++) {
+                _check(
+                    e.vault.exitBacklog(address(e.toks[b]), address(e.toks[t]))
+                        == ghostBacklog[address(e.toks[b])][address(e.toks[t])],
+                    "exit backlog differs from the model"
+                );
+            }
+        }
     }
 
     function _checkModes(Pre memory pre, bool mirrored, Vm.Log memory l) internal {
@@ -560,7 +789,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             _checkNothingMoved(a, "a band rejection moved tokens or inventory");
         }
         if (!wasProcessed && pre.verdict != Verdict.NotAttributable) {
-            if (pre.verdict == Verdict.Sell) {
+            if (pre.verdict == Verdict.Sell || pre.verdict == Verdict.TokenSale) {
                 if (bandReason) nBandExits++;
                 uint256 before = ghostPosition[p.sold];
                 ghostPosition[p.sold] = before > p.amountSold ? before - p.amountSold : 0;
@@ -643,7 +872,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
             } catch {}
         } else if (kind == 2) {
             vm.prank(sender);
-            try e.vault.executeSwap(address(e.toks[0]), address(e.toks[2]), 3000, 60, 1e15, 0) {
+            try e.vault.executeSwap(address(e.toks[0]), address(e.toks[2]), 3000, 60, 1e15, 0, 0) {
                 succeeded = true;
             } catch {}
         } else if (kind == 3) {
@@ -718,6 +947,14 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         vm.prank(e.owner);
         e.vault.withdraw(address(e.toks[i]), amount);
         nOwnerWithdrawTokens++;
+        if (i >= 2) {
+            for (uint256 b = 0; b < 2; b++) {
+                uint256 taken = a.inv[b][i - 2] - _inv(b, i);
+                uint256 owed = ghostBacklog[address(e.toks[b])][address(e.toks[i])];
+                ghostBacklog[address(e.toks[b])][address(e.toks[i])] = owed > taken ? owed - taken : 0;
+            }
+            _checkBacklogs();
+        }
         for (uint256 k = 0; k < 4; k++) {
             uint256 made = e.toks[k].outCount() - a.outs[k];
             if (k == i) {
@@ -929,6 +1166,29 @@ contract MoochVaultHandler is CommonBase, StdUtils {
         try e.router.swapPath(h) {
             nMarketMoves++;
         } catch {}
+    }
+
+    /// @dev A pool's liquidity thins, leaves or comes back. A thinned pool takes only a small part of a large exit. After
+    ///      an empty spell the price is put back to parity first (moving an empty pool is free).
+    function toggleLiquidity(uint256 s) external {
+        nCalls++;
+        uint256 i = _r(s, 1) % 3;
+        uint256 x = _r(s, 2) % 100;
+        uint8 next = x < 45 ? 0 : x < 88 ? 1 : 2;
+        uint8 now_ = depth[i];
+        if (next == now_) return;
+        int256 delta = _liquidityAt(i, next) - _liquidityAt(i, now_);
+        if (now_ == 2) e.tool.moveTo(e.pools[i], uint160(1 << 96));
+        vm.prank(e.marketMaker);
+        e.router.modify(e.pools[i], -6000, 6000, delta);
+        depth[i] = next;
+        if (next == 2) nLiquidityPulls++;
+    }
+
+    function _liquidityAt(uint256 i, uint8 level) internal pure returns (int256) {
+        if (level == 2) return 0;
+        if (level == 0) return i == 2 ? int256(2e19) : int256(1e23);
+        return i == 2 ? int256(2e18) : int256(4e19);
     }
 
     /// @dev Funds arriving: the owner topping up, or an unsolicited donation of any token, or ETH for callback gas.

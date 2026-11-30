@@ -13,6 +13,7 @@ import {MoochWatcher} from "../src/MoochWatcher.sol";
 import {PROVENANCE_LEGS} from "../src/interfaces/IMoochVault.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {MockSystem} from "./utils/MockSystem.sol";
+import {MockCallbackProxy} from "./utils/MockCallbackProxy.sol";
 import {TestRouter} from "./utils/TestRouter.sol";
 import {V4Fixture} from "./utils/V4Fixture.sol";
 
@@ -331,5 +332,278 @@ contract MoochIntegrationTest is V4Fixture {
         assertLt(sellGas, effective, "a sell fits within the gas the vault actually receives");
         assertGe(effective - firstBuyGas, 150_000, "at least 150k of headroom over the worst measured callback");
         assertLt(maxReact, 900_000);
+    }
+
+    // ------------------------------------------------------------------ batch features through the real callback path
+    //
+    // The harness adds what the loop above leaves out. A callback arrives with exactly the gas the vault really receives.
+    // Fees are collected through each contract's own `pay`. A fee that cannot be paid becomes debt, and a debt stops
+    // deliveries: that last part MODELS the network's documented behaviour, it is not code under test.
+
+    uint256 internal constant FEE = 10; // wei per reaction and per callback
+
+    function _mockProxy() internal returns (MockCallbackProxy) {
+        vm.etch(proxy, address(new MockCallbackProxy()).code);
+        return MockCallbackProxy(payable(proxy));
+    }
+
+    /// @dev React to the leader's logs and charge for each reaction, as the system does: after `react` returns. Records
+    ///      which reaction emitted `ReserveLow` (1-based, 0 = none). Nothing reaches a watcher that is in debt.
+    function _reactCharged(Vm.Log[] memory logs, uint256 txHash)
+        internal
+        returns (uint256 delivered, uint256 signalAt, uint256 signalTier)
+    {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (!_subscribed(sys, ORIGIN, logs[i]) || sys.debt(address(watcher)) != 0) continue;
+            delivered++;
+            vm.recordLogs();
+            vm.prank(SYSTEM);
+            watcher.react(_record(logs[i], ORIGIN, txHash, i));
+            Vm.Log[] memory ev = vm.getRecordedLogs();
+            for (uint256 k = 0; k < ev.length; k++) {
+                if (ev[k].emitter == address(watcher) && ev[k].topics[0] == MoochWatcher.ReserveLow.selector) {
+                    signalAt = delivered;
+                    signalTier = uint256(ev[k].topics[1]);
+                }
+            }
+            if (address(watcher).balance >= FEE) {
+                vm.prank(SYSTEM);
+                watcher.pay(FEE);
+            } else {
+                sys.setDebt(address(watcher), FEE);
+            }
+        }
+    }
+
+    /// @dev Deliver callback `index` with 520,000 gas, then charge the vault. Not delivered while the vault is in debt.
+    function _callbackCharged(uint256 index)
+        internal
+        returns (bool delivered, bool traded, uint256 reason, uint256 ethLow)
+    {
+        MockCallbackProxy p = MockCallbackProxy(payable(proxy));
+        if (p.debt(address(vault)) != 0) return (false, false, 0, 0);
+        bytes memory data = _inject(sys.cbAt(index).payload, address(watcher));
+        vm.recordLogs();
+        vm.prank(proxy);
+        (bool ok,) = address(vault).call{gas: 650_000 - PROXY_SKIM}(data);
+        assertTrue(ok, "callback executed within the gas the vault receives");
+        Vm.Log[] memory all = vm.getRecordedLogs();
+        uint256 outcomes;
+        for (uint256 i = 0; i < all.length; i++) {
+            if (all[i].emitter == address(vault) && all[i].topics[0] == MoochVault.EthLow.selector) ethLow++;
+            if (!_isOutcome(all[i])) continue;
+            outcomes++;
+            traded = all[i].topics[0] == MIRRORED_SIG;
+            if (!traded) reason = uint256(all[i].topics[2]);
+        }
+        assertEq(outcomes, 1, "one outcome per callback");
+        if (address(vault).balance >= FEE) {
+            vm.prank(proxy);
+            vault.pay(FEE);
+        } else {
+            p.setDebt(address(vault), FEE);
+        }
+        delivered = true;
+    }
+
+    /// @dev One leader swap through the whole loop, expecting exactly one new callback. Returns the vault's outcome.
+    function _loop(address tokenIn, uint256 amountIn) internal returns (bool traded, uint256 reason) {
+        uint256 n = sys.cbCount();
+        _reactCharged(_leaderSwap(tokenIn, amountIn), _tx());
+        assertEq(sys.cbCount(), n + 1, "the watcher requested one callback");
+        bool delivered;
+        (delivered, traded, reason,) = _callbackCharged(n);
+        assertTrue(delivered);
+    }
+
+    function _fundBoth(uint256 watcherWei, uint256 vaultWei) internal {
+        vm.deal(address(watcher), watcherWei);
+        vm.deal(address(vault), vaultWei);
+    }
+
+    function _held() internal view returns (uint256) {
+        return vault.inventory(address(bWeth), address(bTok));
+    }
+
+    function _position() internal view returns (uint256) {
+        return vault.leaderPosition(address(uTok));
+    }
+
+    function test_e2e_exitOnly_aLeaderBuyIsTrackedNotBought_andTheLeaderExitIsMirroredProportionally() public {
+        _mockProxy();
+        _fundBoth(1 ether, 1 ether);
+        uint256 before_ = uTok.balanceOf(leader);
+        (bool traded,) = _loop(address(uWeth), 5e17);
+        assertTrue(traded);
+        uint256 held = _held();
+        vm.prank(owner);
+        vault.setExitOnly(true);
+        uint256 wethBefore = bWeth.balanceOf(address(vault));
+        uint256 reason;
+        (traded, reason) = _loop(address(uWeth), 5e17);
+        assertFalse(traded);
+        assertEq(reason, uint256(MoochVault.SkipReason.ExitOnly));
+        assertEq(bWeth.balanceOf(address(vault)), wethBefore, "nothing was spent");
+        uint256 leaderBought = uTok.balanceOf(leader) - before_;
+        assertEq(_position(), leaderBought, "both of the leader's buys are tracked");
+        // the leader sells half of everything it bought, exit-only still on
+        (traded,) = _loop(address(uTok), leaderBought / 2);
+        assertTrue(traded, "the exit goes through");
+        assertApproxEqAbs(held - _held(), held / 2, held / 1e6, "half of the vault's own holding");
+        assertTrue(vault.health(address(uWeth)).exitOnly);
+    }
+
+    function test_e2e_reserveSignal_crossesOnTheReactionAfterTheCharge_andMirroringContinues() public {
+        _mockProxy();
+        _fundBoth(70, 1 ether);
+        watcher.setReserveThresholds(50, 25);
+        uint256 n = 0;
+        uint256[3] memory wantAt = [uint256(0), 2, 2]; // swap 2 crosses low, swap 3 critical, both on the second leg
+        uint256[3] memory wantTier = [uint256(0), 1, 2];
+        for (uint256 i = 0; i < 3; i++) {
+            (uint256 delivered, uint256 at, uint256 tier) = _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+            assertEq(delivered, 2, "two billed reactions per swap");
+            assertEq(at, wantAt[i], "the reaction that signalled");
+            assertEq(tier, wantTier[i]);
+            assertEq(sys.cbCount(), ++n, "the callback is requested whatever the signal does");
+            (, bool traded,,) = _callbackCharged(n - 1);
+            assertTrue(traded);
+        }
+        assertEq(address(watcher).balance, 10, "six reactions were charged");
+        // topped up by a plain transfer: the next reaction re-arms, and the next dip signals again
+        vm.deal(address(this), 100);
+        payable(address(watcher)).transfer(60);
+        (, uint256 again,) = _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        assertEq(again, 0);
+        assertEq(uint256(watcher.reserveSignalled()), 0, "70 at the first reaction: re-armed");
+        (, uint256 at2, uint256 tier2) = _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        assertEq(at2, 2);
+        assertEq(tier2, 1);
+    }
+
+    function test_e2e_vaultLowEth_isSignalledByTheCallbackAfterTheProxyCollects() public {
+        _mockProxy();
+        _fundBoth(1 ether, 100);
+        vm.prank(owner);
+        vault.setEthLowThreshold(85);
+        uint256[4] memory want = [uint256(0), 0, 1, 0]; // balances seen: 100, 90, 80 (low), 70
+        for (uint256 i = 0; i < 4; i++) {
+            _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+            (, bool traded,, uint256 ethLow) = _callbackCharged(i);
+            assertTrue(traded, "the signal never costs a trade");
+            assertEq(ethLow, want[i]);
+        }
+        assertEq(address(vault).balance, 60);
+        assertTrue(vault.health(address(uWeth)).ethLow);
+        vm.deal(address(this), 100);
+        payable(address(vault)).transfer(40); // back to 100: re-armed by the next callback
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        (,,, uint256 e5) = _callbackCharged(4);
+        assertEq(e5, 0);
+        assertFalse(vault.ethLowSignalled());
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        (,,, uint256 e6) = _callbackCharged(5); // sees 90
+        assertEq(e6, 0);
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        (,,, uint256 e7) = _callbackCharged(6); // sees 80
+        assertEq(e7, 1);
+    }
+
+    function test_e2e_watcherDebt_isSignalledBeforehand_blocksReactions_andAnyoneCanClearIt() public {
+        _mockProxy();
+        _fundBoth(15, 1 ether);
+        watcher.setReserveThresholds(50, 25);
+        // swap 1: the first charge is paid, the second cannot be. The swap is still detected and mirrored.
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        assertEq(sys.cbCount(), 1);
+        assertEq(sys.debt(address(watcher)), FEE);
+        assertEq(uint256(watcher.reserveSignalled()), 2, "the last signal came before the debt");
+        _callbackCharged(0);
+        // swap 2 happens while in debt: no reaction, no callback, no further signal possible
+        (uint256 delivered,,) = _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        assertEq(delivered, 0);
+        assertEq(sys.cbCount(), 1);
+        vm.deal(other, FEE);
+        vm.prank(other);
+        watcher.coverDebt{value: FEE}();
+        assertEq(sys.debt(address(watcher)), 0);
+        vm.deal(address(watcher), 1 ether);
+        // swap 3 is followed again. Swap 2 is lost (the model drops it, as the network is expected to)
+        (bool traded,) = _loop(address(uWeth), 1e17);
+        assertTrue(traded);
+    }
+
+    function test_e2e_vaultDebt_blocksCallbacks_isVisibleInHealth_andAnyoneCanClearIt() public {
+        MockCallbackProxy p = _mockProxy();
+        _fundBoth(1 ether, 5);
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        (bool delivered, bool traded,,) = _callbackCharged(0);
+        assertTrue(delivered && traded, "the first callback executes, then its fee cannot be paid");
+        MoochVault.Health memory h = vault.health(address(uWeth));
+        assertTrue(h.proxyDebtKnown);
+        assertEq(h.proxyDebt, FEE);
+        _reactCharged(_leaderSwap(address(uWeth), 1e17), _tx());
+        (delivered,,,) = _callbackCharged(1);
+        assertFalse(delivered, "an indebted vault receives nothing");
+        vm.deal(other, 1 ether);
+        vm.prank(other);
+        vault.coverDebt{value: FEE}();
+        assertEq(p.debt(address(vault)), 0);
+        assertEq(address(vault).balance, 5);
+        vm.deal(address(vault), 1 ether);
+        (traded,) = _loop(address(uWeth), 1e17);
+        assertTrue(traded);
+    }
+
+    function _restoreDestinationPool(uint256 bTokBack) internal {
+        TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
+        h[0] = TestRouter.Hop(kB, Currency.unwrap(kB.currency0) == address(bTok), bTokBack);
+        vm.prank(other);
+        bTok.approve(address(routerB), type(uint256).max);
+        vm.prank(other);
+        routerB.swapPath(h);
+    }
+
+    function test_e2e_classifyFirst_aBuyOutOfBandWhileFrozenIsNotTracked_soTheLaterExitIsComplete() public {
+        _mockProxy();
+        _fundBoth(1 ether, 1 ether);
+        uint256 before_ = uTok.balanceOf(leader);
+        _loop(address(uWeth), 5e17);
+        uint256 first = uTok.balanceOf(leader) - before_;
+        vm.prank(owner);
+        vault.setEnabled(false);
+        _pushDestinationPool();
+        (, uint256 reason) = _loop(address(uWeth), 5e17);
+        assertEq(reason, uint256(MoochVault.SkipReason.RatioOutOfBand), "judged before the freeze");
+        assertEq(_position(), first, "and not tracked");
+        _restoreDestinationPool(bTok.balanceOf(other));
+        vm.prank(owner);
+        vault.setEnabled(true);
+        (bool traded,) = _loop(address(uTok), first);
+        assertTrue(traded);
+        assertEq(_held(), 0, "the leader sold what was tracked, so the vault sold everything");
+    }
+
+    function test_e2e_reset_recoversFromLeaderSalesTheWatcherCannotSee() public {
+        _mockProxy();
+        _fundBoth(1 ether, 1 ether);
+        uint256 before_ = uTok.balanceOf(leader);
+        _loop(address(uWeth), 5e17);
+        uint256 first = uTok.balanceOf(leader) - before_;
+        // the leader moves most of it out of sight (no leg against the PoolManager): no reaction, no callback
+        uint256 n = sys.cbCount();
+        vm.recordLogs();
+        vm.prank(leader);
+        uTok.transfer(other, (first * 99) / 100);
+        (uint256 delivered,,) = _reactCharged(vm.getRecordedLogs(), _tx());
+        assertEq(delivered, 0);
+        assertEq(sys.cbCount(), n);
+        uint256 held = _held();
+        _loop(address(uTok), first / 100); // all the leader still has
+        assertApproxEqRel(held - _held(), held / 100, 0.01e18, "undersized: about one percent");
+        vm.prank(owner);
+        vault.resetLeaderPosition(address(uTok));
+        _loop(address(uTok), 1e12);
+        assertEq(_held(), 0, "after the reset the next leader sale empties the vault");
     }
 }

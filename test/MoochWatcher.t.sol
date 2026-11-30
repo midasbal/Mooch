@@ -1695,12 +1695,22 @@ contract MoochWatcherTest is V4Fixture {
         (uint256 n, uint256 level,,) = _reserveEvents(vm.getRecordedLogs());
         assertEq(n, 1);
         assertEq(level, 2);
+        // value that only passes through to the system contract is not a top-up: still the same dip, no second event
         sys.setDebt(address(w), 90);
         vm.deal(address(this), 100);
         vm.recordLogs();
-        w.coverDebt{value: 90}(); // 100 in the watcher during the call, 10 after it
+        w.coverDebt{value: 90}(); // 10 before, 10 after
         (n,,,) = _reserveEvents(vm.getRecordedLogs());
-        assertEq(n, 1, "the carried top-up re-armed the signal");
+        assertEq(n, 0, "one alert per dip");
+        assertEq(_signalled(), 2);
+        // an earlier plain top-up that nothing has observed is still seen before the debt is paid
+        vm.deal(address(w), 100);
+        sys.setDebt(address(w), 90);
+        vm.recordLogs();
+        w.coverDebt();
+        (n, level,,) = _reserveEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "re-armed by the unobserved top-up, then crossed again by the payment");
+        assertEq(level, 2);
     }
 
     // ------------------------------------------------------------------ watcher pass: gas

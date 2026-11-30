@@ -12,7 +12,7 @@ import {SafeCast} from "v4-core/libraries/SafeCast.sol";
 import {SafeTransfer} from "./SafeTransfer.sol";
 
 /// @title V4Swapper
-/// @notice Executes one exact-input swap against a Uniswap v4 pool from this contract's own balance.
+/// @notice Executes one exact-input swap, with a price limit, against a Uniswap v4 pool from this contract's own balance.
 /// @dev Uniswap v4 settles through the singleton PoolManager inside `unlock`: swap, then `sync` + transfer + `settle`
 ///      for the input currency, then `take` for the output currency. ERC20 only (no native currency). Adapted from the
 ///      V4Ops helper used in the feasibility spikes, reduced to the swap path.
@@ -27,6 +27,7 @@ abstract contract V4Swapper is IUnlockCallback {
         PoolKey key;
         bool zeroForOne;
         uint256 amountIn;
+        uint160 sqrtPriceLimitX96; // the swap stops here, filling only part of `amountIn` if it must
     }
 
     constructor(IPoolManager poolManager_) {
@@ -39,10 +40,15 @@ abstract contract V4Swapper is IUnlockCallback {
         return zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
     }
 
-    /// @dev Swaps `amountIn` of the input currency for the output currency at whatever the pool offers.
+    /// @dev Swaps up to `amountIn` of the input currency for the output currency, no further than `sqrtPriceLimitX96`
+    ///      (`_priceLimit` for no practical limit). Only the input actually consumed is paid; the rest never leaves.
     ///      Callers enforce their own minimum output. Returns the amount of output received.
-    function _swapExactIn(PoolKey memory key, bool zeroForOne, uint256 amountIn) internal returns (uint256 amountOut) {
-        bytes memory result = POOL_MANAGER.unlock(abi.encode(SwapRequest(key, zeroForOne, amountIn)));
+    function _swapExactIn(PoolKey memory key, bool zeroForOne, uint256 amountIn, uint160 sqrtPriceLimitX96)
+        internal
+        returns (uint256 amountOut)
+    {
+        bytes memory result =
+            POOL_MANAGER.unlock(abi.encode(SwapRequest(key, zeroForOne, amountIn, sqrtPriceLimitX96)));
         amountOut = abi.decode(result, (uint256));
     }
 
@@ -52,7 +58,7 @@ abstract contract V4Swapper is IUnlockCallback {
         SwapRequest memory r = abi.decode(data, (SwapRequest));
 
         BalanceDelta d = POOL_MANAGER.swap(
-            r.key, SwapParams(r.zeroForOne, -SafeCast.toInt256(r.amountIn), _priceLimit(r.zeroForOne)), ""
+            r.key, SwapParams(r.zeroForOne, -SafeCast.toInt256(r.amountIn), r.sqrtPriceLimitX96), ""
         );
 
         (Currency cIn, Currency cOut, int128 owed, int128 got) = r.zeroForOne

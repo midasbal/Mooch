@@ -10,6 +10,7 @@ import {IHooks} from "v4-core/interfaces/IHooks.sol";
 import {PoolId, PoolIdLibrary} from "v4-core/types/PoolId.sol";
 import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {IReactive} from "reactive-lib-omni/interfaces/IReactive.sol";
+import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
 import {ISystemContract} from "reactive-lib-omni/interfaces/ISystemContract.sol";
 
 import {MoochVault} from "../../src/MoochVault.sol";
@@ -325,16 +326,66 @@ contract MoochForkTest is Test, MoochDeploy {
         gasUsed = g - gasleft();
     }
 
-    /// @dev The slot of the real system contract in which `debt(who)` lives, found by writing to each slot the call reads.
-    function _debtSlot(address who) internal returns (bytes32 slot) {
+    /// @dev A partial exit on the REAL PoolManager, with exactly the gas the vault receives. The pool charges 1.2 percent and
+    ///      is deep, so the exit tolerance is set a hair above the fee to make only part of the holding fit. This is also the
+    ///      vault's first sale, with the first backlog write and the residual report.
+    function test_F8_aPartialExitOnTheRealPoolManagerFitsTheCallbackBudget() public {
+        _deployAll();
+        vm.selectFork(baseFork);
+        MoochVault.Limits memory l = defaultLimits();
+        l.perTradeCap = 1 ether;
+        l.maxOpenExposure = 0;
+        l.rollingWindow = 0;
+        l.rollingWindowBuyCap = 0;
+        l.maxDrawdown = 0;
+        vault.setLimits(BASE_WETH, l);
+        Relayed memory buy = _relayToWatcher(_leaderSwapOnBase(router, true, 0.05 ether));
+        uint256 leaderTok = IERC20Like(tok).balanceOf(leader);
+        (bool ok,) = _deliverToVault(buy.cb.payload, buy.cb.gasLimit);
+        assertTrue(ok);
+        uint256 inv = vault.inventory(BASE_WETH, tok);
+        assertGt(inv, 0);
+
+        Relayed memory sell = _relayToWatcher(_leaderSwapOnBase(router, false, leaderTok));
+        vm.selectFork(baseFork);
+        l.maxSlippageBps = 122;
+        l.exitSlippageBps = 122;
+        vault.setLimits(BASE_WETH, l);
+        vm.cool(address(vault));
+        vm.cool(BASE_PM);
+        vm.cool(BASE_WETH);
+        vm.cool(tok);
+        vm.recordLogs();
+        (bool ok2, uint256 g) = _deliverToVault(sell.cb.payload, 520_000);
+        assertTrue(ok2);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool residual;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == address(vault) && logs[i].topics[0] == MoochVault.ExitResidual.selector) {
+                residual = true;
+            }
+        }
+        uint256 sold = inv - vault.inventory(BASE_WETH, tok);
+        console2.log("vault.mirror() gas, partial exit, real PoolManager, cold", g);
+        console2.log("sold, as bps of the holding", (sold * 10_000) / inv);
+        assertGt(sold, 0, "part of it sells");
+        assertLt(sold, inv, "and only part: this is the partial path");
+        assertEq(vault.exitBacklog(BASE_WETH, tok), inv - sold);
+        assertTrue(residual);
+        assertLt(g, 470_000);
+    }
+
+    /// @dev The slot of `target` (the real system contract or callback proxy) in which `debt(who)` lives, found by writing
+    ///      to each slot the call reads.
+    function _debtSlot(address target, address who) internal returns (bytes32 slot) {
         vm.record();
-        ISystemContract(payable(SYSTEM_ADDR)).debt(who);
-        (bytes32[] memory reads,) = vm.accesses(SYSTEM_ADDR);
+        IPayable(payable(target)).debt(who);
+        (bytes32[] memory reads,) = vm.accesses(target);
         for (uint256 i = 0; i < reads.length; i++) {
-            bytes32 before_ = vm.load(SYSTEM_ADDR, reads[i]);
-            vm.store(SYSTEM_ADDR, reads[i], bytes32(uint256(424242)));
-            (bool ok, bytes memory ret) = SYSTEM_ADDR.staticcall(abi.encodeWithSignature("debt(address)", who));
-            vm.store(SYSTEM_ADDR, reads[i], before_);
+            bytes32 before_ = vm.load(target, reads[i]);
+            vm.store(target, reads[i], bytes32(uint256(424242)));
+            (bool ok, bytes memory ret) = target.staticcall(abi.encodeCall(IPayable.debt, (who)));
+            vm.store(target, reads[i], before_);
             if (ok && ret.length >= 32 && abi.decode(ret, (uint256)) == 424242) return reads[i];
         }
         revert("debt slot not found");
@@ -351,7 +402,7 @@ contract MoochForkTest is Test, MoochDeploy {
         w.coverDebt(); // nothing owed: reads the real system contract and moves nothing
         assertEq(address(w).balance, 1 ether);
 
-        bytes32 slot = _debtSlot(address(w));
+        bytes32 slot = _debtSlot(SYSTEM_ADDR, address(w));
         vm.store(SYSTEM_ADDR, slot, bytes32(uint256(0.01 ether)));
         assertEq(system.debt(address(w)), 0.01 ether, "the contract reports the planted debt");
         uint256 systemBefore = SYSTEM_ADDR.balance;
@@ -360,6 +411,27 @@ contract MoochForkTest is Test, MoochDeploy {
         assertEq(system.debt(address(w)), 0, "the real receive() credits the payment to the watcher's debt");
         assertEq(address(w).balance, 0.99 ether, "exactly the debt left the watcher");
         assertEq(SYSTEM_ADDR.balance - systemBefore, 0.01 ether);
+    }
+
+    /// @dev The vault's `coverDebt` against the REAL Base Sepolia callback proxy's code, with the debt planted in its
+    ///      storage in the same way.
+    function test_F7_vaultCoverDebtSettlesADebtOnTheRealCallbackProxy() public {
+        _deployAll();
+        vm.selectFork(baseFork);
+        IPayable realProxy = IPayable(payable(BASE_PROXY));
+        vm.deal(address(vault), 1 ether);
+        assertEq(realProxy.debt(address(vault)), 0);
+        bytes32 slot = _debtSlot(BASE_PROXY, address(vault));
+        vm.store(BASE_PROXY, slot, bytes32(uint256(0.01 ether)));
+        MoochVault.Health memory h = vault.health(BASE_WETH);
+        assertTrue(h.proxyDebtKnown);
+        assertEq(h.proxyDebt, 0.01 ether, "health reports the real proxy's debt");
+        uint256 proxyBefore = BASE_PROXY.balance;
+        vm.prank(makeAddr("anyone"));
+        vault.coverDebt();
+        assertEq(realProxy.debt(address(vault)), 0, "the real receive() credits the payment to the vault's debt");
+        assertEq(address(vault).balance, 0.99 ether, "exactly the debt left the vault");
+        assertEq(BASE_PROXY.balance - proxyBefore, 0.01 ether);
     }
 
     /// @dev One reaction on the real system contract with cold storage.

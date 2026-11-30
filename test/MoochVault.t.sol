@@ -314,7 +314,7 @@ contract MoochVaultTest is V4Fixture {
 
     function test_internalEntrypoints_areNotCallableFromOutside() public {
         vm.expectRevert(MoochVault.NotSelf.selector);
-        vault.executeSwap(address(weth), address(tok), 3000, 60, 1e18, 0);
+        vault.executeSwap(address(weth), address(tok), 3000, 60, 1e18, 0, 0);
         vm.expectRevert(V4Swapper.NotPoolManager.selector);
         vault.unlockCallback("");
     }
@@ -2034,7 +2034,7 @@ contract MoochVaultTest is V4Fixture {
         vm.expectCall(
             address(vault),
             abi.encodeCall(
-                vault.executeSwap, (address(weth), address(t), 3000, 60, spend, leaderOut * (10_000 - 100) / 10_000)
+                vault.executeSwap, (address(weth), address(t), 3000, 60, spend, leaderOut * (10_000 - 100) / 10_000, 0)
             )
         );
         _mirror(_tx(), rWeth, remote, spend, leaderOut);
@@ -2048,7 +2048,7 @@ contract MoochVaultTest is V4Fixture {
             address(vault),
             abi.encodeCall(
                 vault.executeSwap,
-                (address(weth), address(t), 3000, 60, spend, leaderFloor > localFloor ? leaderFloor : localFloor)
+                (address(weth), address(t), 3000, 60, spend, leaderFloor > localFloor ? leaderFloor : localFloor, 0)
             )
         );
         _mirror(_tx(), rWeth, remote, spend, leaderOut);
@@ -2063,10 +2063,7 @@ contract MoochVaultTest is V4Fixture {
         _mockExactSqrtPrice(pm, k, pp.sqrtP);
         vm.expectCall(
             address(vault),
-            abi.encodeCall(
-                vault.executeSwap,
-                (address(t), address(weth), 3000, 60, inv, _handMinOut(inv, !baseIsToken0, pp.num2, pp.den2, 500))
-            )
+            abi.encodeWithSelector(vault.executeSwap.selector, address(t), address(weth), 3000, 60, inv, _handMinOut(inv, !baseIsToken0, pp.num2, pp.den2, 500))
         );
         _mirror(_tx(), remote, rWeth, type(uint128).max, 1);
         vm.clearMockedCalls();
@@ -2107,9 +2104,7 @@ contract MoochVaultTest is V4Fixture {
         // the exit sells token1 for base (token0): out = in / 2^80
         vm.expectCall(
             address(vault),
-            abi.encodeCall(
-                vault.executeSwap, (address(t), address(weth), 3000, 60, inv, (inv / 2 ** 80) * 9500 / 10_000)
-            )
+            abi.encodeWithSelector(vault.executeSwap.selector, address(t), address(weth), 3000, 60, inv, (inv / 2 ** 80) * 9500 / 10_000)
         );
         _mirror(_tx(), remote, rWeth, type(uint128).max, 1);
         vm.clearMockedCalls();
@@ -2129,14 +2124,19 @@ contract MoochVaultTest is V4Fixture {
         l.maxSlippageBps = 100;
         l.exitSlippageBps = 100;
         _setLim(l);
-        assertEq(uint256(_skipped(_sell(2e22, 2e22))), uint256(MoochVault.SkipReason.GuardTripped));
-        assertEq(_inv(), inv, "nothing sold");
-        // the same exit under the wider exit tolerance completes
+        // under the tight exit tolerance only part fits: that part is sold and the rest is carried
+        (, uint256 part,,) = _mirrored(_sell(2e22, 2e22));
+        assertGt(part, 0);
+        assertLt(part, inv, "not all of it fits within 1 percent");
+        assertEq(_inv(), inv - part);
+        assertEq(vault.exitBacklog(address(weth), address(tok)), inv - part);
+        // under the wider exit tolerance the next leader sale, however small, completes the rest
         l.exitSlippageBps = 500;
         _setLim(l);
-        (, uint256 sold,,) = _mirrored(_sell(2e22, 2e22));
-        assertEq(sold, inv);
+        (, uint256 sold,,) = _mirrored(_sell(1e12, 1e12));
+        assertEq(sold, inv - part);
         assertEq(_inv(), 0);
+        assertEq(vault.exitBacklog(address(weth), address(tok)), 0);
     }
 
     function test_exit_isNeverBlockedByTheLeadersPrice() public {
@@ -2431,22 +2431,22 @@ contract MoochVaultTest is V4Fixture {
         _pinParity();
         // sane: the leader got 1:1, the pool is at 1:1. Leader floor 0.99 binds, the local floor (0.75) is slack.
         vm.expectCall(
-            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 99e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 99e15, 0))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 1e17);
         // a leader 20% worse than the pool (normal cross-chain basis, extreme): leader floor 0.792 still above 0.75
         vm.expectCall(
-            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 792e14))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 792e14, 0))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 8e16);
         // a leader ratio 30% below the pool: leader floor 0.693 is under 0.75, so the local floor is the effective one
         vm.expectCall(
-            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15, 0))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 7e16);
         // an absurd ratio (1e-7 of the price): the leader floor is nothing and the local floor is 0.75
         vm.expectCall(
-            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15))
+            address(vault), abi.encodeCall(vault.executeSwap, (address(weth), address(tok), 3000, 60, 1e17, 75e15, 0))
         );
         _mirror(_tx(), rWeth, rTok, 1e17, 1e10);
         vm.clearMockedCalls();
@@ -2502,7 +2502,7 @@ contract MoochVaultTest is V4Fixture {
         // the leader sells at a tight 1:1: with the floor off only the local floor (0.95) is passed
         vm.expectCall(
             address(vault),
-            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv, inv * 9500 / 10_000))
+            abi.encodeWithSelector(vault.executeSwap.selector, address(tok), address(weth), 3000, 60, inv, inv * 9500 / 10_000)
         );
         _mirror(_tx(), rTok, rWeth, 1e18, 1e18);
         vm.clearMockedCalls();
@@ -2518,7 +2518,7 @@ contract MoochVaultTest is V4Fixture {
         // leader ratio 1:1, tolerance 2%: leader floor 0.98 is above the local 0.95 and binds
         vm.expectCall(
             address(vault),
-            abi.encodeCall(vault.executeSwap, (address(tok), address(weth), 3000, 60, inv, inv * 9800 / 10_000))
+            abi.encodeWithSelector(vault.executeSwap.selector, address(tok), address(weth), 3000, 60, inv, inv * 9800 / 10_000)
         );
         _mirror(_tx(), rTok, rWeth, 1e18, 1e18);
         vm.clearMockedCalls();
@@ -2534,9 +2534,7 @@ contract MoochVaultTest is V4Fixture {
         // the leader got half the pool's price: leader floor 0.49 is under the local 0.95, which stays effective
         vm.expectCall(
             address(vault),
-            abi.encodeCall(
-                vault.executeSwap, (address(tok), address(weth), 3000, 60, inv / 2, (inv / 2) * 9500 / 10_000)
-            )
+            abi.encodeWithSelector(vault.executeSwap.selector, address(tok), address(weth), 3000, 60, inv / 2, (inv / 2) * 9500 / 10_000)
         );
         _mirror(_tx(), rTok, rWeth, 1e18, 5e17);
         vm.clearMockedCalls();
@@ -3812,12 +3810,29 @@ contract MoochVaultTest is V4Fixture {
         vault.coverDebt();
         (uint256 n,,) = _ethLowEvents(vm.getRecordedLogs());
         assertEq(n, 1);
+        // value that only passes through to the proxy is not a top-up: still the same dip, no second event
         p.setDebt(address(vault), 6);
         vm.deal(address(this), 100);
         vm.recordLogs();
-        vault.coverDebt{value: 6}(); // 10 in the vault during the call, 4 after it
+        vault.coverDebt{value: 6}(); // 4 before, 4 after
         (n,,) = _ethLowEvents(vm.getRecordedLogs());
-        assertEq(n, 1, "the carried top-up re-armed the signal");
+        assertEq(n, 0, "one alert per dip");
+        assertTrue(vault.ethLowSignalled());
+        // value that stays does lift the balance: re-armed
+        vm.recordLogs();
+        vault.coverDebt{value: 20}();
+        (n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 0);
+        assertFalse(vault.ethLowSignalled());
+        // and an earlier plain top-up that nothing has observed is still seen before the debt is paid
+        vm.deal(address(vault), 4);
+        _setThreshold(5);
+        vm.deal(address(vault), 10);
+        p.setDebt(address(vault), 6);
+        vm.recordLogs();
+        vault.coverDebt();
+        (n,,) = _ethLowEvents(vm.getRecordedLogs());
+        assertEq(n, 1, "re-armed by the unobserved top-up, then crossed again by the payment");
     }
 
     // ------------------------------------------------------------------ vault pass: position reset
