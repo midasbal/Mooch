@@ -165,6 +165,133 @@ abstract contract MoochDeploy is Script {
         return "";
     }
 
+    // ------------------------------------------------------------------ more than one base
+
+    /// @dev The vault's own limit on bases over its life, removed ones included (its `MAX_BASES`, which is internal).
+    uint256 public constant MAX_DEPLOY_BASES = 4;
+    /// @dev The storage slot of the vault's private list of every base it was ever configured with (`_baseRemotes`). It is
+    ///      the only complete record on-chain. A test compares what this slot holds with a real vault's configuration.
+    uint256 internal constant VAULT_BASE_LIST_SLOT = 17;
+
+    /// @dev One base: the asset on both chains, and the two pools that trade the token against it.
+    struct BaseSlot {
+        address originBase;
+        address localBase;
+        uint24 originFee;
+        int24 originTs;
+        uint24 localFee;
+        int24 localTs;
+    }
+
+    /// @dev How many base slots the environment declares. Slot 1 is required; the others must be filled in order, each with
+    ///      both addresses; a fifth is refused. `originSet[i]` and `localSet[i]` are about slot i + 1.
+    function _slotCount(bool[5] memory originSet, bool[5] memory localSet)
+        internal
+        pure
+        returns (uint256 n, string memory why)
+    {
+        if (!originSet[0] || !localSet[0]) return (0, "ORIGIN_BASE and LOCAL_BASE are required");
+        for (uint256 i = 0; i < 5; i++) {
+            if (originSet[i] != localSet[i]) {
+                return (0, "every base needs both ORIGIN_BASE_<n> and LOCAL_BASE_<n>");
+            }
+            if (!originSet[i]) continue;
+            if (i == MAX_DEPLOY_BASES) return (0, "at most 4 bases: the vault refuses a fifth");
+            if (i != n) return (0, "bases must be numbered without a gap");
+            n++;
+        }
+    }
+
+    /// @dev Why this list of bases cannot be used with this token, or the empty string.
+    function _slotsRefusal(BaseSlot[] memory slots, address originToken, address localToken)
+        internal
+        pure
+        returns (string memory)
+    {
+        if (slots.length == 0 || slots.length > MAX_DEPLOY_BASES) return "between 1 and 4 bases are needed";
+        for (uint256 i = 0; i < slots.length; i++) {
+            BaseSlot memory a = slots[i];
+            if (a.originBase == address(0) || a.localBase == address(0)) return "a base address is zero";
+            if (a.originBase == originToken || a.localBase == localToken) return "a base is the token itself";
+            for (uint256 j = 0; j < i; j++) {
+                if (slots[j].originBase == a.originBase) return "two bases have the same ORIGIN_BASE";
+                if (slots[j].localBase == a.localBase) return "two bases have the same LOCAL_BASE";
+            }
+        }
+        return "";
+    }
+
+    /// @dev The tokens a watcher must follow: every origin base, then the token.
+    function _tokensToWatch(BaseSlot[] memory slots, address originToken) internal pure returns (address[] memory t) {
+        t = new address[](slots.length + 1);
+        for (uint256 i = 0; i < slots.length; i++) {
+            t[i] = slots[i].originBase;
+        }
+        t[slots.length] = originToken;
+    }
+
+    function _contains(address[] memory list, address a) internal pure returns (bool) {
+        for (uint256 i = 0; i < list.length; i++) {
+            if (list[i] == a) return true;
+        }
+        return false;
+    }
+
+    /// @dev Why a watcher's followed tokens are not exactly the declared bases and the token, or the empty string.
+    function _watchedRefusal(address[] memory watched, BaseSlot[] memory slots, address originToken)
+        internal
+        pure
+        returns (string memory)
+    {
+        address[] memory want = _tokensToWatch(slots, originToken);
+        if (watched.length != want.length) return "watcher does not follow exactly the declared bases and the token";
+        for (uint256 i = 0; i < want.length; i++) {
+            if (!_contains(watched, want[i])) {
+                return "watcher's tokens are not the declared ORIGIN_BASEs and ORIGIN_TOKEN";
+            }
+        }
+        return "";
+    }
+
+    /// @dev Why the bases on a vault are not the declared ones. `onVault` is every base the vault ever had and `active`
+    ///      which of them it still mirrors. Returns the first offending address with the reason; ("", 0) when they agree.
+    ///      A removed base that is not declared is allowed: the vault does not mirror against it.
+    function _vaultBasesRefusal(address[] memory onVault, bool[] memory active, BaseSlot[] memory slots)
+        internal
+        pure
+        returns (string memory why, address who)
+    {
+        for (uint256 i = 0; i < onVault.length; i++) {
+            if (!active[i]) continue;
+            bool declared;
+            for (uint256 j = 0; j < slots.length; j++) {
+                if (slots[j].originBase == onVault[i]) declared = true;
+            }
+            if (!declared) return ("the vault has an active base that the environment does not declare", onVault[i]);
+        }
+        for (uint256 j = 0; j < slots.length; j++) {
+            bool found;
+            for (uint256 i = 0; i < onVault.length; i++) {
+                if (onVault[i] == slots[j].originBase && active[i]) found = true;
+            }
+            if (!found) return ("a declared base is not an active base of the vault", slots[j].originBase);
+        }
+        return ("", address(0));
+    }
+
+    /// @dev Adds a further base and the token's pool against it to a vault being set up. The caller is the owner.
+    function _addBase(
+        MoochVault v,
+        BaseSlot memory b,
+        address remoteToken,
+        address localToken,
+        uint8 decimals,
+        MoochVault.Limits memory limits_
+    ) internal {
+        v.configureBase(b.originBase, b.localBase, decimals, limits_);
+        v.configureToken(remoteToken, localToken, decimals, b.originBase, b.localFee, b.localTs);
+    }
+
     /// @dev Conservative testnet limits (18-decimal WETH): buys up to 0.01, exposure 0.05, 0.05 per hour, 3% buy and 5% exit
     ///      tolerance, breaker after 3 hard failures, drawdown stop at 0.01 of realized loss.
     function defaultLimits() public pure returns (MoochVault.Limits memory l) {
@@ -179,10 +306,23 @@ abstract contract MoochDeploy is Script {
         l.maxDrawdown = 0.01 ether;
     }
 
-    /// @dev The callback gas the watcher is deployed with unless `CALLBACK_GAS` says otherwise. The Base Sepolia proxy keeps
-    ///      130,000 for itself (read 2026-11-18; owner-changeable), so the vault receives about 670,000. The watcher accepts
-    ///      650,000 to 900,000.
+    /// @dev The callback gas the watcher is deployed with unless `CALLBACK_GAS` says otherwise. It is the delivery
+    ///      transaction's whole gas limit: the base cost, the proxy's own work and the proxy's reserve of 130,000
+    ///      (owner-changeable) come out of it, and the vault receives about 612,700 (measured on 2026-12-01 by replaying
+    ///      live deliveries; `tools/gas_probe.py` measures it again). The watcher CONTRACT accepts 650,000 to 900,000.
     uint64 public constant DEFAULT_CALLBACK_GAS = 800_000;
+    /// @dev The least this script accepts. The watcher contract's own minimum, 650,000, is too permissive: the vault then
+    ///      receives only about 465,000, which two measured two-attempt exits (472,000 and 519,500) do not fit. The script
+    ///      cannot change the contract, so it refuses here; a watcher deployed by other means is not protected by this.
+    uint64 public constant MIN_DEPLOY_CALLBACK_GAS = 800_000;
+
+    /// @dev Why a requested callback gas is refused, or the empty string. Takes the full word, so that a huge value cannot
+    ///      pass by being cut to 64 bits.
+    function _callbackGasRefusal(uint256 requested) internal pure returns (string memory) {
+        if (requested < MIN_DEPLOY_CALLBACK_GAS) return "CALLBACK_GAS is below 800000, the least this script deploys or accepts";
+        if (requested > type(uint64).max) return "CALLBACK_GAS does not fit 64 bits";
+        return "";
+    }
 
     function _deployWatcher(WatcherConfig memory c) internal returns (MoochWatcher w) {
         w = new MoochWatcher{value: c.reserve}(
@@ -315,6 +455,8 @@ contract Live is MoochDeploy {
         uint64 callbackGas;
         uint256 minWatcherBalance;
         uint256 priceBps;
+        BaseSlot[] bases; // every declared base; the first is the one in the base fields above
+        uint256 vaultFromBlock; // 0: pools are looked for among watched and declared tokens only
     }
 
     // ------------------------------------------------------------------ environment
@@ -329,7 +471,7 @@ contract Live is MoochDeploy {
         e.reactiveChain = vm.envOr("REACTIVE_CHAIN_ID", uint256(5318007));
         e.originChain = vm.envUint("ORIGIN_CHAIN_ID");
         e.destChain = vm.envUint("DEST_CHAIN_ID");
-        e.deployer = vm.addr(vm.envUint("PRIVATE_KEY"));
+        e.deployer = _deployerAddress();
         e.leader = vm.envAddress("LEADER");
         e.originPm = vm.envAddress("ORIGIN_POOL_MANAGER");
         e.originBase = vm.envAddress("ORIGIN_BASE");
@@ -348,10 +490,89 @@ contract Live is MoochDeploy {
         e.callbackGas = _callbackGas();
         e.minWatcherBalance = vm.envOr("MIN_WATCHER_BALANCE", uint256(0.5 ether));
         e.priceBps = vm.envOr("PRICE_TOLERANCE_BPS", uint256(150));
+        e.vaultFromBlock = vm.envOr("VAULT_FROM_BLOCK", uint256(0));
+        e.bases = _envBases(e);
     }
 
+    /// @dev Base 1 from ORIGIN_BASE and LOCAL_BASE; bases 2 to 4 from the same names with `_2`, `_3`, `_4`. Their pool fees
+    ///      and spacings (the same names, suffixed) default to base 1's.
+    function _envBases(Env memory e) internal view returns (BaseSlot[] memory slots) {
+        bool[5] memory originSet;
+        bool[5] memory localSet;
+        originSet[0] = true;
+        localSet[0] = true;
+        for (uint256 i = 1; i < 5; i++) {
+            string memory n = vm.toString(i + 1);
+            originSet[i] = bytes(vm.envOr(string.concat("ORIGIN_BASE_", n), string(""))).length != 0;
+            localSet[i] = bytes(vm.envOr(string.concat("LOCAL_BASE_", n), string(""))).length != 0;
+        }
+        (uint256 count, string memory why) = _slotCount(originSet, localSet);
+        require(bytes(why).length == 0, string.concat("REFUSED: ", why));
+        slots = new BaseSlot[](count);
+        slots[0] = BaseSlot(e.originBase, e.localBase, e.originFee, e.originTs, e.localFee, e.localTs);
+        for (uint256 i = 1; i < count; i++) {
+            string memory x = string.concat("_", vm.toString(i + 1));
+            slots[i] = BaseSlot(
+                vm.envAddress(string.concat("ORIGIN_BASE", x)),
+                vm.envAddress(string.concat("LOCAL_BASE", x)),
+                uint24(vm.envOr(string.concat("ORIGIN_POOL_FEE", x), uint256(e.originFee))),
+                int24(vm.envOr(string.concat("ORIGIN_POOL_TICK_SPACING", x), int256(e.originTs))),
+                uint24(vm.envOr(string.concat("LOCAL_POOL_FEE", x), uint256(e.localFee))),
+                int24(vm.envOr(string.concat("LOCAL_POOL_TICK_SPACING", x), int256(e.localTs)))
+            );
+        }
+    }
+
+    /// @dev The deployer's address. `DEPLOYER_ADDRESS`, a public value, lets the read-only `check()` run without a key; the
+    ///      steps that send still need `PRIVATE_KEY`, and the two must name the same account.
+    function _deployerAddress() internal view returns (address) {
+        address declared = _addrOrZero("DEPLOYER_ADDRESS");
+        uint256 pk = vm.envOr("PRIVATE_KEY", uint256(0));
+        (address who, string memory why) = _pickDeployer(declared, pk == 0 ? address(0) : vm.addr(pk));
+        require(bytes(why).length == 0, string.concat("REFUSED: ", why));
+        return who;
+    }
+
+    function _pickDeployer(address declared, address fromKey) internal pure returns (address, string memory) {
+        if (declared == address(0)) {
+            if (fromKey == address(0)) return (address(0), "set PRIVATE_KEY, or DEPLOYER_ADDRESS for check()");
+            return (fromKey, "");
+        }
+        if (fromKey != address(0) && fromKey != declared) {
+            return (address(0), "DEPLOYER_ADDRESS is not the address of PRIVATE_KEY");
+        }
+        return (declared, "");
+    }
+
+    /// @dev A COPY of the environment with base `i` (from 0) in the single-base fields, which the per-base checks read.
+    function _withBase(Env memory e, uint256 i) internal pure returns (Env memory c) {
+        c = abi.decode(abi.encode(e), (Env));
+        BaseSlot memory b = e.bases[i];
+        c.originBase = b.originBase;
+        c.localBase = b.localBase;
+        c.originFee = b.originFee;
+        c.originTs = b.originTs;
+        c.localFee = b.localFee;
+        c.localTs = b.localTs;
+    }
+
+    function _requireSlots(Env memory e) internal pure {
+        string memory why = _slotsRefusal(e.bases, e.originToken, e.localToken);
+        require(bytes(why).length == 0, string.concat("REFUSED: ", why));
+    }
+
+    /// @dev Every live entry point reads the environment through here, so each one, `check()` included, refuses a request
+    ///      below the script's minimum.
     function _callbackGas() internal view returns (uint64) {
-        return uint64(vm.envOr("CALLBACK_GAS", uint256(DEFAULT_CALLBACK_GAS)));
+        uint256 requested = _callbackGasRequested();
+        string memory why = _callbackGasRefusal(requested);
+        require(bytes(why).length == 0, string.concat("REFUSED: ", why));
+        return uint64(requested);
+    }
+
+    /// @dev `virtual` so that a test can ask for a value without changing the process environment.
+    function _callbackGasRequested() internal view virtual returns (uint256) {
+        return vm.envOr("CALLBACK_GAS", uint256(DEFAULT_CALLBACK_GAS));
     }
 
     function _s(address a) internal pure returns (string memory) {
@@ -403,7 +624,7 @@ contract Live is MoochDeploy {
         );
     }
 
-    function _codeLen(string memory rpcVar, address a) internal returns (uint256) {
+    function _codeLen(string memory rpcVar, address a) internal virtual returns (uint256) {
         return _sh(string.concat("cast code ", _s(a), " --rpc-url \"$", rpcVar, "\" 2>/dev/null || echo 0x")).length;
     }
 
@@ -417,12 +638,33 @@ contract Live is MoochDeploy {
         return vm.parseUint(string(d));
     }
 
-    function _balance(string memory rpcVar, address a) internal returns (uint256) {
+    function _balance(string memory rpcVar, address a) internal virtual returns (uint256) {
         return _num(string.concat("cast balance ", _s(a), " --rpc-url \"$", rpcVar, "\""));
     }
 
-    function _chainOf(string memory rpcVar) internal returns (uint256) {
+    function _chainOf(string memory rpcVar) internal virtual returns (uint256) {
         return _num(string.concat("cast chain-id --rpc-url \"$", rpcVar, "\""));
+    }
+
+    /// @dev A storage word. Empty bytes when it cannot be read. `virtual` for the same reason as `_call`.
+    function _storage(string memory rpcVar, address a, bytes32 slot) internal virtual returns (bytes memory) {
+        return _sh(
+            string.concat(
+                "cast storage ", _s(a), " ", vm.toString(slot), " --rpc-url \"$", rpcVar, "\" 2>/dev/null || echo 0x"
+            )
+        );
+    }
+
+    /// @dev Every token the vault's logs ever show configured, from `tools/vault_tokens.py` (all of the range or nothing).
+    function _scannedTokens(Env memory e) internal virtual returns (address[] memory) {
+        bytes memory o = _sh(
+            string.concat(
+                "python3 tools/vault_tokens.py BASE_SEPOLIA_RPC ", _s(e.vault), " ", vm.toString(e.vaultFromBlock),
+                " || echo 0x"
+            )
+        );
+        require(o.length >= 64, "NO-GO: the vault's logs could not be read completely from VAULT_FROM_BLOCK");
+        return abi.decode(o, (address[]));
     }
 
     function _addrAt(string memory rpcVar, address to, string memory sig, string memory what)
@@ -491,6 +733,12 @@ contract Live is MoochDeploy {
 
     // ------------------------------------------------------------------ the three chain checks
 
+    function _watchedTokensOf(Env memory e) internal returns (address[] memory) {
+        bytes memory tk = _call("LASNA_RPC", e.watcher, abi.encodeWithSignature("watchedTokens()"));
+        require(tk.length >= 64, "NO-GO: watchedTokens() is not readable");
+        return abi.decode(tk, (address[]));
+    }
+
     /// @dev Reactive chain. Returns whether the watcher is already bound to VAULT; reverts if it is bound elsewhere.
     function _checkWatcher(Env memory e) internal returns (bool bound) {
         require(_chainOf("LASNA_RPC") == e.reactiveChain, "NO-GO: LASNA_RPC is not the Reactive chain");
@@ -527,15 +775,8 @@ contract Live is MoochDeploy {
                 && _uintAt("LASNA_RPC", e.watcher, "retired()", "retired") == 0,
             "NO-GO: watcher is paused or retired"
         );
-        bytes memory tk = _call("LASNA_RPC", e.watcher, abi.encodeWithSignature("watchedTokens()"));
-        require(tk.length >= 64, "NO-GO: watchedTokens() is not readable");
-        address[] memory toks = abi.decode(tk, (address[]));
-        require(toks.length == 2, "NO-GO: watcher does not follow exactly two tokens");
-        require(
-            (toks[0] == e.originBase && toks[1] == e.originToken)
-                || (toks[0] == e.originToken && toks[1] == e.originBase),
-            "NO-GO: watcher's tokens are not ORIGIN_BASE and ORIGIN_TOKEN"
-        );
+        string memory wrong = _watchedRefusal(_watchedTokensOf(e), e.bases, e.originToken);
+        require(bytes(wrong).length == 0, string.concat("NO-GO: ", wrong));
         require(
             _balance("LASNA_RPC", e.watcher) >= e.minWatcherBalance,
             "NO-GO: watcher balance is below MIN_WATCHER_BALANCE"
@@ -546,7 +787,21 @@ contract Live is MoochDeploy {
         return true;
     }
 
+    /// @dev Everything about the vault: what is common to all bases, which bases it has, each declared base with its pool,
+    ///      and every pool it could trade.
     function _checkVault(Env memory e) internal {
+        _requireSlots(e);
+        _checkVaultCommon(e);
+        address[] memory onVault = _checkVaultBaseList(e);
+        for (uint256 i = 0; i < e.bases.length; i++) {
+            console2.log("checking base", i + 1, "of", e.bases.length);
+            console2.log("  origin base", e.bases[i].originBase);
+            _checkVaultBase(_withBase(e, i));
+        }
+        _checkEveryPool(e, onVault);
+    }
+
+    function _checkVaultCommon(Env memory e) internal {
         string memory R = "BASE_SEPOLIA_RPC";
         require(_chainOf(R) == e.destChain, "NO-GO: BASE_SEPOLIA_RPC is not the destination chain");
         require(_codeLen(R, e.proxy) > 0, "NO-GO: CALLBACK_PROXY has no code on the destination chain");
@@ -575,15 +830,6 @@ contract Live is MoochDeploy {
             _addrAt(R, e.vault, "LEADER()", "vault LEADER") == e.leader,
             "NO-GO: vault follows a different LEADER than the environment"
         );
-        bytes memory b = _call(R, e.vault, abi.encodeWithSignature("bases(address)", e.originBase));
-        require(b.length >= 96, "NO-GO: bases() is not readable");
-        (address bl, uint8 bd, bool ba) = abi.decode(b, (address, uint8, bool));
-        require(ba && bl == e.localBase, "NO-GO: vault base asset is not configured as ORIGIN_BASE -> LOCAL_BASE");
-        require(bd == e.decimals, "NO-GO: vault base decimals differ from TOKEN_DECIMALS");
-        require(
-            _decimalsOf(R, e.localBase, "LOCAL_BASE") == e.decimals,
-            "NO-GO: LOCAL_BASE decimals differ from TOKEN_DECIMALS"
-        );
         bytes memory t = _call(R, e.vault, abi.encodeWithSignature("tokens(address)", e.originToken));
         require(t.length >= 64, "NO-GO: tokens() is not readable");
         (address tl, bool ta) = abi.decode(t, (address, bool));
@@ -594,6 +840,97 @@ contract Live is MoochDeploy {
         require(
             _decimalsOf(R, e.localToken, "LOCAL_TOKEN") == e.decimals,
             "NO-GO: LOCAL_TOKEN decimals differ from TOKEN_DECIMALS"
+        );
+    }
+
+    /// @dev Every base the vault was ever configured with, read from its storage, must agree with the declared ones.
+    function _checkVaultBaseList(Env memory e) internal returns (address[] memory onVault) {
+        onVault = _vaultBaseList(e);
+        bool[] memory active = new bool[](onVault.length);
+        for (uint256 i = 0; i < onVault.length; i++) {
+            (, active[i]) = _vaultBase(e, onVault[i]);
+            if (!active[i]) console2.log("note: a removed base is on the vault (not mirrored)", onVault[i]);
+        }
+        (string memory why, address who) = _vaultBasesRefusal(onVault, active, e.bases);
+        require(bytes(why).length == 0, string.concat("NO-GO: ", why, ": ", _s(who)));
+    }
+
+    function _vaultBaseList(Env memory e) internal returns (address[] memory list) {
+        bytes memory w = _storage("BASE_SEPOLIA_RPC", e.vault, bytes32(VAULT_BASE_LIST_SLOT));
+        require(w.length == 32, "NO-GO: the vault's list of bases is not readable");
+        uint256 n = abi.decode(w, (uint256));
+        require(n != 0 && n <= MAX_DEPLOY_BASES, "NO-GO: the vault's list of bases does not have 1 to 4 entries");
+        list = new address[](n);
+        uint256 first = uint256(keccak256(abi.encode(VAULT_BASE_LIST_SLOT)));
+        for (uint256 i = 0; i < n; i++) {
+            bytes memory item = _storage("BASE_SEPOLIA_RPC", e.vault, bytes32(first + i));
+            require(item.length == 32, "NO-GO: the vault's list of bases is not readable");
+            list[i] = abi.decode(item, (address));
+        }
+    }
+
+    function _vaultBase(Env memory e, address originBase) internal returns (address local, bool active) {
+        bytes memory b = _call("BASE_SEPOLIA_RPC", e.vault, abi.encodeWithSignature("bases(address)", originBase));
+        require(b.length >= 96, "NO-GO: bases() is not readable");
+        (local,, active) = abi.decode(b, (address, uint8, bool));
+    }
+
+    /// @dev No pool of the vault that could trade may be undeclared. Looked at: every watched and declared token (and, with
+    ///      VAULT_FROM_BLOCK, every token in the vault's logs), against every base on the vault. The declared pairs are
+    ///      checked in full by `_checkVaultBase`; any OTHER active pool of an active base is NO-GO.
+    function _checkEveryPool(Env memory e, address[] memory onVault) internal {
+        address[] memory watched = _watchedTokensOf(e);
+        address[] memory scanned = new address[](0);
+        if (e.vaultFromBlock != 0) scanned = _scannedTokens(e);
+        for (uint256 i = 0; i < onVault.length; i++) {
+            (, bool active) = _vaultBase(e, onVault[i]);
+            _checkPoolsAgainst(e, watched, onVault[i], active);
+            _checkPoolsAgainst(e, scanned, onVault[i], active);
+        }
+        if (e.vaultFromBlock != 0) {
+            console2.log("pools: every token in the vault's logs was examined, from block", e.vaultFromBlock);
+        } else {
+            console2.log(
+                "pools: watched and declared tokens examined. A pool for any other token cannot trade (the watcher does not report it) and is not listed; set VAULT_FROM_BLOCK to examine the vault's logs too."
+            );
+        }
+    }
+
+    function _checkPoolsAgainst(Env memory e, address[] memory toks, address originBase, bool baseActive) internal {
+        for (uint256 i = 0; i < toks.length; i++) {
+            if (toks[i] == e.originToken) continue; // the declared pair
+            bytes memory p =
+                _call("BASE_SEPOLIA_RPC", e.vault, abi.encodeWithSignature("pools(address,address)", toks[i], originBase));
+            require(p.length >= 96, "NO-GO: pools() is not readable");
+            (,, bool on) = abi.decode(p, (uint24, int24, bool));
+            if (!on) continue;
+            if (!baseActive) {
+                console2.log("note: a pool of a removed base (not mirrored), token", toks[i]);
+                continue;
+            }
+            require(
+                false,
+                string.concat(
+                    "NO-GO: the vault has a pool the environment does not declare: token ",
+                    _s(toks[i]),
+                    " against base ",
+                    _s(originBase)
+                )
+            );
+        }
+    }
+
+    /// @dev One declared base (in the single-base fields of `e`): its configuration, limits, and the token's pool against it.
+    function _checkVaultBase(Env memory e) internal {
+        string memory R = "BASE_SEPOLIA_RPC";
+        bytes memory b = _call(R, e.vault, abi.encodeWithSignature("bases(address)", e.originBase));
+        require(b.length >= 96, "NO-GO: bases() is not readable");
+        (address bl, uint8 bd, bool ba) = abi.decode(b, (address, uint8, bool));
+        require(ba && bl == e.localBase, "NO-GO: vault base asset is not configured as ORIGIN_BASE -> LOCAL_BASE");
+        require(bd == e.decimals, "NO-GO: vault base decimals differ from TOKEN_DECIMALS");
+        require(
+            _decimalsOf(R, e.localBase, "LOCAL_BASE") == e.decimals,
+            "NO-GO: LOCAL_BASE decimals differ from TOKEN_DECIMALS"
         );
         bytes memory p =
             _call(R, e.vault, abi.encodeWithSignature("pools(address,address)", e.originToken, e.originBase));
@@ -611,7 +948,7 @@ contract Live is MoochDeploy {
         _requireContained(e);
     }
 
-    /// @dev The vault's limits for the ONE base named in the environment must equal `defaultLimits()` in every field, and
+    /// @dev The vault's limits for the base in `e` (called once for every declared base) must equal `defaultLimits()` in every field, and
     ///      its public slippage cap must be the one this script requires (500).
     function _checkLimits(Env memory e, string memory R) internal {
         bytes memory l = _call(R, e.vault, abi.encodeWithSignature("limits(address)", e.originBase));
@@ -686,30 +1023,44 @@ contract Live is MoochDeploy {
     // ------------------------------------------------------------------ full verification and the readiness gate
 
     /// @dev Reverts naming the first mismatch. Returns whether the watcher is already bound to VAULT (false: ready to bind).
-    ///      What is checked, all of it for the ONE base and ONE token named in the environment:
+    ///      What is checked, for EVERY declared base (1 to 4) and the ONE token named in the environment:
     ///      WATCHER (Reactive chain): chain id and code; owner is the deployer; leader, origin PoolManager, origin and
-    ///      destination chain ids; callback gas equals `CALLBACK_GAS` (default `DEFAULT_CALLBACK_GAS`); not paused or
-    ///      retired; follows exactly the base and the token; balance at least `MIN_WATCHER_BALANCE`; bound to nothing or to
-    ///      VAULT.
+    ///      destination chain ids; callback gas equals `CALLBACK_GAS` (default `DEFAULT_CALLBACK_GAS`, and never below
+    ///      `MIN_DEPLOY_CALLBACK_GAS`); not paused or
+    ///      retired; follows exactly the declared bases and the token; balance at least `MIN_WATCHER_BALANCE`; bound to
+    ///      nothing or to VAULT.
     ///      VAULT (destination chain): chain id; code at the proxy, the PoolManager and the vault; callback sender, callback
-    ///      proxy, PoolManager, owner and leader; the base's and the token's local addresses and decimals; the pool's fee and
-    ///      spacing; EVERY field of the base's limits equals `defaultLimits()`; the vault's slippage cap reads 500; the pool
-    ///      is initialized with active liquidity and passes `_containmentRefusal` (spacing 1,000, fee 0.119 to 1 percent,
-    ///      the slippage rules, an exposure cap, an exit able to fill, depth 40 times the holding cap at the spot and down to
-    ///      about 10 percent below it).
-    ///      ORIGIN: chain id; PoolManager code; the origin pool exists with active liquidity; token decimals.
-    ///      PRICE: the two pools' prices are within `PRICE_TOLERANCE_BPS`.
-    ///      NOT CHECKED: any other base, token or pool the vault has configured; the reference and exit bands; whether the
-    ///      vault is enabled or exit-only; the vault's ETH balance and low-ETH threshold; the watcher's reserve thresholds;
-    ///      pending owners; `VERSION`; and the deployed bytecode.
+    ///      proxy, PoolManager, owner and leader; the token's local address and decimals; the vault's own list of bases, read
+    ///      from storage, has no active base that is not declared and no declared base is missing or removed; for EACH base:
+    ///      local address and decimals, the token's pool fee and spacing, EVERY field of its limits equals
+    ///      `defaultLimits()`, the slippage cap reads 500, and the pool is initialized with active liquidity and passes
+    ///      `_containmentRefusal` (spacing 1,000, fee 0.119 to 1 percent, the slippage rules, an exposure cap, an exit able
+    ///      to fill, depth 40 times the holding cap at the spot and down to about 10 percent below it).
+    ///      EVERY POOL: no other pool of an active base is on for any watched token (or, with `VAULT_FROM_BLOCK`, any token
+    ///      in the vault's logs). Pools of other tokens cannot be enumerated from state and cannot trade while unwatched.
+    ///      ORIGIN: chain id; PoolManager code; for each base the origin pool exists with active liquidity; decimals.
+    ///      PRICE: for each base the two pools' prices are within `PRICE_TOLERANCE_BPS`.
+    ///      All bases share TOKEN_DECIMALS and `defaultLimits()`, whose amounts suit an 18-decimal base worth about one WETH:
+    ///      a base that needs other decimals or other limits is refused, since this script cannot judge it.
+    ///      NOT CHECKED: the reference and exit bands; whether the vault is enabled or exit-only; the vault's ETH balance and
+    ///      low-ETH threshold; the watcher's reserve thresholds; pending owners; `VERSION`; and the deployed bytecode.
     function _verifyAll(Env memory e) internal returns (bool bound) {
         require(e.watcher != address(0), "NO-GO: WATCHER is not recorded in the environment");
         require(e.vault != address(0), "NO-GO: VAULT is not recorded in the environment");
+        _requireSlots(e);
         bound = _checkWatcher(e);
         _checkVault(e);
-        _checkOrigin(e);
+        for (uint256 i = 0; i < e.bases.length; i++) {
+            Env memory c = _withBase(e, i);
+            _checkOrigin(c);
+            _checkPrice(c, i + 1);
+        }
+    }
+
+    function _checkPrice(Env memory e, uint256 number) internal {
         (uint256 pO, uint256 pL, int256 tickGap,,) = _prices(e);
         uint256 gap = _gapBps(pO, pL);
+        console2.log("prices of base", number);
         console2.log("price gap (bps)", gap);
         console2.log("tick gap (local minus origin)", tickGap);
         console2.log("origin price (token per base, wad)", pO);
@@ -717,17 +1068,21 @@ contract Live is MoochDeploy {
         require(
             gap <= e.priceBps,
             string.concat(
-                "NO-GO: the two pools' prices differ by ",
+                "NO-GO: base ",
+                vm.toString(number),
+                ": the two pools' prices differ by ",
                 vm.toString(gap),
                 " bps, above PRICE_TOLERANCE_BPS ",
                 vm.toString(e.priceBps),
-                "; run align()"
+                "; run align() with ALIGN_BASE=",
+                vm.toString(number)
             )
         );
     }
 
     /// @notice The readiness gate: the checks listed on `_verifyAll`. Read only (no RPC needed to run it; it reads all three
     ///         chains itself). Prints GO, or reverts with the first NO-GO reason so a wrapper sees a failing exit code.
+    ///         It needs no key: set `DEPLOYER_ADDRESS`.
     function check() external {
         Env memory e = _env();
         bool bound = _verifyAll(e);
@@ -755,9 +1110,8 @@ contract Live is MoochDeploy {
         c.destChainId = e.destChain;
         c.leader = e.leader;
         c.originPoolManager = e.originPm;
-        c.tokens = new address[](2);
-        c.tokens[0] = e.originBase;
-        c.tokens[1] = e.originToken;
+        _requireSlots(e);
+        c.tokens = _tokensToWatch(e.bases, e.originToken);
         c.callbackGas = e.callbackGas;
         c.reserve = vm.envOr("WATCHER_RESERVE", uint256(1 ether));
         c.owner = e.deployer;
@@ -794,11 +1148,24 @@ contract Live is MoochDeploy {
             _addrAt("LASNA_RPC", e.watcher, "vault()", "watcher vault") == address(0),
             "REFUSED: WATCHER is already bound to a vault"
         );
-        (uint160 sqrtP,,) = _pool("BASE_SEPOLIA_RPC", e.localPm, _key(e.localBase, e.localToken, e.localFee, e.localTs));
-        require(
-            sqrtP != 0, "REFUSED: the local pool is not initialized, so the token configuration would fail half way"
-        );
-        _requireContained(e); // before anything is deployed
+        _requireSlots(e);
+        string memory wrong = _watchedRefusal(_watchedTokensOf(e), e.bases, e.originToken);
+        require(bytes(wrong).length == 0, string.concat("REFUSED: ", wrong));
+        // every base's pool, before anything is deployed
+        for (uint256 i = 0; i < e.bases.length; i++) {
+            Env memory b = _withBase(e, i);
+            (uint160 sqrtP,,) =
+                _pool("BASE_SEPOLIA_RPC", b.localPm, _key(b.localBase, b.localToken, b.localFee, b.localTs));
+            require(
+                sqrtP != 0,
+                string.concat(
+                    "REFUSED: base ",
+                    vm.toString(i + 1),
+                    ": the local pool is not initialized, so the token configuration would fail half way"
+                )
+            );
+            _requireContained(b);
+        }
         VaultConfig memory c;
         c.owner = e.deployer;
         c.callbackProxy = e.proxy;
@@ -817,6 +1184,9 @@ contract Live is MoochDeploy {
         c.enable = false; // enable by hand after the binding is verified and the vault is funded
         vm.startBroadcast(vm.envUint("PRIVATE_KEY"));
         MoochVault v = _deployVault(c);
+        for (uint256 i = 1; i < e.bases.length; i++) {
+            _addBase(v, e.bases[i], e.originToken, e.localToken, e.decimals, defaultLimits());
+        }
         vm.stopBroadcast();
         console2.log("RECORD THIS in .env:  VAULT =", address(v));
         emit Deployed("vault", address(v));
@@ -843,7 +1213,11 @@ contract Live is MoochDeploy {
     ///      chain of the pool that moves. Afterwards the gap must be within PRICE_TOLERANCE_BPS. A no-op when the pools already
     ///      agree.
     function align() external {
-        Env memory e = _env();
+        Env memory all = _env();
+        _requireSlots(all);
+        uint256 number = vm.envOr("ALIGN_BASE", uint256(1));
+        require(number >= 1 && number <= all.bases.length, "REFUSED: ALIGN_BASE is not a declared base");
+        Env memory e = _withBase(all, number - 1);
         bool moveOrigin = keccak256(bytes(vm.envOr("ALIGN_CHAIN", string("local")))) == keccak256("origin");
         _requireChain(moveOrigin ? e.originChain : e.destChain, "align step");
         (uint256 pO, uint256 pL,, uint160 sqrtO, uint160 sqrtL) = _prices(e);

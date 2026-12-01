@@ -9,6 +9,7 @@ import {PoolId} from "v4-core/types/PoolId.sol";
 
 import {MoochDeploy, Live} from "../script/MoochDeploy.s.sol";
 import {MoochVault} from "../src/MoochVault.sol";
+import {MoochWatcher} from "../src/MoochWatcher.sol";
 import {GasPathFixture} from "./utils/GasPathFixture.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
 import {IPayable} from "reactive-lib-omni/interfaces/IPayable.sol";
@@ -67,6 +68,23 @@ contract CheckHarness is Live {
 
     function callbackGasFromTheEnvironment() external view returns (uint64) {
         return _env().callbackGas;
+    }
+}
+
+/// @dev The live script asked for a callback gas of the test's choosing, without touching the process environment.
+contract RequestHarness is CheckHarness {
+    uint256 internal asked;
+
+    function ask(uint256 gas_) external {
+        asked = gas_;
+    }
+
+    function _callbackGasRequested() internal view override returns (uint256) {
+        return asked;
+    }
+
+    function refusalFor(uint256 gas_) external pure returns (string memory) {
+        return _callbackGasRefusal(gas_);
     }
 }
 
@@ -393,6 +411,11 @@ contract MoochDeployGuardTest is GasPathFixture {
     ///      overridden before it is read. No other test reads these names.
     function test_guard_theLiveStepsUseThatDefault() public {
         if (bytes(vm.envOr("CALLBACK_GAS", string(""))).length != 0) return;
+        _dummyEnvironment();
+        assertEq(new CheckHarness().callbackGasFromTheEnvironment(), 800_000);
+    }
+
+    function _dummyEnvironment() internal {
         string[8] memory addresses = [
             "LEADER", "ORIGIN_POOL_MANAGER", "ORIGIN_BASE", "ORIGIN_TOKEN", "CALLBACK_PROXY", "POOL_MANAGER",
             "LOCAL_BASE", "LOCAL_TOKEN"
@@ -408,7 +431,53 @@ contract MoochDeployGuardTest is GasPathFixture {
             vm.setEnv(numbers[i], "1");
         }
         vm.setEnv("PRIVATE_KEY", "1");
-        assertEq(new CheckHarness().callbackGasFromTheEnvironment(), 800_000);
+    }
+
+    // ------------------------------------------------------------------ the least callback gas the script accepts
+
+    string constant TOO_LOW = "CALLBACK_GAS is below 800000, the least this script deploys or accepts";
+
+    function test_guard_aRequestBelow800kIsRefused() public {
+        RequestHarness live = new RequestHarness();
+        assertEq(live.MIN_DEPLOY_CALLBACK_GAS(), 800_000);
+        uint256[5] memory low = [uint256(0), 520_000, 650_000, 700_000, 799_999];
+        for (uint256 i = 0; i < low.length; i++) {
+            live.ask(low[i]);
+            vm.expectRevert(bytes(string.concat("REFUSED: ", TOO_LOW)));
+            live.callbackGas();
+        }
+        live.ask(800_000);
+        assertEq(live.callbackGas(), 800_000);
+        live.ask(900_000);
+        assertEq(live.callbackGas(), 900_000);
+        // cut to 64 bits this would read as 800,000
+        assertEq(live.refusalFor((uint256(1) << 64) + 800_000), "CALLBACK_GAS does not fit 64 bits");
+    }
+
+    /// @dev The watcher contract itself still takes 650,000: the refusal is the script's.
+    function test_guard_theContractsOwnMinimumIsLower() public {
+        _etchSystem();
+        address[] memory tokens = new address[](1);
+        tokens[0] = address(0xA11CE);
+        MoochWatcher w = new MoochWatcher(1, 2, address(0x1EAD), address(0x99), tokens, 650_000, address(this));
+        assertEq(w.MIN_CALLBACK_GAS(), 650_000);
+        assertEq(w.CALLBACK_GAS_LIMIT(), 650_000, "the contract takes what the script refuses");
+        assertLt(w.MIN_CALLBACK_GAS(), guard.MIN_DEPLOY_CALLBACK_GAS());
+        assertEq(guard.DEFAULT_CALLBACK_GAS(), guard.MIN_DEPLOY_CALLBACK_GAS());
+    }
+
+    /// @dev Every live entry point refuses before doing anything else.
+    function test_guard_everyLiveEntryPointRefusesBelow800k() public {
+        _dummyEnvironment();
+        RequestHarness live = new RequestHarness();
+        live.ask(799_999);
+        bytes4[5] memory entry =
+            [live.watcher.selector, live.vault.selector, live.bind.selector, live.align.selector, live.check.selector];
+        for (uint256 i = 0; i < entry.length; i++) {
+            (bool ok, bytes memory answer) = address(live).call(abi.encodeWithSelector(entry[i]));
+            assertFalse(ok);
+            assertEq(answer, abi.encodeWithSignature("Error(string)", string.concat("REFUSED: ", TOO_LOW)));
+        }
     }
 
     function _tolerance(uint16 bps) internal view returns (MoochVault.Limits memory l) {

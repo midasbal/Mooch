@@ -25,7 +25,7 @@ A configured set of base assets (the live deployment populates one mock base, SU
 
 **v1 trades only pools with a tick spacing of at least 1,000 and a fee of at least 0.119 percent, with exit and buy slippage of at most 5 percent.** The vault enforces this on-chain, and allows **at most four base assets over its life** (removed ones count). No pool of a standard tier (tick spacing 1, 10, 60 or 200) can be traded. This describes the code in this repository, which is not yet deployed: the live evidence below is from an earlier deployment that used spacing-60 pools. Why, and what would lift the restriction, is under Operating caveats.
 
-Every token must be gas-probed before it is allowlisted. A mirrored swap runs inside a callback whose gas is fixed by the watcher's request, and the callback proxy withholds part of it before the vault runs (130,000 gas on Base Sepolia at the time of writing, read from the proxy), so the deploy script's default request of 800,000 delivers about 670,000, and the watcher's minimum request of 650,000 about 520,000. The vault keeps 200,000 of that for its own bookkeeping. Allowlist a token only if its worst-case buy and exit, measured against the real pool on a fork or the real chain, fit well inside what is delivered. **Measure the exit with one third-party liquidity boundary on its price path** (about 50,000 gas more; see Operating caveats). Measured on Base Sepolia, ordinary ERC20 tokens need about 140,000 to 265,000 gas for a whole first buy; tokens with transfer hooks, compliance checks or vote checkpoints can need far more (one real testnet token needs about 880,000 for a single buy), and a token whose transfer alone approaches the callback ceiling is unsupported in v1. If a token slips through, or its gas drifts upward later, the on-chain backstop is the capacity skip: a swap that uses up its gas allowance is reported as `CapacityExceeded`, nothing is bought, and it does not count toward the failure-streak breaker, so one heavy token cannot halt buys of the others. It is a report, not a fix: that token simply stops being mirrored until it is removed or the callback gas budget is raised.
+Every token must be gas-probed before it is allowlisted. A mirrored swap runs inside a callback whose gas is fixed by the watcher's request, and **the vault receives much less than the request.** The request is the gas limit of the whole delivery transaction: the transaction's base cost (about 25,300), the callback proxy's own work before the call (about 32,000) and the proxy's reserve (130,000 on Base Sepolia at the time of writing, read from the proxy) all come out of it. Measured on 2026-12-01 by replaying live deliveries: the deploy script's default request of 800,000 delivers **about 612,700**, and the watcher's minimum request of 650,000 **about 465,000** (measured by the gas probe through the real proxy). Earlier versions of this file said 670,000 and 520,000, which left out the first two costs. **The watcher contract's minimum of 650,000 is too permissive:** at about 465,000 delivered, two measured two-attempt exits (472,000, and 519,500 with mock tokens and a protocol fee) do not fit, and with the demo tokens the smallest headroom is about 40,000. **The deploy script therefore enforces a request of at least 800,000:** every live step, `check()` included, refuses less. The contract itself still accepts 650,000 to 900,000, so a watcher deployed any other way is not protected. The vault keeps 200,000 of what it receives for its own bookkeeping. Allowlist a token only if its worst-case buy and exit, measured against the real pool on a fork or the real chain, fit well inside what is delivered. **Measure the exit with one third-party liquidity boundary on its price path** (about 50,000 gas more; see Operating caveats). Measured on Base Sepolia, ordinary ERC20 tokens need about 140,000 to 265,000 gas for a whole first buy; tokens with transfer hooks, compliance checks or vote checkpoints can need far more (one real testnet token needs about 880,000 for a single buy), and a token whose transfer alone approaches the callback ceiling is unsupported in v1. If a token slips through, or its gas drifts upward later, the on-chain backstop is the capacity skip: a swap that uses up its gas allowance is reported as `CapacityExceeded`, nothing is bought, and it does not count toward the failure-streak breaker, so one heavy token cannot halt buys of the others. It is a report, not a fix: that token simply stops being mirrored until it is removed or the callback gas budget is raised.
 
 Two scope limits follow from how detection works. First, the vault mirrors only Uniswap v4 swaps: detection is corroborated against the v4 PoolManager's own Swap log, so a leader's swaps on Uniswap v2 or v3, or routed through an aggregator, are not seen, and a leader who trades mostly there will be followed very little. Second, the leader's swap legs must transfer directly to and from the PoolManager. The common path, the Universal Router with Permit2 into a v4 pool, does exactly that (the leader's tokens go straight to the PoolManager and the output comes straight back), and subscribing to just those transfers also stops anyone from running up the watcher's costs by sending the leader dust. Swaps that route the leader's tokens through a custody contract or a permissioned-token adapter first are not seen. On a sample of real Unichain transactions about 99% of Universal Router swaps had the direct shape; check a prospective leader's own history before relying on it.
 
@@ -39,12 +39,112 @@ These are known, bounded limits that are documented rather than removed in code.
 
 - **Pools are restricted: tick spacing at least 1,000 and fee at least 0.119 percent, with exit and buy slippage at most 5 percent.** Why: a swap pays gas for every initialized tick it crosses. On an ordinary pool, a few dust positions from anyone, or ordinary liquidity ranges, along an exit's path could make a large exit run out of the callback's gas and sell nothing. Under these rules an exit's price limit lies less than one tick spacing away, so **one exit attempt crosses at most one initialized tick,** whatever the liquidity or the price. `configureToken` and the limits setter enforce the rules, and nothing can switch them off after deployment. They do **not** promise that every exit fits the callback (a costly token may not), and they say nothing about buys. **Roadmap, not built:** bounding the number of initialized ticks one sale may cross, inside the swap, would lift this restriction.
 - **An exit is not guaranteed to complete, and your pool's depth decides how much sells at once.** For your whole holding to sell in one sale, keep your own liquidity giving a base-side virtual reserve of at least 40 times your exposure cap, down to 10 percent below the price, in a pool with a fee of at most 1 percent (from about 2.7 percent, 40 times is not enough; computed). The deploy script checks the depth and the fee ceiling at deploy and `check()` time; **the vault checks neither.** The depth holds until the token has risen from its buy price to about 3.9 times at a 0.3 percent fee, or 2.9 times at 1 percent (computed; tested up to double), after which an exit can fill in part. What is not sold is asked for again only when the leader next sells that token into the same base, except after `CapacityExceeded`, after which nothing is carried; otherwise it stays until you `withdraw`.
-- **Someone adding liquidity can make a carried amount be dropped.** What an exit could not sell is normally carried to the next sale. After `CapacityExceeded` (out of gas) nothing is carried, earlier amounts included: you keep that amount until the leader's full exit asks for everything, or you `withdraw`. A third party can cause this in two ways, and gets its liquidity back. (1) By forcing a second swap attempt that does not fit the gas. This needs a holding too large for one sale, which the 40 times depth rule above prevents while it holds. (2) By putting one liquidity boundary on the exit's path, which costs about 50,000 gas more. This matters only for a token so costly that the exit has less than that to spare, **and it works even under the depth rule.** So measure each token's exit with such a position in place before allowing it. With the demo test tokens, the heaviest contained exit measured on a fork needs about 403,000, with that boundary. Always carrying instead was rejected: in a test, a position left in place then blocked every later exit.
+- **Someone adding liquidity can make a carried amount be dropped.** What an exit could not sell is normally carried to the next sale. After `CapacityExceeded` (out of gas) nothing is carried, earlier amounts included: you keep that amount until the leader's full exit asks for everything, or you `withdraw`. A third party can cause this in two ways, and gets its liquidity back. (1) By forcing a second swap attempt that does not fit the gas. This needs a holding too large for one sale, which the 40 times depth rule above prevents while it holds. (2) By putting one liquidity boundary on the exit's path, which costs about 50,000 gas more. This matters only for a token so costly that the exit has less than that to spare, **and it works even under the depth rule.** So measure each token's exit with such a position in place before allowing it. With the demo test tokens on the live pool, the heaviest contained exit the gas probe measures needs about 405,800, with that boundary, of the 612,700 delivered. Always carrying instead was rejected: in a test, a position left in place then blocked every later exit.
 - **Keep `maxDrawdown` non-zero.** A leader that also provides liquidity to the local pool can cycle the vault through buys and sells and collect the vault's pool fees. The drawdown stop, which counts realized loss since the last resume, is the only bound on that loss; setting it to 0 disables the bound.
 - **Disabling the vault, or removing a token, pool or base, also stops exits of that position.** Those switches stop mirroring in both directions. A position held when one is used is not sold by the vault; recover it with `withdraw`. While the vault is disabled the tracked leader position keeps advancing, so the first sale after re-enabling can be sized larger than the vault's inventory justifies.
 - **A dust sale can force a full exit once the tracked position is zero.** With no tracked position there is no fraction to compute, so the vault sells its whole remaining inventory of that token. The same happens when the leader holds more than the vault has been told about. The exit is at the market price, within the exit tolerance, and bounded by the vault's own inventory.
 - **Do not allowlist fee-on-transfer or rebasing tokens.** The vault assumes standard ERC20 behavior. A fee-on-transfer token can be bought but cannot be sold, and a token that rebases down leaves the vault's ledger above its balance; either position gets stuck and can only be recovered with `withdraw`.
 - **The buy local-spot floor does not defend against a pool pumped before the callback.** Every buy must clear both the leader-ratio floor and a wide floor taken from the pool's own pre-trade price. The second one bounds how far a swap executes from the price it saw, but when the pool was moved before the callback the reference moves with it. A leader who reports an absurd fill ratio into a pre-pumped pool can therefore still get a bad buy. This needs a malicious leader and is bounded by the per-trade cap, the exposure ceiling and the drawdown stop.
+
+### Stale gas comments in `src/`, left on purpose
+
+Comments in `src/MoochWatcher.sol` and `src/MoochVault.sol` still give the old figures (670,000 and 520,000 delivered, and the watcher's 650,000 minimum as if it were enough). **They are deliberately not edited.** `src/` is kept byte-identical to the source the deployed contracts were built from, so that the source to be verified on the explorers (not done yet) is exactly that source. NatSpec is part of the compiler's metadata, so editing a comment changes the metadata. It would **not** change the bytecode: this build sets `bytecode_hash = "none"`, so no metadata hash is in the deployed code. That also means the chain cannot show that the comments are unchanged; only leaving the files alone keeps them so. The figures in this file and in the deploy script are the correct ones.
+
+A clean build of `src/` reproduces both deployed contracts' creation bytecode and runtime code byte for byte, immutables filled in (checked on 2026-12-01). Build settings: solc 0.8.30, optimizer with 200 runs, via IR, EVM version cancun, `bytecode_hash = "none"`.
+
+## Choosing a leader
+
+**Run the coverage report on a wallet before you follow it** (`tools/leader_coverage.py`, see Tools). Mooch sees only part of what a wallet does, and in an earlier 7-day sample of 23 leader-like Unichain wallets the median wallet had no swap it could mirror.
+
+### The leader must trade, not provide liquidity, in your configured pairs
+
+The watcher reads only the leader's own two transfers with the PoolManager: one token out and a different token in, in one transaction. It does not read the pool's swap log. So a liquidity operation that nets to exactly two such transfers looks the same as a swap, and your vault may follow it as one. A leader who also provides liquidity to your local pool can in addition move that pool around your buys and sells and collect your fees. **Do not follow a wallet that adds or removes liquidity in a pool of any configured pair.** The vault's reference band and drawdown stop limit the damage; they do not remove it.
+
+**The coverage tool answers NO-GO for such an operation in a Uniswap v4 pool on the leader's chain whenever it can tie it to the leader:** the leader sent the transaction; or the PoolManager was paid by or paid the leader in it; or it changed a PositionManager position that the leader owns, or minted, moved or burned in the window. It finds the last even when nothing of the leader's moves, by reading every liquidity change in the pair's pools. **What it cannot do:**
+
+- tie to the leader a change made through another router or a contract, sent by someone else, that pays the leader only indirectly or not at all. If the leader's tokens move in that transaction the data counts as partial (never GO); if nothing of the leader's moves, it is not seen;
+- search a hooked or unusual-fee pool of the pair that no transaction of the leader's in the window shows;
+- see positions held through someone else's contract (such as a liquidity manager), or one that was not touched in the window;
+- check **your destination chain.** It reads only the leader's chain, so whether the leader provides liquidity to your local pool is **not** checked.
+
+It can also say NO-GO wrongly, for instance when a hook changes liquidity inside the leader's own swap, or when one bundled transaction holds both the leader's swap and someone else's liquidity change.
+
+### What can be mirrored (the coverage limits)
+
+A leader transaction is **mirrorable** only if, counting just the tokens the watcher follows (your bases and tokens):
+
+- the leader's wallet sends **exactly one** transfer of one token **directly to** the Uniswap v4 PoolManager and receives **exactly one** transfer of a different token **directly from** it;
+- exactly one of the two is a configured base, the other a configured token.
+
+Multi-hop v4 routes count, because the PoolManager nets the middle tokens to zero. These are **not** mirrored: a swap with a native-ETH leg (there is no ERC20 transfer for it); a swap on Uniswap v2 or v3, or any other venue; a route where the leader's tokens go through a router, custody contract or adapter before the PoolManager; more than one followed transfer on a side (the result then depends on delivery order); a token-for-token or base-for-base exchange. A swap in a hooked pool on the leader's chain is mirrored, but your hookless local pool may price it differently.
+
+**What this means for exits matters most.** If the leader sells a token you hold by a route Mooch cannot see, or just moves it to another wallet, your vault keeps it, and its record of the leader's position stays too high until you `withdraw` or reset it.
+
+The detection rule says nothing about price. The vault can still skip a mirrorable trade: its reference and exit bands, slippage floors, caps and gas limit all apply.
+
+### The verdict
+
+The tool applies these thresholds. **It never says GO on partial data:** a window shorter than 7 days, a failed or skipped request, a transaction limit that cut the list short, or a pool it could not identify.
+
+**NO-GO,** from any amount of data, because more data cannot undo it:
+
+- the wallet is a contract (it must be a plain account, or one delegated under EIP-7702);
+- it added or removed liquidity in a pool of a configured pair (as far as the tool can see: see above).
+
+**NO-GO,** only from complete data covering at least 7 days:
+
+- fewer than **8** mirrorable swaps per 7 days;
+- less than **25%** of its swaps are mirrorable;
+- it looks like a bot: at least 8 swaps with a median gap under **120** seconds.
+
+**CAUTION,** if nothing above applies but any of these does:
+
+- the data is partial, or covers less than 7 days;
+- no configured pairs were given, so the tool had to assume that you allowlist every token;
+- less than **80%** of its swaps are mirrorable;
+- it sold or moved away a followed token by a route Mooch cannot see (a **missed exit**);
+- any mirrorable swap went through a hooked pool;
+- its median trade is more than **1%** of the base side of the origin pool's active liquidity (large trades move that pool, and your buys are priced against your own);
+- from data short of 7 days: it has fewer than 8 mirrorable swaps, or the bot pattern.
+
+**GO** otherwise. GO means only that the coverage rule is met in that window. It is not a statement that the leader trades well, and a window's coverage does not predict the next one.
+
+### New tokens need the gas probe
+
+A mirrored swap runs inside a callback with a fixed gas allowance, and a token with a costly transfer may not fit. **Before you allowlist a new token, run `tools/gas_probe.py --candidate <token>`** and allowlist it only if every case fits (see Tools and Operating caveats). The probe measures the token as it is at one block; an upgradeable token can get costlier later.
+
+## Tools
+
+All three are read only, use only Python's standard library, and read no key.
+
+### Gas probe
+
+```
+python3 tools/gas_probe.py                          # the deployed test tokens
+python3 tools/gas_probe.py --candidate 0xTOKEN      # also a new token (--candidate-fee, --candidate-spacing)
+```
+
+It pins a Base Sepolia block (`--block`, default 20 behind the head), reads the proxy's reserve from the live chain, and sends each case **through the real proxy** with a transaction gas limit equal to the watcher's request (`--request`, default 800,000), so the vault receives what it would receive live. This method reproduces the gas a live delivery gave the vault exactly. The vault is a new one built from this repository; the PoolManager, the proxy and the test tokens' pool are the deployed ones. Cases: the first buy, a later buy, a proportional exit, a full exit, a full exit with one tiny third-party position on its path, and the same with four bases all holding the token and every exit feature on. For each it prints what the vault receives, the least it needs, and the headroom.
+
+For a candidate it uses the token's pool against the test base at the given fee and spacing if one exists, otherwise it creates one on the fork, and adds liquidity there if the pool is too shallow. It sets balances directly on the fork, so a token whose balances cannot be set that way cannot be probed, which is not a pass. **Exit code: 0 every case fits; 1 a case does not fit; 2 the probe could not complete.** It needs Foundry, and Forge loads any `.env` in the project folder. It does not check fee-on-transfer or rebasing behaviour, or the price impact of a buy.
+
+### Leader coverage
+
+```
+python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --base 0x.. --token 0x.. --days 7
+python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --days 7          # survey: never GO
+python3 tools/leader_coverage.py --load saved.json                                      # offline, from --save
+```
+
+`--network` is `unichain` or `unichain-sepolia`; the window is `--hours`, `--days` or `--from-block`/`--to-block`. It reads every transaction in the window in which the wallet sent or received an ERC20 token, and prints the counts by category, the missed exits, liquidity operations, hooked pools, cadence, trade size against the origin pool, configured pairs never traded, and the verdict by the rule above. With configured pairs it also reads every liquidity change in their pools in the window, and attributes each (`--max-liquidity-events`, default 5,000; beyond it the data is partial). It judges the **shape** of each swap, not whether Mooch would have delivered or filled it. The public RPCs allow 1,000 blocks per log query, so 7 days is about 1,800 queries, plus one or two for each liquidity change found. **Exit code: 0 GO, 1 CAUTION, 2 NO-GO, 3 could not run.**
+
+Tests for both: `python3 -m unittest discover tools/tests` (offline).
+
+### More than one base
+
+The deploy script takes up to four bases (`ORIGIN_BASE_2`/`LOCAL_BASE_2` to `_4`, see `.env.example`), each with its own pool against the one token on both chains. `watcher()` follows all of them, `vault()` configures all of them with the default limits, and `align()` moves one pool at a time (`ALIGN_BASE`). All bases must share `TOKEN_DECIMALS` and the default limits, whose amounts suit an 18-decimal base worth about one WETH; the script refuses a vault whose base needs anything else.
+
+`check()` verifies **every** declared base and its pools, reads the vault's own list of bases from its storage and refuses an active base that is not declared, and refuses any other active pool for a watched token. A pool of a token that is neither watched nor declared cannot be listed from contract state; it cannot trade, because the watcher does not report that token. To have `check()` look for those too, set `VAULT_FROM_BLOCK` to the vault's deployment block: it then reads the vault's whole log history, which on the public Base Sepolia RPC takes one query per 200 blocks (about 43 seconds of chain time). `check()` needs no key: set `DEPLOYER_ADDRESS`.
 
 ## Layout
 
@@ -55,6 +155,8 @@ src/interfaces/               IMoochVault (shared callback ABI), IERC20Min
 src/libs/V4Swapper.sol        exact-input swap through the v4 PoolManager (unlock, settle, take)
 src/libs/SafeTransfer.sol     ERC20 transfer tolerant of tokens that return nothing
 test/                         unit and integration tests against a real v4 PoolManager
+test/probe/                   the gas probe's fork measurements (skipped unless run by tools/gas_probe.py)
+tools/                        gas_probe.py, leader_coverage.py, vault_tokens.py (used by check()), and their tests
 test/utils/                   mock tokens, mock Reactive system contract, test router, fixtures
 script/                       MoochDeploy.s.sol: deploy, bind, align and readiness check (`Live` entry points)
 lib/                          vendored dependencies, see below

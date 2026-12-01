@@ -48,8 +48,9 @@ contract GasForwarder {
 }
 
 /// @dev Exit gas on a Base Sepolia fork with the DEPLOYED test tokens (SBB as base, SBA as the token), the deployed
-///      PoolManager and callback proxy address, and a pool at tick spacing 1,000 created on the fork. Nothing is sent to a
-///      live network: the pool, the vault and the liquidity exist only in the fork. The tokens' open mint funds the parties.
+///      PoolManager and callback proxy address, and a pool at tick spacing 1,000 created on the fork. The fork is PINNED to
+///      the block before the live pool with this key was created, so it needs an RPC that still serves that block. Nothing
+///      is sent to a live network: the pool, the vault and the liquidity exist only in the fork. The tokens' open mint funds the parties.
 ///      Skipped unless `BASE_SEPOLIA_RPC` is set.
 ///      ISOLATION MUST STAY ON (it is pinned below): it makes each delivery its own transaction. Without it the buys that
 ///      build the holding share the exit's transaction, overwriting their storage slots is priced far cheaper, and every
@@ -67,6 +68,10 @@ contract MoochContainmentGasFork is V4Fixture {
 
     int24 constant S = 1000;
     uint24 constant FEE = 3000;
+    /// @dev The redeploy of 2026-12-01 created the live SBB/SBA pool at this fee and spacing in Base Sepolia block
+    ///      65,995,055. These measurements need to create their own pool there, so they fork the block before it. If the RPC
+    ///      no longer serves it, `setUp` fails: it does not skip.
+    uint256 constant BEFORE_THE_LIVE_POOL = 65_995_054;
     /// @dev At price 1 the base-side virtual reserve is the liquidity: exactly 40 times the 0.05 exposure cap.
     uint256 constant OWN = 40 * 0.05 ether;
 
@@ -92,7 +97,7 @@ contract MoochContainmentGasFork is V4Fixture {
     function setUp() public {
         string memory rpc = vm.envOr("BASE_SEPOLIA_RPC", string(""));
         if (bytes(rpc).length == 0) vm.skip(true);
-        vm.createSelectFork(rpc);
+        vm.createSelectFork(rpc, BEFORE_THE_LIVE_POOL);
         assertTrue(BASE_TOKEN.code.length > 0 && TOKEN.code.length > 0 && address(PM).code.length > 0);
         assertTrue(BASE_TOKEN < TOKEN, "the deployed tokens' ordering: the base is currency0");
         rules = new ContainmentRules();
@@ -102,7 +107,7 @@ contract MoochContainmentGasFork is V4Fixture {
         _fund(MockERC20(TOKEN), mm, address(router), 1e30);
         k = _key(BASE_TOKEN, TOKEN, FEE, S);
         (uint160 sqrtP,,,) = PM.getSlot0(k.toId());
-        assertEq(sqrtP, 0, "no pool at this fee and spacing exists yet on the live chain");
+        assertEq(sqrtP, 0, "no pool at this fee and spacing exists at the pinned block");
         PM.initialize(k, SQRT_1_1);
     }
 
