@@ -3,6 +3,8 @@ pragma solidity ^0.8.29;
 
 import {Vm, stdError} from "forge-std/Test.sol";
 import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {PoolKey} from "v4-core/types/PoolKey.sol";
+import {IProtocolFees} from "v4-core/interfaces/IProtocolFees.sol";
 import {FullMath} from "v4-core/libraries/FullMath.sol";
 
 import {MoochVault} from "../src/MoochVault.sol";
@@ -248,7 +250,7 @@ contract MoochReviewRegressionTest is GasPathFixture {
         assertGt(_inv(), without_ + (_oneSaleCapacity() * 35) / 100);
     }
 
-    // ------------------------------------------------------------------ F3: at most eight bases
+    // ------------------------------------------------------------------ F3: at most four bases
 
     function _addBase(uint256 i) internal returns (address remote) {
         remote = address(uint160(0xBA5E000 + i));
@@ -257,21 +259,20 @@ contract MoochReviewRegressionTest is GasPathFixture {
         vault.configureBase(remote, local, 18, _limits(1e18));
     }
 
-    function test_regression_F3_fixed_aNinthBaseIsRefused_removedOnesCount() public {
+    function test_regression_F3_fixed_aFifthBaseIsRefused_removedOnesCount() public {
         _setup(L, true);
         address second = _addBase(2); // the constructor made the first
-        for (uint256 i = 3; i <= 8; i++) {
-            _addBase(i);
-        }
-        address ninth = address(_token("N", 18));
+        _addBase(3);
+        _addBase(4);
+        address fifth = address(_token("N", 18));
         vm.prank(owner);
         vm.expectRevert(MoochVault.TooManyBases.selector);
-        vault.configureBase(makeAddr("ninth"), ninth, 18, _limits(1e18));
+        vault.configureBase(makeAddr("fifth"), fifth, 18, _limits(1e18));
         vm.prank(owner);
         vault.removeBase(second);
         vm.prank(owner);
         vm.expectRevert(MoochVault.TooManyBases.selector);
-        vault.configureBase(makeAddr("ninth"), ninth, 18, _limits(1e18));
+        vault.configureBase(makeAddr("fifth"), fifth, 18, _limits(1e18));
         // an existing base can still be reconfigured and brought back
         (address local,,) = vault.bases(second);
         vm.prank(owner);
@@ -280,44 +281,117 @@ contract MoochReviewRegressionTest is GasPathFixture {
         assertTrue(active);
     }
 
-    /// @dev With the most bases allowed, an uneven pool and boundaries on the path, no delivery reverts as a whole.
-    function _eightBases(bool t0) internal {
-        _unevenPool(t0);
+    /// @dev Add base `i`, with its own pool against the token, and BUY the token against it: the vault then holds it there,
+    ///      so an exit has a residual to report for this base too. A base that holds nothing costs almost nothing.
+    function _holdingBase(uint256 i) internal {
+        MockERC20 b = _token("B", 18);
+        address remote = address(uint160(0xBA5E000 + i));
+        _fund(b, mm, address(router), 1e33);
+        PoolKey memory key = _key(address(b), address(tok), 3000, 1000);
+        pm.initialize(key, SQRT_1_1);
+        vm.prank(mm);
+        router.modify(key, -30_000, 30_000, int256(L));
+        vm.startPrank(owner);
+        vault.configureBase(remote, address(b), 18, _limits(L / 200));
+        vault.configureToken(rTok, address(tok), 18, remote, 3000, 1000);
+        vm.stopPrank();
+        b.mint(address(vault), 1e30);
+        assertTrue(_send(remote, rTok, 1e16, 0.99e16).traded);
+        assertGt(vault.inventory(address(b), address(tok)), 0, "holds the token against this base");
+    }
+
+    /// @dev The worst case for the work an exit does after its swap, on the REAL vault: the most bases, every one holding the
+    ///      token (one residual report each), the leader floor on, the low-ETH signal firing, the largest v4 protocol fee,
+    ///      and the first sale (every ledger slot fresh). With `twoAttempts`, a holding too large for one sale sits on
+    ///      uneven liquidity, so the exit falls back to its second attempt, which keeps back the SMALLER reserve; without
+    ///      it, the holding follows the 40 times depth rule.
+    function _worstFourBases(bool t0, bool twoAttempts) internal returns (uint256 amount, uint256 gets) {
+        realVault = true;
+        _setupSpacing(L, t0, 3000, 1000);
+        vm.startPrank(mm);
+        router.modify(k, -30_000, 30_000, int256(L));
+        router.modify(k, -6000, 6000, -int256(L));
+        vm.stopPrank();
         _fundGriefer();
-        (uint256 amount, uint256 gets) = _worstSetting(); // makes the second base
-        for (uint256 i = 3; i <= 8; i++) {
-            _addBase(i);
+        _hold(twoAttempts ? 2_000 : 250);
+        for (uint256 i = 2; i <= 4; i++) {
+            _holdingBase(i);
         }
-        uint256 ranges;
-        for (uint256 d = 0; d <= 12; d += 3) {
-            for (; ranges < d; ranges++) {
-                int24 a = 60 + int24(int256(ranges)) * 60;
-                if (t0) _third(-a - 60, -a, 1000);
-                else _third(a, a + 60, 1000);
-            }
-            uint256 snap = vm.snapshotState();
-            for (uint256 g = 330_000; g <= 520_000; g += 5_000) {
-                uint256 fmp;
-                assembly {
-                    fmp := mload(0x40)
-                }
-                (bool ok,,) = _deliver(rTok, rWeth, amount, gets, g);
-                assembly {
-                    mstore(0x40, fmp)
-                }
-                assertTrue(ok, "the whole callback reverted");
-                vm.revertToState(snap);
-                snap = vm.snapshotState();
-            }
+        if (twoAttempts) {
+            if (t0) _third(-1000, 0, int256(3 * L));
+            else _third(0, 1000, int256(3 * L));
         }
+        MoochVault.Limits memory l = _limits(L / 200);
+        l.exitLeaderFloorBps = 1_000;
+        vm.prank(owner);
+        vault.setLimits(rWeth, l);
+        vm.deal(address(vault), 2);
+        vm.prank(owner);
+        vault.setEthLowThreshold(2);
+        vm.prank(proxy);
+        vault.pay(1);
+        IProtocolFees(address(pm)).setProtocolFeeController(address(this));
+        IProtocolFees(address(pm)).setProtocolFee(k, uint24(1000 | (1000 << 12)));
+        tool.moveTo(k, TickMath.getSqrtPriceAtTick(t0 ? int24(90) : int24(-90)));
+        amount = _pos();
+        gets = (_spot(address(tok), amount) * 995) / 1000;
     }
 
-    function test_regression_F3_fixed_eightBasesNeverRevertAsAWhole_token0() public {
-        _eightBases(true);
+    /// @dev What the sweeps below deliver really is the worst case: two attempts, and a report for all four bases.
+    function _isTheWorstCase(bool t0) internal {
+        (uint256 amount, uint256 gets) = _worstFourBases(t0, true);
+        vm.expectCall(address(vault), abi.encodeWithSelector(vault.executeSwap.selector), uint64(2));
+        (bool ok,, Out memory o) = _deliver(rTok, rWeth, amount, gets, 600_000);
+        assertTrue(ok && o.traded);
+        assertEq(o.residualEvents, 4, "every base still holds the token and is reported");
     }
 
-    function test_regression_F3_fixed_eightBasesNeverRevertAsAWhole_token1() public {
-        _eightBases(false);
+    function test_regression_F3_theFourBaseWorstCaseTakesTwoAttemptsAndReportsEveryBase_token0() public {
+        _isTheWorstCase(true);
+    }
+
+    function test_regression_F3_theFourBaseWorstCaseTakesTwoAttemptsAndReportsEveryBase_token1() public {
+        _isTheWorstCase(false);
+    }
+
+    /// @dev No delivery, from one far too small to trade to one with plenty, reverts as a whole: each trades or reports a
+    ///      skip. The band that reverted with 8 bases lay just under the smallest delivery that trades.
+    function _noDeliveryRevertsAsAWhole(bool t0, bool twoAttempts, uint256 from, uint256 to) internal {
+        (uint256 amount, uint256 gets) = _worstFourBases(t0, twoAttempts);
+        uint256 snap = vm.snapshotState();
+        uint256 least;
+        for (uint256 g = from; g <= to; g += 250) {
+            uint256 fmp;
+            assembly {
+                fmp := mload(0x40)
+            }
+            (bool ok,, Out memory o) = _deliver(rTok, rWeth, amount, gets, g);
+            assertTrue(ok, "the whole callback reverted");
+            if (o.traded && least == 0) least = g;
+            assembly {
+                mstore(0x40, fmp)
+            }
+            vm.revertToState(snap);
+            snap = vm.snapshotState();
+        }
+        assertGt(least, from, "the sweep crossed the smallest delivery that trades");
+        assertLe(least, 520_000, "and that fits what the vault receives at the watcher's minimum request");
+    }
+
+    function test_regression_F3_fixed_fourBasesAllHolding_noWholeRevert_twoAttempts_token0() public {
+        _noDeliveryRevertsAsAWhole(true, true, 360_000, 600_000);
+    }
+
+    function test_regression_F3_fixed_fourBasesAllHolding_noWholeRevert_twoAttempts_token1() public {
+        _noDeliveryRevertsAsAWhole(false, true, 360_000, 600_000);
+    }
+
+    function test_regression_F3_fixed_fourBasesAllHolding_noWholeRevert_oneAttempt_token0() public {
+        _noDeliveryRevertsAsAWhole(true, false, 280_000, 520_000);
+    }
+
+    function test_regression_F3_fixed_fourBasesAllHolding_noWholeRevert_oneAttempt_token1() public {
+        _noDeliveryRevertsAsAWhole(false, false, 280_000, 520_000);
     }
 
     // ------------------------------------------------------------------ F4: the thin-pool threshold

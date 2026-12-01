@@ -49,7 +49,7 @@ contract MoochForkTest is Test, MoochDeploy {
     address constant BASE_WETH = 0x4200000000000000000000000000000000000006;
     // Hookless WETH pools that exist on Base Sepolia with active liquidity (found by scanning Initialize logs). Their tick
     // spacings are below the vault's minimum: they give each test's own pool its price.
-    // TEST_V1: a plain ERC20, 1.2% fee pool with about 4e21 of liquidity.
+    // TEST_V1: a plain ERC20; its live pool charges 1.2% and has about 4e21 of liquidity.
     address constant TEST_V1 = 0xBB7FE630aCF5f482A76b145A6969465376373d78;
     // MEME: a compliance and vote-checkpoint token whose transfer alone costs about 600k gas. Used to show the gas effect.
     address constant MEME = 0xa6EDf18899449715A93503c5F4D251Ce0D837869;
@@ -62,8 +62,9 @@ contract MoochForkTest is Test, MoochDeploy {
     uint256 baseFork;
     uint256 lasnaFork;
     address tok = TEST_V1; // the token traded in the current test
-    uint24 poolFee = 12_000;
-    int24 liveTs = 200; // the live pool's tick spacing
+    uint24 poolFee = 10_000; // 1 percent: the most the deploy script accepts
+    uint24 liveFee = 12_000; // the live pool's fee and tick spacing: only its price is used
+    int24 liveTs = 200;
     int24 constant POOL_TS = 1_000; // the pool each test creates and trades
     address liquidityProvider = makeAddr("liquidityProvider");
     address leader = makeAddr("leader");
@@ -77,14 +78,18 @@ contract MoochForkTest is Test, MoochDeploy {
         lasnaFork = vm.createFork(l);
     }
 
-    function _keyAt(int24 tickSpacing) internal view returns (PoolKey memory) {
+    function _keyOf(uint24 fee, int24 tickSpacing) internal view returns (PoolKey memory) {
         (address a, address c) = BASE_WETH < tok ? (BASE_WETH, tok) : (tok, BASE_WETH);
-        return PoolKey(Currency.wrap(a), Currency.wrap(c), poolFee, tickSpacing, IHooks(address(0)));
+        return PoolKey(Currency.wrap(a), Currency.wrap(c), fee, tickSpacing, IHooks(address(0)));
+    }
+
+    function _liveKey() internal view returns (PoolKey memory) {
+        return _keyOf(liveFee, liveTs);
     }
 
     /// @dev The pool under test.
     function _key() internal view returns (PoolKey memory) {
-        return _keyAt(POOL_TS);
+        return _keyOf(poolFee, POOL_TS);
     }
 
     /// @dev On the Base fork: create the spacing-1,000 pool at the live pool's price and seed it with a base-side virtual
@@ -94,7 +99,7 @@ contract MoochForkTest is Test, MoochDeploy {
     function _createPool() internal {
         assertEq(block.chainid, BASE_ID);
         IPoolManager pm = IPoolManager(BASE_PM);
-        (uint160 sqrtP, int24 tick,,) = pm.getSlot0(_keyAt(liveTs).toId());
+        (uint160 sqrtP, int24 tick,,) = pm.getSlot0(_liveKey().toId());
         assertTrue(sqrtP != 0, "the live pool this one takes its price from");
         PoolKey memory k = _key();
         (uint160 already,,,) = pm.getSlot0(k.toId());
@@ -110,7 +115,7 @@ contract MoochForkTest is Test, MoochDeploy {
         vm.stopPrank();
         if (tok == MEME) {
             TestRouter.Hop[] memory h = new TestRouter.Hop[](1);
-            h[0] = TestRouter.Hop(_keyAt(liveTs), true, 20 ether); // WETH is currency0
+            h[0] = TestRouter.Hop(_liveKey(), true, 20 ether); // WETH is currency0
             vm.prank(liquidityProvider);
             lpRouter.swapPath(h);
         } else {
@@ -176,7 +181,7 @@ contract MoochForkTest is Test, MoochDeploy {
         c.tokens = new address[](2);
         c.tokens[0] = baseT;
         c.tokens[1] = tokenT;
-        c.callbackGas = 650_000;
+        c.callbackGas = DEFAULT_CALLBACK_GAS;
         c.reserve = 1 ether;
         c.owner = address(this);
     }
@@ -391,7 +396,7 @@ contract MoochForkTest is Test, MoochDeploy {
         gasUsed = g - gasleft();
     }
 
-    /// @dev A partial exit on the REAL PoolManager, with exactly the gas the vault receives. The pool charges 1.2 percent and
+    /// @dev A partial exit on the REAL PoolManager, with 520,000, the least the vault receives. The pool charges 1 percent and
     ///      is deep, so the exit tolerance is set a hair above the fee to make only part of the holding fit. This is also the
     ///      vault's first sale, with the first backlog write and the residual report.
     function test_F8_aPartialExitOnTheRealPoolManagerFitsTheCallbackBudget() public {
@@ -413,8 +418,8 @@ contract MoochForkTest is Test, MoochDeploy {
 
         Relayed memory sell = _relayToWatcher(_leaderSwapOnBase(router, false, leaderTok));
         vm.selectFork(baseFork);
-        l.maxSlippageBps = 122;
-        l.exitSlippageBps = 122;
+        l.maxSlippageBps = 102;
+        l.exitSlippageBps = 102;
         vault.setLimits(BASE_WETH, l);
         vm.cool(address(vault));
         vm.cool(BASE_PM);
@@ -555,7 +560,7 @@ contract MoochForkTest is Test, MoochDeploy {
         vault.coverDebt(); // nothing owed: reads the real proxy and moves nothing
         // the live pool for this pair has tick spacing 200: the deployed vault refuses it
         vm.expectRevert(MoochVault.OutsideContainment.selector);
-        vault.configureToken(tok, tok, 18, BASE_WETH, poolFee, liveTs);
+        vault.configureToken(tok, tok, 18, BASE_WETH, liveFee, liveTs);
         // ---- the leader buys with WETH on the real pool
         Vm.Log[] memory logs = _leaderSwapOnBase(router, true, 0.005 ether);
         uint256 leaderGot = IERC20Like(tok).balanceOf(leader);
@@ -566,7 +571,7 @@ contract MoochForkTest is Test, MoochDeploy {
         assertEq(r.requests, 1, "and the real system contract recorded exactly one callback request");
         assertEq(r.cb.chainId, BASE_ID);
         assertEq(r.cb.recipient, address(vault));
-        assertEq(r.cb.gasLimit, 650_000);
+        assertEq(r.cb.gasLimit, DEFAULT_CALLBACK_GAS, "the deploy script's default request");
         assertEq(bytes4(r.cb.payload), IMoochVault.mirror.selector);
         console2.log("worst react() gas on the real system contract (cold)", r.reactGas);
         // the placeholder first argument is zero here: the real system rewrites it at delivery, which a fork cannot do
@@ -637,7 +642,7 @@ contract MoochForkTest is Test, MoochDeploy {
             sold, inv / 2, 2, "the vault sold half of its own inventory, as the leader sold half of its position"
         );
         assertGt(IWETH(BASE_WETH).balanceOf(address(vault)), wethBefore, "real WETH came back");
-        assertLt(vault.realizedPnl(BASE_WETH), 0, "round trip through a 1.2% fee pool is a small realized loss");
+        assertLt(vault.realizedPnl(BASE_WETH), 0, "round trip through a 1% fee pool is a small realized loss");
         console2.log("realized PnL after the partial exit (wei, negative)", uint256(-vault.realizedPnl(BASE_WETH)));
         assertLt(g + 100_000, 650_000 - 130_000);
     }
@@ -646,12 +651,13 @@ contract MoochForkTest is Test, MoochDeploy {
         // MEME is a compliance and vote-checkpoint token: its transfer costs about 600k gas inside the PoolManager's take.
         tok = MEME;
         poolFee = 3000;
+        liveFee = 3000;
         liveTs = 60;
         _deployAll();
         vm.selectFork(baseFork);
         Relayed memory buy = _relayToWatcher(_leaderSwapOnBase(router, true, 0.005 ether));
         assertEq(buy.requests, 1);
-        // the gas the vault really receives from the proxy at the watcher's 650k request: 650k less the 130k withheld
+        // the gas the vault really receives from the proxy at the default 800k request: 800k less the 130k withheld
         vm.recordLogs();
         (bool ok, uint256 g) = _deliverToVault(buy.cb.payload, buy.cb.gasLimit - 130_000);
         assertTrue(ok, "mirror itself does not revert: the swap's out of gas is caught and reported");
@@ -677,7 +683,7 @@ contract MoochForkTest is Test, MoochDeploy {
         (bool ok2, uint256 g2) = _deliverToVault(buy2.cb.payload, 10_000_000);
         assertTrue(ok2);
         console2.log("gas the same buy really needs for this token", g2);
-        assertGt(g2, 520_000, "more than the 520k the vault receives at a 650k request");
+        assertGt(g2, DEFAULT_CALLBACK_GAS - 130_000, "more than the vault receives at the default request");
     }
 
     struct Decoded {

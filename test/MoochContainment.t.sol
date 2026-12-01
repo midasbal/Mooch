@@ -10,8 +10,9 @@ import {MoochVault} from "../src/MoochVault.sol";
 import {GasPathFixture} from "./utils/GasPathFixture.sol";
 
 /// @dev The containment for finding F1 is the pool: tick spacing 1,000, and own liquidity at least 40 times the holding
-///      cap. Under it a sale of the whole holding must walk less than one tick spacing, so it meets at most one
-///      initialized boundary, whatever third parties add, and takes one attempt within the callback's gas.
+///      cap (enough at these tests' fees; not above about 2.7 percent). Under it a sale of the whole holding must walk less
+///      than one tick spacing, so it meets at most one initialized boundary, whatever third parties add, and takes one
+///      attempt. Whether that attempt fits the callback's gas depends on the token; with these mocks it does.
 contract MoochContainmentTest is GasPathFixture {
     using StateLibrary for IPoolManager;
 

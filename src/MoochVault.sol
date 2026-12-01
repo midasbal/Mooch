@@ -87,7 +87,7 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      low. Its job is to stop a fill that executes grossly worse than the pool's own spot (a thin pool whose liquidity
 ///      cannot absorb the buy, a buy that would walk the price far) when the leader's ratio offers no protection. 25% is
 ///      chosen above anything a pool worth mirroring costs legitimately (fee tiers are at most 1%, and the per-trade cap
-///      should be a small fraction of in-range depth, so impact is a few percent) and above `MAX_SLIPPAGE_BPS` (10%), so
+///      should be a small fraction of in-range depth, so impact is a few percent) and above `MAX_SLIPPAGE_BPS` (5%), so
 ///      it never overrides a sane leader floor and normal cross-chain basis or impact never trips it.
 ///      LIMIT, stated plainly: the reference is the pool's own spot, so a pool whose price was moved BEFORE the callback
 ///      moves the reference with it. The local floor bounds how far the swap executes from the spot it saw; it does not
@@ -115,6 +115,17 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      carried, including what earlier exits owed, and a later sale asks for its plain share of the whole holding. Nor is
 ///      anything added for an exit the vault refused to try (frozen, unsupported, out of the exit band, a token-for-token
 ///      sale). What is not carried a later leader buy dilutes. The backlog is retried only when the leader sells again.
+///      RISK, accepted: someone who ADDS liquidity can make a carried amount be dropped, in two ways.
+///      (1) By forcing a second attempt that does not fit the callback's gas. This needs a holding too large for one sale
+///      from the pool's own liquidity. A pool at least 40 times the holding cap, at a fee of at most 1 percent, prevents
+///      that while it holds; the vault enforces neither (it accepts higher fees, at which 40 times can be too little), and
+///      a rise of the token's price, a raised cap or removed liquidity can end it.
+///      (2) By putting one initialized tick on the exit's path, which costs about 50,000 more gas. This matters only for a
+///      token so costly that the exit has less than that to spare, and it works even when the holding fits one sale.
+///      Before allowing a token, measure its exit gas WITH such a position in place: one attempt crosses at most one tick.
+///      The third party gets its liquidity back; the follower keeps the amount, which is not asked for again. The rule
+///      stays because the alternative is worse: carrying after a capacity failure let a standing position make every later
+///      sale ask for as much, and fail, for as long as it stayed.
 ///      `ExitResidual` is emitted when a leader sale leaves the tracked position at zero while the vault still holds the
 ///      token (not after `removeToken`, which ends the report). `withdraw` recovers the holding at any time, and takes it
 ///      from the backlog first.
@@ -130,13 +141,14 @@ import {SafeTransfer} from "./libs/SafeTransfer.sol";
 ///      On a pool with ordinary tick spacing, a few dust positions from anyone, or ordinary liquidity ranges, along an
 ///      exit's path can make a large exit run out of the callback's gas. The vault therefore trades only where that path
 ///      is short. `configureToken` refuses a tick spacing below 1,000 or a fee below 0.119 percent, and the limits setter
-///      refuses an exit tolerance above 5 percent (and so a buy tolerance above 5 percent). An exit's price limit then lies
+///      refuses any slippage tolerance above 5 percent: exit, buy and per-token buy. An exit's price limit then lies
 ///      less than 1,000 ticks from the spot, which is at most one tick spacing, so ONE EXIT ATTEMPT CROSSES AT MOST ONE
 ///      INITIALIZED TICK, whatever the liquidity, the price, or anything added by others. These rules cannot be changed or
 ///      switched off after deployment. The cost: no pool of a standard tier (tick spacing 1, 10, 60 or 200) can be traded.
 ///      Bounding the ticks one sale may cross inside the swap would lift this restriction; it is not implemented.
 ///      What the rules do NOT give. They bound ticks, not gas: that every exit fits the callback is a matter of
-///      measurement, and a costly token may not (`CapacityExceeded`). They say nothing about DEPTH: a holding too large for
+///      measurement, and a costly token may not (`CapacityExceeded`; see also the dropped-carry risk under "Partial
+///      exits"). They say nothing about DEPTH: a holding too large for
 ///      the pool still fills in part, and keeping the pool deep enough for one sale is the owner's job. They do not apply
 ///      to buys, which carry no price limit.
 ///
@@ -242,24 +254,28 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      the swap is a handful of storage writes (inventory, cost basis, total cost basis, realized PnL or window spend
     ///      and failure streak, each up to a fresh 22k) and one or two events: measured at no more than about 150k in the
     ///      worst case (the first ever sell, with every slot fresh). 200k leaves a third on top. It is also far above 1/64
-    ///      of any realistic callback gas (a 650k request forwards 520k, whose 1/64 is about 8k), so the cap, not the 63/64
-    ///      rule, decides how much the swap gets.
+    ///      of any realistic callback gas (an 800k request forwards 670k, whose 1/64 is about 10k), so the cap, not the
+    ///      63/64 rule, decides how much the swap gets.
     uint256 internal constant SWAP_GAS_RESERVE = 200_000;
     /// @dev The reserve for an exit's SECOND attempt (the strict limit). It has to be smaller, or the retry cannot run
-    ///      inside the callback budget after the first attempt has been paid for. The work after an exit swap was measured
-    ///      at about 79k with two bases (first ever sale, first backlog write, residual report) and 120k with eight; each
-    ///      base adds about 7k through the residual report. `MAX_BASES` keeps that within this reserve.
+    ///      inside the callback budget after the first attempt has been paid for. The work after a successful second attempt
+    ///      is the bookkeeping and then one `ExitResidual` per base still holding the token, about 9,000 each. With
+    ///      `MAX_BASES` bases all holding it, about 31,000 of this reserve is to spare (measured locally on a first sale,
+    ///      with a v4 protocol fee on).
     uint256 internal constant RETRY_GAS_RESERVE = 130_000;
-    /// @dev The most base assets this vault will ever hold a configuration for, removed ones included. Every exit walks
-    ///      them all to report a residual, after the swap, out of the gas kept back: with enough of them a callback whose
-    ///      second attempt ran out of gas reverted as a whole, recording nothing.
-    uint256 internal constant MAX_BASES = 8;
-    /// @dev Containment (see "Containment"): the least tick spacing and pool fee `configureToken` accepts, and the widest
-    ///      exit slippage the limits setter accepts. Together they put every exit's price limit less than one tick spacing
-    ///      from the spot. The fee is in hundredths of a basis point (1,190 is 0.119 percent).
+    /// @dev The most base assets this vault will ever hold a configuration for, removed ones included. After the swap,
+    ///      every exit walks them all and emits a residual report for each that still holds the token, out of the gas kept
+    ///      back. With 8 bases all holding it, a callback whose second attempt SUCCEEDED ran out of gas in that work and
+    ///      reverted as a whole, recording nothing; 7 left about 4,500 to spare, and 4 leaves about 31,000.
+    uint256 internal constant MAX_BASES = 4;
+    /// @dev Containment (see "Containment"): the least tick spacing and pool fee `configureToken` accepts. With the widest
+    ///      slippage the limits setter accepts (`MAX_SLIPPAGE_BPS`) they put every exit's price limit less than one tick
+    ///      spacing from the spot. The fee is in hundredths of a basis point (1,190 is 0.119 percent).
     int24 internal constant MIN_TICK_SPACING = 1_000;
     uint24 internal constant MIN_POOL_FEE = 1_190;
-    uint16 internal constant MAX_EXIT_SLIPPAGE_BPS = 500;
+    /// @dev The outer slippage bound of the test-only subclass with the containment rules off (`_contained`). This
+    ///      contract never applies it.
+    uint16 internal constant UNCONTAINED_SLIPPAGE_BPS = 1_000;
     /// @dev Below this much gas for the swap itself a swap cannot be attempted usefully (the cheapest real swaps need over
     ///      100k), so the mirror reports a capacity skip instead of calling.
     uint256 internal constant MIN_SWAP_GAS = 50_000;
@@ -270,9 +286,9 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     uint256 internal constant EXIT_LIMIT_MARGIN = 1e14;
     /// @dev The swap fee is in hundredths of a basis point.
     uint256 internal constant FEE_DENOMINATOR = 1_000_000;
-    /// @notice Outer bound for any slippage tolerance (10%). This vault accepts at most 5% for exits, and so for buys (see
-    ///         "Containment"). The per-token buy tolerance may be set up to this bound, but only ever tightens the base one.
-    uint16 public constant MAX_SLIPPAGE_BPS = 1_000;
+    /// @notice The widest slippage tolerance the owner can set (5%): the exit tolerance, the buy tolerance and the
+    ///         per-token buy tolerance alike. A buy tolerance may also be no wider than the exit one. See "Containment".
+    uint16 public constant MAX_SLIPPAGE_BPS = 500;
     /// @notice The wide sanity tolerance (25%) of the local-price floor every BUY must also clear: the executed output may be
     ///         at most 25% below what this pool's own pre-trade spot price implies for the amount spent. Fixed, so it cannot
     ///         be configured off. See "Dual floors" in the contract notes for why this value.
@@ -352,12 +368,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     ///      rolling-window buy cap: both must be set or both zero), `minBuySize`, `failureStreakThreshold`, `maxDrawdown`.
     ///      ALSO ENFORCED (build 16), as defaults for every token of the base: `perTokenCap` clips a buy so the base deployed
     ///      into one token (its cost basis) never exceeds it, composing with the per-base clips (the tightest binds), and
-    ///      `perTokenMaxSlippageBps`, when non-zero, replaces `maxSlippageBps` as the buy tolerance if it is tighter.
+    ///      `perTokenMaxSlippageBps`, when non-zero, replaces `maxSlippageBps` as the buy tolerance if it is tighter. No
+    ///      slippage field may exceed `MAX_SLIPPAGE_BPS`. A per-token value wider than `maxSlippageBps`, within that bound,
+    ///      is accepted and does nothing.
     ///      `perTradeCap` has a second job: it is the least pool depth a banded buy is judged against (see "Classify first").
     struct Limits {
         // The four small fields share one storage slot, so reading any of them costs one load in total.
         uint16 maxSlippageBps; // buy tolerance versus the LEADER's fill price; covers cross-chain basis and drift (enforced)
-        uint16 perTokenMaxSlippageBps; // tighter buy tolerance for tokens, 0 = use maxSlippageBps (enforced)
+        uint16 perTokenMaxSlippageBps; // tighter buy tolerance for tokens, 0 = use maxSlippageBps; at most 500 (enforced)
         uint32 rollingWindow; // window length in seconds; 0 disables the rolling-window cap (enforced)
         uint16 failureStreakThreshold; // consecutive hard swap failures that latch the breaker; 0 disables (enforced)
         uint16 exitSlippageBps; // exit tolerance versus this pool's pre-trade price; from `maxSlippageBps` to 500 (enforced)
@@ -1401,7 +1419,8 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
         (address tokenIn, address tokenOut) = isBuy ? (r.localBase, r.localToken) : (r.localToken, r.localBase);
         // Gas capping. The swap gets everything except `SWAP_GAS_RESERVE`, which stays with this function so that, whatever
         // the swap does (including running out of gas), the bookkeeping and the event below complete and nothing is left
-        // half written. For an exit's second attempt, with its smaller reserve, that was measured with up to `MAX_BASES`. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
+        // half written. For an exit's second attempt, with its smaller reserve, that was measured with `MAX_BASES` bases all
+        // holding the token. The EVM already withholds 1/64 of the gas at a call; the cap is lowered to that bound if it
         // would exceed it, so `cap` is always the gas the swap really receives, and the reserve always exceeds the 1/64
         // that would otherwise bind unless the caller supplied more than 12.8M gas (then 1/64 itself exceeds the reserve).
         uint256 cap = _gasReserve(isBuy, r); // first what to keep back, then what the swap gets
@@ -1672,13 +1691,14 @@ contract MoochVault is IMoochVault, AbstractCallback, V4Swapper {
     }
 
     function _setLimits(address remoteBase, Limits memory l) private {
-        if (l.perTradeCap == 0 || l.maxSlippageBps > MAX_SLIPPAGE_BPS || l.perTokenMaxSlippageBps > MAX_SLIPPAGE_BPS) {
+        // No separate comparison for the buy tolerance: it may not exceed the exit one (below), which may not exceed
+        // `widest`, so it cannot exceed `widest` either.
+        uint16 widest = _contained() ? MAX_SLIPPAGE_BPS : UNCONTAINED_SLIPPAGE_BPS;
+        if (l.perTradeCap == 0 || l.perTokenMaxSlippageBps > widest) {
             revert InvalidLimits();
         }
         // exits are never tighter than buys, and the chase premium is a fraction of the price
-        // the cap on the exit tolerance caps the buy tolerance too, because the buy tolerance may not be the wider one
-        uint16 maxExit = _contained() ? MAX_EXIT_SLIPPAGE_BPS : MAX_SLIPPAGE_BPS;
-        if (l.exitSlippageBps > maxExit || l.exitSlippageBps < l.maxSlippageBps) {
+        if (l.exitSlippageBps > widest || l.exitSlippageBps < l.maxSlippageBps) {
             revert InvalidLimits();
         }
         // a drawdown above int256 max cannot be negated for the halt check, and would revert every later buy

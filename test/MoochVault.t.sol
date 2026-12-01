@@ -2306,7 +2306,7 @@ contract MoochVaultTest is V4Fixture {
         vault.configureToken(rHog, address(hog), 18, rWeth, 3000, 60);
     }
 
-    uint256 internal constant CALLBACK_GAS = 520_000; // 650k requested less the 130k the proxy withholds
+    uint256 internal constant CALLBACK_GAS = 520_000; // the least the vault gets: the minimum 650k request less the 130k withheld
 
     function test_capacity_aSwapThatRunsOutOfGasIsACapacitySkipAndNeverFeedsTheBreaker() public {
         MoochVault.Limits memory l = _lim();
@@ -3912,7 +3912,8 @@ contract MoochVaultTest is V4Fixture {
         }
     }
 
-    /// @dev The callback budget is what the vault really receives: 650,000 requested less the proxy's 130,000.
+    /// @dev The budget is the LEAST the vault receives: the watcher's minimum request, 650,000, less the proxy's 130,000. The
+    ///      deploy default (800,000) gives it more.
     function test_gas_vaultPassWorstCasesFitTheCallbackBudget() public {
         MoochVault.Limits memory l = _lim();
         l.maxOpenExposure = 10e18;

@@ -7,7 +7,7 @@ import {TickMath} from "v4-core/libraries/TickMath.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {PoolId} from "v4-core/types/PoolId.sol";
 
-import {MoochDeploy} from "../script/MoochDeploy.s.sol";
+import {MoochDeploy, Live} from "../script/MoochDeploy.s.sol";
 import {MoochVault} from "../src/MoochVault.sol";
 import {GasPathFixture} from "./utils/GasPathFixture.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
@@ -33,6 +33,40 @@ contract GuardHarness is MoochDeploy {
 
     function anExitCanFill(uint24 fee, uint16 slip) external pure returns (bool) {
         return _anExitCanFill(fee, slip);
+    }
+}
+
+/// @dev The LIVE script's `check()` code for the vault's limits, its RPC reads answered by a vault deployed here.
+contract CheckHarness is Live {
+    uint256 internal fakeCap; // 0: the vault answers for itself
+
+    function setFakeCap(uint256 cap) external {
+        fakeCap = cap;
+    }
+
+    function _call(string memory, address to, bytes memory data) internal view override returns (bytes memory) {
+        if (fakeCap != 0 && bytes4(data) == bytes4(keccak256("MAX_SLIPPAGE_BPS()"))) return abi.encode(fakeCap);
+        (bool ok, bytes memory answer) = to.staticcall(data);
+        return ok ? answer : bytes("");
+    }
+
+    function checkLimits(address vault_, address originBase) external {
+        Env memory e;
+        e.vault = vault_;
+        e.originBase = originBase;
+        _checkLimits(e, "UNUSED");
+    }
+
+    function limitsRefusal(bytes memory answer, uint256 cap) external pure returns (string memory) {
+        return _limitsRefusal(answer, cap);
+    }
+
+    function callbackGas() external view returns (uint64) {
+        return _callbackGas();
+    }
+
+    function callbackGasFromTheEnvironment() external view returns (uint64) {
+        return _env().callbackGas;
     }
 }
 
@@ -198,6 +232,11 @@ contract MoochDeployGuardTest is GasPathFixture {
         assertEq(guard.refusal(s, 3000, 1000, true, _slippage(501, 500)), cap, "a buy tolerance wider than the exit");
         assertEq(guard.refusal(s, 3000, 1000, true, _slippage(501, 501)), cap);
         assertEq(guard.refusal(s, 3000, 1000, true, _slippage(500, 500)), "");
+        MoochVault.Limits memory l2 = _slippage(300, 500);
+        l2.perTokenMaxSlippageBps = 501;
+        assertEq(guard.refusal(s, 3000, 1000, true, l2), cap, "a per-token tolerance over the cap");
+        l2.perTokenMaxSlippageBps = 500;
+        assertEq(guard.refusal(s, 3000, 1000, true, l2), "");
     }
 
     /// @dev A tolerance at or within 1 bp of the fee can never fill. At a 0.3 percent fee, 31 bps lands on it exactly.
@@ -246,7 +285,130 @@ contract MoochDeployGuardTest is GasPathFixture {
             }
             assertEq(bytes(guard.refusal(s, 3000, 1000, true, l)).length == 0, vaultTakes, "slippage");
         }
-        assertEq(guard.MAX_EXIT_SLIPPAGE_BPS(), 500);
+        uint16[3] memory perToken = [uint16(499), 500, 501];
+        for (uint256 i = 0; i < 3; i++) {
+            MoochVault.Limits memory l = _slippage(300, 500);
+            l.perTokenMaxSlippageBps = perToken[i];
+            vm.prank(owner);
+            bool vaultTakes = true;
+            try real.setLimits(rWeth, l) {}
+            catch {
+                vaultTakes = false;
+            }
+            assertEq(bytes(guard.refusal(s, 3000, 1000, true, l)).length == 0, vaultTakes, "per-token slippage");
+        }
+        assertEq(guard.MAX_EXIT_SLIPPAGE_BPS(), real.MAX_SLIPPAGE_BPS());
+    }
+
+    function test_guard_theFeeCeilingIsOnePercent() public {
+        _pool(ENOUGH, true, 1000);
+        MoochDeploy.PoolShape memory s = _shape(true);
+        MoochVault.Limits memory l = _limitsAsDeployed();
+        assertEq(guard.MAX_POOL_FEE(), 10_000);
+        assertEq(guard.refusal(s, 10_000, 1000, true, l), "");
+        assertEq(guard.refusal(s, 10_001, 1000, true, l), "the pool fee is above 1 percent");
+        assertEq(guard.refusal(s, 30_000, 1000, true, l), "the pool fee is above 1 percent");
+    }
+
+    // ------------------------------------------------------------------ check(): the vault's limits
+
+    function _realVaultAsDeployed() internal returns (MoochVault real) {
+        _pool(ENOUGH, true, 1000);
+        real = new MoochVault(
+            IPayable(payable(proxy)), watcherAddr, pm, owner, leader, address(weth), rWeth, 18, _limitsAsDeployed()
+        );
+    }
+
+    /// @dev The deploy defaults with one field of `Limits` changed, to a value the vault accepts.
+    function _oneFieldChanged(uint256 field) internal view returns (MoochVault.Limits memory l) {
+        l = _limitsAsDeployed();
+        if (field == 0) l.maxSlippageBps = 299;
+        if (field == 1) l.perTokenMaxSlippageBps = 100;
+        if (field == 2) l.rollingWindow = 3_601;
+        if (field == 3) l.failureStreakThreshold = 4;
+        if (field == 4) l.exitSlippageBps = 499;
+        if (field == 5) l.exitLeaderFloorBps = 100;
+        if (field == 6) l.perTradeCap = 0.011 ether;
+        if (field == 7) l.perTokenCap = 0.05 ether;
+        if (field == 8) l.maxOpenExposure = 0.06 ether;
+        if (field == 9) l.rollingWindowBuyCap = 0.06 ether;
+        if (field == 10) l.minBuySize = 0.0002 ether;
+        if (field == 11) l.maxDrawdown = 0.02 ether;
+    }
+
+    function test_check_everyFieldOfTheLimitsIsCompared() public {
+        MoochVault real = _realVaultAsDeployed();
+        CheckHarness live = new CheckHarness();
+        live.checkLimits(address(real), rWeth);
+        assertEq(abi.encode(_limitsAsDeployed()).length, 12 * 32, "twelve fields: each is changed below");
+        for (uint256 field = 0; field < 12; field++) {
+            MoochVault.Limits memory l = _oneFieldChanged(field);
+            assertTrue(keccak256(abi.encode(l)) != keccak256(abi.encode(_limitsAsDeployed())), "the field changed");
+            vm.prank(owner);
+            real.setLimits(rWeth, l);
+            vm.expectRevert(bytes("NO-GO: vault limits differ from defaultLimits()"));
+            live.checkLimits(address(real), rWeth);
+        }
+        MoochVault.Limits memory defaults = _limitsAsDeployed(); // a call of its own: it must not use up the prank
+        vm.prank(owner);
+        real.setLimits(rWeth, defaults);
+        live.checkLimits(address(real), rWeth);
+    }
+
+    function test_check_theVaultsSlippageCapMustReadFiveHundred() public {
+        MoochVault real = _realVaultAsDeployed();
+        CheckHarness live = new CheckHarness();
+        assertEq(real.MAX_SLIPPAGE_BPS(), 500);
+        uint16[3] memory wrong = [uint16(1_000), 501, 499];
+        for (uint256 i = 0; i < 3; i++) {
+            live.setFakeCap(wrong[i]);
+            vm.expectRevert(bytes("NO-GO: the vault's slippage cap is not 500"));
+            live.checkLimits(address(real), rWeth);
+        }
+        live.setFakeCap(500);
+        live.checkLimits(address(real), rWeth);
+    }
+
+    function test_check_aVaultThatCannotBeReadIsRefused() public {
+        CheckHarness live = new CheckHarness();
+        assertEq(live.limitsRefusal("", 500), "limits() is not readable");
+        assertEq(live.limitsRefusal(new bytes(11 * 32), 500), "limits() is not readable");
+        assertEq(live.limitsRefusal(abi.encode(_limitsAsDeployed()), 500), "");
+        vm.expectRevert();
+        live.checkLimits(makeAddr("no code here"), rWeth);
+    }
+
+    // ------------------------------------------------------------------ the default callback gas
+
+    function test_guard_theDefaultCallbackGasIs800k() public {
+        assertEq(guard.DEFAULT_CALLBACK_GAS(), 800_000);
+        // `CALLBACK_GAS`, if the environment sets it, takes precedence: the default can only be seen when it is unset
+        if (bytes(vm.envOr("CALLBACK_GAS", string(""))).length == 0) {
+            assertEq(new CheckHarness().callbackGas(), 800_000);
+        }
+    }
+
+    /// @dev The same through the environment reader every live step uses. Every value it needs is set here to a DUMMY,
+    ///      the deployer key included (the number 1), in this test process only: whatever a local .env holds is
+    ///      overridden before it is read. No other test reads these names.
+    function test_guard_theLiveStepsUseThatDefault() public {
+        if (bytes(vm.envOr("CALLBACK_GAS", string(""))).length != 0) return;
+        string[8] memory addresses = [
+            "LEADER", "ORIGIN_POOL_MANAGER", "ORIGIN_BASE", "ORIGIN_TOKEN", "CALLBACK_PROXY", "POOL_MANAGER",
+            "LOCAL_BASE", "LOCAL_TOKEN"
+        ];
+        for (uint256 i = 0; i < addresses.length; i++) {
+            vm.setEnv(addresses[i], "0x0000000000000000000000000000000000000001");
+        }
+        string[7] memory numbers = [
+            "ORIGIN_CHAIN_ID", "DEST_CHAIN_ID", "ORIGIN_POOL_FEE", "ORIGIN_POOL_TICK_SPACING", "TOKEN_DECIMALS",
+            "LOCAL_POOL_FEE", "LOCAL_POOL_TICK_SPACING"
+        ];
+        for (uint256 i = 0; i < numbers.length; i++) {
+            vm.setEnv(numbers[i], "1");
+        }
+        vm.setEnv("PRIVATE_KEY", "1");
+        assertEq(new CheckHarness().callbackGasFromTheEnvironment(), 800_000);
     }
 
     function _tolerance(uint16 bps) internal view returns (MoochVault.Limits memory l) {

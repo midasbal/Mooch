@@ -67,12 +67,17 @@ abstract contract MoochDeploy is Script {
     // ------------------------------------------------------------------ the pool the deployment accepts
 
     /// @dev The vault itself enforces the containment rules on pools and slippage (see its "Containment" notes). These
-    ///      checks are the second line, run before the vault exists and again by `check()`. `MIN_POOL_FEE` and
-    ///      `MAX_EXIT_SLIPPAGE_BPS` equal the vault's (internal) constants. The spacing is stricter here: exactly the
-    ///      vault's minimum of 1,000. The DEPTH rule is checked here only, on the state of that moment: the vault does not
-    ///      enforce it. Own liquidity this many times the largest holding lets the whole holding exit in one sale.
+    ///      checks are the second line, run before the vault exists and again by `check()`. `MIN_POOL_FEE` equals the vault's
+    ///      (internal) constant, and `MAX_EXIT_SLIPPAGE_BPS` equals its public `MAX_SLIPPAGE_BPS`, which bounds every
+    ///      slippage field. The spacing is stricter here: exactly the
+    ///      vault's minimum of 1,000. Two rules are checked HERE ONLY, on the state of that moment; the vault enforces
+    ///      neither. DEPTH: own liquidity this many times the largest holding lets the whole holding exit in one sale, at
+    ///      fees up to `MAX_POOL_FEE`, until the token's price has risen about 3.9 times (0.3 percent fee) or 2.9 times
+    ///      (1 percent) from where it was bought (computed; tested up to double). FEE CEILING: at higher fees one sale takes
+    ///      less of the pool, and this depth stops being enough (computed: from about 2.7 percent).
     int24 public constant REQUIRED_TICK_SPACING = 1_000;
     uint24 public constant MIN_POOL_FEE = 1_190;
+    uint24 public constant MAX_POOL_FEE = 10_000;
     uint16 public constant MAX_EXIT_SLIPPAGE_BPS = 500;
     uint256 public constant REQUIRED_DEPTH_MULTIPLE = 40;
     /// @dev How far below the spot the depth must hold: a little over 10 percent of price (1,054 ticks).
@@ -125,8 +130,12 @@ abstract contract MoochDeploy is Script {
     ) internal pure returns (string memory) {
         if (tickSpacing != REQUIRED_TICK_SPACING) return "the pool's tick spacing must be 1000";
         if (fee < MIN_POOL_FEE) return "the pool fee is below the vault's minimum";
+        if (fee > MAX_POOL_FEE) return "the pool fee is above 1 percent";
         // a buy tolerance may not be wider than the exit one, so the cap on exits is a cap on buys
-        if (l.exitSlippageBps > MAX_EXIT_SLIPPAGE_BPS || l.maxSlippageBps > l.exitSlippageBps) {
+        if (
+            l.exitSlippageBps > MAX_EXIT_SLIPPAGE_BPS || l.maxSlippageBps > l.exitSlippageBps
+                || l.perTokenMaxSlippageBps > MAX_EXIT_SLIPPAGE_BPS
+        ) {
             return "the slippage limits are outside the vault's cap";
         }
         uint256 holding = l.maxOpenExposure;
@@ -169,6 +178,11 @@ abstract contract MoochDeploy is Script {
         l.minBuySize = 0.0001 ether;
         l.maxDrawdown = 0.01 ether;
     }
+
+    /// @dev The callback gas the watcher is deployed with unless `CALLBACK_GAS` says otherwise. The Base Sepolia proxy keeps
+    ///      130,000 for itself (read 2026-11-18; owner-changeable), so the vault receives about 670,000. The watcher accepts
+    ///      650,000 to 900,000.
+    uint64 public constant DEFAULT_CALLBACK_GAS = 800_000;
 
     function _deployWatcher(WatcherConfig memory c) internal returns (MoochWatcher w) {
         w = new MoochWatcher{value: c.reserve}(
@@ -260,8 +274,9 @@ contract PriceAligner is IUnlockCallback {
 ///      verification read goes through `cast rpc` over `--ffi`, against the RPC named in the environment
 ///      (`LASNA_RPC`, `BASE_SEPOLIA_RPC`, `UNICHAIN_SEPOLIA_RPC`). Reads only; nothing is sent by `check()`.
 ///
-///      The vault step and `check()` also refuse a local pool outside the containment rules above (tick spacing 1000, the
-///      vault's fee and slippage limits, and depth 40 times the holding cap down to 10 percent below the spot).
+///      The vault step and `check()` also refuse a local pool outside the containment rules above (tick spacing 1000, a fee
+///      from the vault's minimum to 1 percent, the slippage limits, and depth 40 times the holding cap down to about 10
+///      percent below the spot). What `check()` compares, and what it leaves out, is listed on `_verifyAll`.
 ///
 ///      Safety properties, each tested on local forks (see REPORT-build13.md; the containment refusal was added later and
 ///      is tested as a pure function, not through a live run):
@@ -330,9 +345,13 @@ contract Live is MoochDeploy {
         e.localTs = int24(vm.envInt("LOCAL_POOL_TICK_SPACING"));
         e.watcher = _addrOrZero("WATCHER");
         e.vault = _addrOrZero("VAULT");
-        e.callbackGas = uint64(vm.envOr("CALLBACK_GAS", uint256(650_000)));
+        e.callbackGas = _callbackGas();
         e.minWatcherBalance = vm.envOr("MIN_WATCHER_BALANCE", uint256(0.5 ether));
         e.priceBps = vm.envOr("PRICE_TOLERANCE_BPS", uint256(150));
+    }
+
+    function _callbackGas() internal view returns (uint64) {
+        return uint64(vm.envOr("CALLBACK_GAS", uint256(DEFAULT_CALLBACK_GAS)));
     }
 
     function _s(address a) internal pure returns (string memory) {
@@ -369,8 +388,8 @@ contract Live is MoochDeploy {
     }
 
     /// @dev `eth_call` against the RPC named by the environment variable `rpcVar`. Empty bytes when the call reverts or the
-    ///      target has no code.
-    function _call(string memory rpcVar, address to, bytes memory data) internal returns (bytes memory) {
+    ///      target has no code. `virtual` so that a test can answer it from a local deployment.
+    function _call(string memory rpcVar, address to, bytes memory data) internal virtual returns (bytes memory) {
         return _sh(
             string.concat(
                 "r=$(cast rpc eth_call '{\"to\":\"",
@@ -588,32 +607,27 @@ contract Live is MoochDeploy {
         (uint160 sqrtP,, uint128 liq) = _pool(R, e.localPm, _key(e.localBase, e.localToken, e.localFee, e.localTs));
         require(sqrtP != 0, "NO-GO: the local pool is not initialized (fee or spacing wrong, or it does not exist)");
         require(liq > 0, "NO-GO: the local pool has no liquidity");
-        _requireContained(e); // `_checkLimits` above made the vault's limits equal `defaultLimits()`
+        // `_checkLimits` made every limit of this base equal `defaultLimits()`, which is what this checks the pool against
+        _requireContained(e);
     }
 
+    /// @dev The vault's limits for the ONE base named in the environment must equal `defaultLimits()` in every field, and
+    ///      its public slippage cap must be the one this script requires (500).
     function _checkLimits(Env memory e, string memory R) internal {
-        MoochVault.Limits memory want = defaultLimits();
         bytes memory l = _call(R, e.vault, abi.encodeWithSignature("limits(address)", e.originBase));
-        require(l.length >= 12 * 32, "NO-GO: limits() is not readable");
-        (
-            uint16 slip,,,
-            uint16 thr,
-            uint16 exitSlip,
-            uint16 exitLeaderFloor,
-            uint256 cap,,
-            uint256 expo,
-            uint256 wcap,
-            uint256 minBuy,
-            uint256 dd
-        ) = abi.decode(
-            l, (uint16, uint16, uint32, uint16, uint16, uint16, uint256, uint256, uint256, uint256, uint256, uint256)
-        );
-        require(
-            slip == want.maxSlippageBps && exitSlip == want.exitSlippageBps && thr == want.failureStreakThreshold
-                && cap == want.perTradeCap && expo == want.maxOpenExposure && wcap == want.rollingWindowBuyCap
-                && minBuy == want.minBuySize && dd == want.maxDrawdown && exitLeaderFloor == want.exitLeaderFloorBps,
-            "NO-GO: vault limits differ from defaultLimits()"
-        );
+        uint256 cap = _uintAt(R, e.vault, "MAX_SLIPPAGE_BPS()", "vault slippage cap");
+        string memory why = _limitsRefusal(l, cap);
+        require(bytes(why).length == 0, string.concat("NO-GO: ", why));
+    }
+
+    /// @dev Why a vault's `limits(base)` answer and slippage cap are refused, or the empty string. The answer is compared as
+    ///      a whole with the encoding of `defaultLimits()`, so no field of `Limits` can be left out, now or later.
+    function _limitsRefusal(bytes memory answer, uint256 vaultCap) internal pure returns (string memory) {
+        bytes memory want = abi.encode(defaultLimits());
+        if (answer.length != want.length) return "limits() is not readable";
+        if (keccak256(answer) != keccak256(want)) return "vault limits differ from defaultLimits()";
+        if (vaultCap != MAX_EXIT_SLIPPAGE_BPS) return "the vault's slippage cap is not 500";
+        return "";
     }
 
     function _checkOrigin(Env memory e) internal {
@@ -671,8 +685,23 @@ contract Live is MoochDeploy {
 
     // ------------------------------------------------------------------ full verification and the readiness gate
 
-    /// @dev Everything whose being wrong causes silent non-delivery, across all three chains. Reverts naming the first
-    ///      mismatch. Returns whether the watcher is already bound to VAULT (false: ready to bind).
+    /// @dev Reverts naming the first mismatch. Returns whether the watcher is already bound to VAULT (false: ready to bind).
+    ///      What is checked, all of it for the ONE base and ONE token named in the environment:
+    ///      WATCHER (Reactive chain): chain id and code; owner is the deployer; leader, origin PoolManager, origin and
+    ///      destination chain ids; callback gas equals `CALLBACK_GAS` (default `DEFAULT_CALLBACK_GAS`); not paused or
+    ///      retired; follows exactly the base and the token; balance at least `MIN_WATCHER_BALANCE`; bound to nothing or to
+    ///      VAULT.
+    ///      VAULT (destination chain): chain id; code at the proxy, the PoolManager and the vault; callback sender, callback
+    ///      proxy, PoolManager, owner and leader; the base's and the token's local addresses and decimals; the pool's fee and
+    ///      spacing; EVERY field of the base's limits equals `defaultLimits()`; the vault's slippage cap reads 500; the pool
+    ///      is initialized with active liquidity and passes `_containmentRefusal` (spacing 1,000, fee 0.119 to 1 percent,
+    ///      the slippage rules, an exposure cap, an exit able to fill, depth 40 times the holding cap at the spot and down to
+    ///      about 10 percent below it).
+    ///      ORIGIN: chain id; PoolManager code; the origin pool exists with active liquidity; token decimals.
+    ///      PRICE: the two pools' prices are within `PRICE_TOLERANCE_BPS`.
+    ///      NOT CHECKED: any other base, token or pool the vault has configured; the reference and exit bands; whether the
+    ///      vault is enabled or exit-only; the vault's ETH balance and low-ETH threshold; the watcher's reserve thresholds;
+    ///      pending owners; `VERSION`; and the deployed bytecode.
     function _verifyAll(Env memory e) internal returns (bool bound) {
         require(e.watcher != address(0), "NO-GO: WATCHER is not recorded in the environment");
         require(e.vault != address(0), "NO-GO: VAULT is not recorded in the environment");
@@ -697,7 +726,7 @@ contract Live is MoochDeploy {
         );
     }
 
-    /// @notice The readiness gate: all verifications plus the price gap. Read only (no RPC needed to run it; it reads all three
+    /// @notice The readiness gate: the checks listed on `_verifyAll`. Read only (no RPC needed to run it; it reads all three
     ///         chains itself). Prints GO, or reverts with the first NO-GO reason so a wrapper sees a failing exit code.
     function check() external {
         Env memory e = _env();

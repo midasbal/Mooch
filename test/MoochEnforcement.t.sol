@@ -195,18 +195,85 @@ contract MoochEnforcementTest is GasPathFixture {
         assertEq(buy, 500);
     }
 
-    /// @dev The per-token buy tolerance may be set wider than the cap, and does nothing then: it only ever tightens.
-    function test_enforce_aWidePerTokenToleranceNeverLoosensTheBuy() public {
-        _ready();
-        MoochVault.Limits memory l = _with(500, 500);
-        l.perTokenMaxSlippageBps = 1_000;
+    function _perToken(uint16 buy, uint16 perToken, uint16 exit) internal pure returns (MoochVault.Limits memory l) {
+        l = _with(buy, exit);
+        l.perTokenMaxSlippageBps = perToken;
+    }
+
+    function _refusedLimits(MoochVault.Limits memory l) internal {
         vm.prank(owner);
+        vm.expectRevert(MoochVault.InvalidLimits.selector);
         vault.setLimits(rWeth, l);
-        // the leader got 6 percent more than this pool would give: beyond 5 percent, within 10
-        Out memory o = _send(rWeth, rTok, 1e17, (_spot(address(weth), 1e17) * 106) / 100);
-        assertEq(o.reason, uint256(MoochVault.SkipReason.GuardTripped));
-        o = _send(rWeth, rTok, 1e17, (_spot(address(weth), 1e17) * 102) / 100);
-        assertTrue(o.traded, "control: 2 percent is within the tolerance");
+    }
+
+    function test_enforce_perTokenTolerance501Refused_500Accepted_onEveryPath() public {
+        _ready();
+        MockERC20 usd = _token("USD", 18);
+        address rUsd = makeAddr("rUsd");
+        uint16[2] memory wide = [uint16(501), 1_000];
+        for (uint256 i = 0; i < 2; i++) {
+            MoochVault.Limits memory l = _perToken(300, wide[i], 500);
+            _refusedLimits(l);
+            vm.prank(owner);
+            vm.expectRevert(MoochVault.InvalidLimits.selector);
+            vault.configureBase(rUsd, address(usd), 18, l);
+            vm.expectRevert(MoochVault.InvalidLimits.selector);
+            this.deployExternally(l);
+        }
+        (, uint16 perToken,,,,,,,,,,) = vault.limits(rWeth);
+        assertEq(perToken, 0, "unchanged");
+        vm.startPrank(owner);
+        vault.setLimits(rWeth, _perToken(300, 500, 500));
+        vault.configureBase(rUsd, address(usd), 18, _perToken(300, 500, 500));
+        vault.setLimits(rWeth, _perToken(300, 0, 500));
+        vm.stopPrank();
+        this.deployExternally(_perToken(300, 500, 500));
+    }
+
+    /// @dev What the public getter says is exactly what is enforced: the value is accepted and one more is refused, for
+    ///      every slippage field, on every path that sets limits.
+    function test_enforce_theGetterIsTheEnforcedCap() public {
+        _ready();
+        uint16 cap = vault.MAX_SLIPPAGE_BPS();
+        assertEq(cap, 500);
+        MockERC20 usd = _token("USD", 18);
+        address rUsd = makeAddr("rUsd");
+        // one over, in each field alone and with the others raised as far as they must be
+        MoochVault.Limits[3] memory over =
+            [_perToken(300, 0, cap + 1), _perToken(cap + 1, 0, cap + 1), _perToken(300, cap + 1, cap)];
+        for (uint256 i = 0; i < 3; i++) {
+            _refusedLimits(over[i]);
+            vm.prank(owner);
+            vm.expectRevert(MoochVault.InvalidLimits.selector);
+            vault.configureBase(rUsd, address(usd), 18, over[i]);
+            vm.expectRevert(MoochVault.InvalidLimits.selector);
+            this.deployExternally(over[i]);
+        }
+        MoochVault.Limits memory at = _perToken(cap, cap, cap);
+        vm.startPrank(owner);
+        vault.setLimits(rWeth, at);
+        vault.configureBase(rUsd, address(usd), 18, at);
+        vm.stopPrank();
+        this.deployExternally(at);
+    }
+
+    /// @dev The documented no-op that remains: a per-token tolerance wider than the base one, within the cap, changes
+    ///      nothing. A tighter one does bind.
+    function test_enforce_aPerTokenToleranceWiderThanTheBaseOneDoesNothing() public {
+        _ready();
+        vm.prank(owner);
+        vault.setLimits(rWeth, _perToken(200, 400, 500));
+        // the leader got 3 percent more than this pool would give: beyond 2 percent, within 4
+        Out memory o = _send(rWeth, rTok, 1e17, (_spot(address(weth), 1e17) * 103) / 100);
+        assertEq(o.reason, uint256(MoochVault.SkipReason.GuardTripped), "the base tolerance still binds");
+        vm.prank(owner);
+        vault.setLimits(rWeth, _perToken(400, 200, 500));
+        o = _send(rWeth, rTok, 1e17, (_spot(address(weth), 1e17) * 103) / 100);
+        assertEq(o.reason, uint256(MoochVault.SkipReason.GuardTripped), "control: a tighter per-token value binds");
+        vm.prank(owner);
+        vault.setLimits(rWeth, _perToken(400, 0, 500));
+        o = _send(rWeth, rTok, 1e17, (_spot(address(weth), 1e17) * 103) / 100);
+        assertTrue(o.traded, "control: 3 percent is within 4");
     }
 
     function _deployWith(MoochVault.Limits memory l) internal returns (MoochVault) {

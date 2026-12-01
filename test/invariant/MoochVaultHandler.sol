@@ -1003,7 +1003,7 @@ contract MoochVaultHandler is CommonBase, StdUtils {
 
     function _randomLimits(uint256 s) internal pure returns (MoochVault.Limits memory l) {
         l.maxSlippageBps = uint16(50 + _r(s, 1) % 451); // the real vault: at most 500, exits and so buys
-        if (_r(s, 2) % 4 == 0) l.perTokenMaxSlippageBps = uint16(20 + _r(s, 3) % 500);
+        if (_r(s, 2) % 4 == 0) l.perTokenMaxSlippageBps = uint16(20 + _r(s, 3) % 481); // 20 to 500
         l.exitSlippageBps = uint16(l.maxSlippageBps + _r(s, 4) % (501 - l.maxSlippageBps));
         if (_r(s, 5) % 6 == 0) l.exitLeaderFloorBps = uint16(100 + _r(s, 6) % 4_900);
         l.perTradeCap = 1e16 + _r(s, 7) % 2e18;

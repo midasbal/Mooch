@@ -308,14 +308,33 @@ contract MoochContainmentGasFork is V4Fixture {
         _fullExitTakes(2);
     }
 
-    /// @dev The heaviest bookkeeping inside the containment: eight bases, the leader floor on, the low-ETH signal firing,
-    ///      a residual-report walk, and the crossing.
+    /// @dev Add base `i` (a mock) with its own pool against the real token, and BUY the token against it, so that an exit
+    ///      has a residual to report for this base too. A base that holds nothing costs almost nothing.
+    function _holdingBase(uint256 i) internal {
+        MockERC20 local = new MockERC20("B", "B", 18);
+        address remote = address(uint160(0xBA5E000 + i));
+        _fund(local, mm, address(router), 1e33);
+        PoolKey memory key = _key(address(local), TOKEN, FEE, S);
+        PM.initialize(key, SQRT_1_1);
+        vm.prank(mm);
+        router.modify(key, -30_000, 30_000, int256(OWN));
+        MoochVault.Limits memory l = rules.defaultLimits();
+        vm.startPrank(owner);
+        vault.configureBase(remote, address(local), 18, l);
+        vault.configureToken(rTok, TOKEN, 18, remote, FEE, S);
+        vm.stopPrank();
+        local.mint(address(vault), 1 ether);
+        bytes32 h = keccak256(abi.encode("hold", i));
+        vm.prank(PROXY);
+        vault.mirror(watcher, h, leader, remote, rTok, 0.01 ether, 0.0099 ether, PROVENANCE_LEGS);
+        assertGt(vault.inventory(address(local), TOKEN), 0, "holds the token against this base");
+    }
+
+    /// @dev The heaviest bookkeeping the vault allows: the most bases (4), EVERY one holding the token, the leader floor on
+    ///      and the low-ETH signal firing.
     function _heaviest() internal {
-        for (uint256 i = 2; i <= 8; i++) {
-            address local = address(new MockERC20("B", "B", 18));
-            MoochVault.Limits memory other = rules.defaultLimits();
-            vm.prank(owner);
-            vault.configureBase(address(uint160(0xBA5E000 + i)), local, 18, other);
+        for (uint256 i = 2; i <= 4; i++) {
+            _holdingBase(i);
         }
         MoochVault.Limits memory l = rules.defaultLimits();
         l.exitLeaderFloorBps = 1_000;
@@ -328,12 +347,43 @@ contract MoochContainmentGasFork is V4Fixture {
         vault.pay(1);
     }
 
-    function test_forkGas_containedExit_everyExitFeatureAndEightBases() public {
+    /// @dev Every delivery from `from` to `to`, in steps of 250, trades or reports a skip: none reverts as a whole.
+    function _noWholeRevert(string memory label, uint256 from, uint256 to) internal {
+        vm.etch(PROXY, address(new GasForwarder()).code);
+        uint256 amount = vault.leaderPosition(rTok);
+        uint256 gets = (_spot(TOKEN, amount) * 995) / 1000;
+        uint256 snap = vm.snapshotState();
+        uint256 least;
+        for (uint256 g = from; g <= to; g += 250) {
+            (, Out memory o) = _deliver(amount, gets, g);
+            assertTrue(o.traded || o.reason != type(uint256).max, "the whole callback reverted");
+            if (o.traded && least == 0) least = g;
+            vm.revertToState(snap);
+            snap = vm.snapshotState();
+        }
+        assertGt(least, from, "the sweep crossed the smallest delivery that trades");
+        console2.log(label);
+        console2.log("  no whole revert; smallest delivery that sells (to 250)", least);
+    }
+
+    function test_forkGas_fourBasesAllHolding_contained_noWholeRevert() public {
+        _demo();
+        _heaviest();
+        _spotAt(-90);
+        _noWholeRevert("SWEEP contained, 4 bases all holding", 300_000, 520_000);
+    }
+
+    function test_forkGas_fourBasesAllHolding_twoAttempts_noWholeRevert() public {
+        _outside(true);
+        _noWholeRevert("SWEEP outside the depth rule, two attempts, 4 bases all holding", 380_000, 600_000);
+    }
+
+    function test_forkGas_containedExit_everyExitFeatureFourBasesAllHolding() public {
         _demo();
         _heaviest();
         _spotAt(-90);
         (bool traded, uint256 sold, uint256 held) =
-            _measure("contained exit with every exit feature and 8 bases, crossing a boundary");
+            _measure("contained exit with every exit feature, 4 bases all holding, crossing a boundary");
         assertTrue(traded);
         assertEq(sold, held);
     }
@@ -369,9 +419,10 @@ contract MoochContainmentGasFork is V4Fixture {
         _fullExitTakes(2);
     }
 
-    /// @dev Reported, not asserted: nothing in the containment depends on this case.
-    function test_forkGas_outsideContainment_twoAttemptsEveryFeatureAndEightBases() public {
+    /// @dev Outside the depth rule, with the heaviest bookkeeping: it still trades within the watcher's minimum request.
+    function test_forkGas_outsideContainment_twoAttemptsEveryFeatureFourBasesAllHolding() public {
         _outside(true);
-        _measure("OUTSIDE containment: two attempts crossing a boundary, every exit feature, 8 bases");
+        (bool traded,,) = _measure("OUTSIDE containment: two attempts crossing a boundary, every exit feature, 4 bases all holding");
+        assertTrue(traded);
     }
 }
