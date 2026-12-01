@@ -1,90 +1,398 @@
 # Mooch
 
-Fully on-chain, non-custodial copy trading across chains: a leader trades on Unichain, your Base vault copies it about two seconds later, with no bot, server or operator that you or we run. You are still a freeloader, now a trustless one.
+Cross-chain copy trading with no operator. A leader trades on Unichain, and your own vault on Base follows. No bot, keeper, relayer or server run by you or by us sits between the two: a reactive contract on the Reactive network sees the leader's trade and asks the network to call your vault.
+
+## Status and scope
+
+Read this before anything else.
+
+- **Testnet only.** Unichain Sepolia, Base Sepolia and Reactive Lasna.
+- **Our own demo market.** The tokens are mocks. Both pools are test pools that we created and supplied with liquidity. Anyone could trade them. The leader is a wallet we drive with a script. In our tests, price gaps between the two pools stayed until we moved the Base pool back ourselves: no arbitrage did it for us.
+- **One leader, one vault, one watcher.** The pair is bound for life.
+- **Not audited.** The code has not been audited. It was reviewed internally; what that covered, and what it did not, is under Testing and review.
+- **Small numbers.** The live evidence is ten proofs and one soak of 25 leader swaps. These are counts, not a reliability claim.
 
 ## What you get
 
-The vault mirrors the leader's positions on your chain at your chain's prices, with standard execution protection. It does not copy the leader's exact fills: the leader trades on another chain and another market, so your entry and exit prices will differ from theirs. Buys and exits are priced differently on purpose. A buy must return at least the leader's own fill ratio minus a tolerance that absorbs cross-chain price differences, so the vault does not chase a price far worse than the leader's. Because that reference lives on another chain, an attacker on your chain cannot move it: a sandwich of the callback makes the buy miss its floor and the buy is skipped, which costs nothing and makes the attack unprofitable. An exit is priced against your own pool's price just before the swap, with a wider tolerance, so a price gap between the chains does not by itself block it. **An exit is not guaranteed to complete** (see Operating caveats). Exits accept local execution and are not protected against a sandwich; the per-trade cap and the exposure ceiling bound what a bad execution can cost on both sides.
+The vault follows the leader's direction and proportions on your chain, at your chain's prices. It does not copy the leader's fills. The leader trades on another chain in another market, so your entry and exit prices will differ.
+
+- **Buys** spend what the leader spent, in the base asset, cut down by your limits. A buy goes through only if it returns at least the leader's own fill ratio less a tolerance. Someone on your chain cannot move that reference, because it comes from the leader's chain.
+- **Sells** are proportional: if the leader sells a quarter of the position the vault has been told about, the vault asks to sell a quarter of what it holds. Sells are not capped.
+- **An exit is not guaranteed to complete,** and it is not protected against a sandwich the way a buy is. See Safety model and Operating caveats.
+- **Only you can withdraw,** and a withdrawal always pays the owner.
+
+In the two runs on the current deployment, the vault's event came **1 second after the leader's swap in 35 of 36 delivered callbacks, and 2 seconds in one** (difference of block timestamps, which have one-second resolution; testnet, light load).
 
 ## How it works
 
-1. **You fund your own vault on Base** (`MoochVault`) and name one leader wallet on Unichain. You set the hard limits: which base assets and tokens may be mirrored, a per-trade cap, a slippage tolerance, and an on/off switch. Only you can withdraw, and withdrawals always go to you.
-2. **A reactive contract on Lasna** (`MoochWatcher`) subscribes to the leader's ERC20 `Transfer` logs on Unichain. A swap is a transfer out of one token and a transfer in of a different token in the same transaction. Each swap is then checked against the Uniswap v4 PoolManager's own `Swap` log in that transaction (same pair, same direction, exact amounts), which rejects coincidences such as a sale paired with an unrelated receive.
-3. **A callback mirrors the trade.** The watcher asks the vault to mirror the swap, and the callback records how the swap was detected (a small versioned provenance value). The vault spends the leader's notional in the base asset, never more than your cap and never more than it holds. A buy must return at least the leader's fill price minus your buy tolerance, otherwise the vault skips it. An exit reads your own pool's current price just before the swap and requires at least that price's output minus your wider exit tolerance, with no reference to the leader's price. A leader sell is proportional: the vault tracks what the leader holds of each token and sells the same fraction of its own inventory that the leader sold of that position, only out of inventory it acquired by mirroring. Sells are not capped, so a leader's full exit unwinds the mirrored position. Each leader transaction is handled at most once.
-4. **Nothing is silent.** Every outcome that is not a trade (unsupported token, native-ETH swap, guard tripped, no inventory, duplicate, disabled) is an event.
+### The pieces
 
-What remains to trust is the Reactive network that delivers the callback (if it is down, mirroring stops and you can still withdraw) and the vault's code. There is no signer, relayer or server operated by the user or by us.
+| Piece | Chain | What it does |
+|---|---|---|
+| `MoochWatcher` | Reactive Lasna | A reactive contract. It subscribes to the leader's token transfers on Unichain, recognises a swap, and requests a callback. It pays for its own execution from its lREACT balance, called its **reserve**. |
+| Reactive network and callback proxy | Lasna to Base | Runs the watcher when a subscribed log appears, and delivers the callback to Base through the callback proxy. |
+| `MoochVault` | Base Sepolia | Your funds and your limits. It accepts callbacks only from that proxy and only for that watcher, handles each leader transaction once, and trades on a Uniswap v4 pool. It pays callback fees from its own ETH. |
 
-### Origin finality, a pending question
+**No off-chain infrastructure is in the operating path.** The scripts in this repository deploy, check and measure. None of them has to run for a trade to be mirrored. Three things are still your job, by hand: keeping the watcher and the vault funded, watching their warnings, and checking that your pool stays deep enough. What you must trust is the Reactive network (if it stops delivering, mirroring stops and you can still withdraw), the callback proxy, and the two contracts.
 
-The vault assumes the origin logs Reactive delivers will not be reorganized. Reactive documents no finality or confirmation rule for origin chains (it documents instant finality only for its own chain), and our measurements show it reacting about a second after the origin block, which points to reacting near the origin head. If a leader swap is reorganized away after the vault has mirrored it, the vault can be left holding a phantom position on your chain for a trade that did not happen. The per-trade cap and the exposure ceiling bound how large that position can be; they do not remove it. Confirming Reactive's actual finality behavior is pending, and until it is confirmed this is an open risk, not a solved one.
+### Detection: what the watcher claims, and no more
 
-### v1 scope
+The watcher reads only the leader's own two transfers with the Uniswap v4 PoolManager. For every token it follows it makes two subscriptions: transfers **from the leader to the PoolManager**, and **from the PoolManager to the leader**. It does not subscribe to any pool's `Swap` log.
 
-A configured set of base assets (the live deployment populates one mock base, SUB on Unichain mirrored as SBB on Base; the set is extensible, and WETH or another base can be added per vault by the owner), ERC20 to ERC20 only (native ETH legs are invisible to `Transfer` logs), hookless v4 pools, one curated leader per vault and watcher, an owner allowlist of mirrorable tokens, capped buys and proportional, uncapped exits. Multi-hop leader swaps are not mirrored.
+> Mooch mirrors a leader's **net exchange of one followed token for another against the Uniswap v4 PoolManager within a single transaction**: the leader's wallet sent exactly one token directly to the PoolManager and received exactly one different token directly from it. The amounts are what the leader actually paid and received, after fees. Multi-hop v4 routes are included, because the PoolManager nets the middle tokens to zero.
 
-**v1 trades only pools with a tick spacing of at least 1,000 and a fee of at least 0.119 percent, with exit and buy slippage of at most 5 percent.** The vault enforces this on-chain, and allows **at most four base assets over its life** (removed ones count). No pool of a standard tier (tick spacing 1, 10, 60 or 200) can be traded. This describes the code in this repository, which is not yet deployed: the live evidence below is from an earlier deployment that used spacing-60 pools. Why, and what would lift the restriction, is under Operating caveats.
+What follows from that:
 
-Every token must be gas-probed before it is allowlisted. A mirrored swap runs inside a callback whose gas is fixed by the watcher's request, and **the vault receives much less than the request.** The request is the gas limit of the whole delivery transaction: the transaction's base cost (about 25,300), the callback proxy's own work before the call (about 32,000) and the proxy's reserve (130,000 on Base Sepolia at the time of writing, read from the proxy) all come out of it. Measured on 2026-12-01 by replaying live deliveries: the deploy script's default request of 800,000 delivers **about 612,700**, and the watcher's minimum request of 650,000 **about 465,000** (measured by the gas probe through the real proxy). Earlier versions of this file said 670,000 and 520,000, which left out the first two costs. **The watcher contract's minimum of 650,000 is too permissive:** at about 465,000 delivered, two measured two-attempt exits (472,000, and 519,500 with mock tokens and a protocol fee) do not fit, and with the demo tokens the smallest headroom is about 40,000. **The deploy script therefore enforces a request of at least 800,000:** every live step, `check()` included, refuses less. The contract itself still accepts 650,000 to 900,000, so a watcher deployed any other way is not protected. The vault keeps 200,000 of what it receives for its own bookkeeping. Allowlist a token only if its worst-case buy and exit, measured against the real pool on a fork or the real chain, fit well inside what is delivered. **Measure the exit with one third-party liquidity boundary on its price path** (about 50,000 gas more; see Operating caveats). Measured on Base Sepolia, ordinary ERC20 tokens need about 140,000 to 265,000 gas for a whole first buy; tokens with transfer hooks, compliance checks or vote checkpoints can need far more (one real testnet token needs about 880,000 for a single buy), and a token whose transfer alone approaches the callback ceiling is unsupported in v1. If a token slips through, or its gas drifts upward later, the on-chain backstop is the capacity skip: a swap that uses up its gas allowance is reported as `CapacityExceeded`, nothing is bought, and it does not count toward the failure-streak breaker, so one heavy token cannot halt buys of the others. It is a report, not a fix: that token simply stops being mirrored until it is removed or the callback gas budget is raised.
+- Nothing a stranger does **outside the leader's own transactions** can cause a mirror: not a gift, not dust, not trading on the same pool. A transfer between the leader and anyone but the PoolManager matches no subscription. Someone else's swap on the leader's pool costs the watcher nothing: in four live tries its balance did not change by one wei.
+- A mirror has the direction of the leader's two transfers, and their amounts.
+- More than one followed transfer on a side, seen before the pair is complete, makes the transaction ambiguous and nothing is mirrored. A transfer that arrives after the first complete pair is ignored, so a size can be understated.
 
-Two scope limits follow from how detection works. First, the vault mirrors only Uniswap v4 swaps: detection is corroborated against the v4 PoolManager's own Swap log, so a leader's swaps on Uniswap v2 or v3, or routed through an aggregator, are not seen, and a leader who trades mostly there will be followed very little. Second, the leader's swap legs must transfer directly to and from the PoolManager. The common path, the Universal Router with Permit2 into a v4 pool, does exactly that (the leader's tokens go straight to the PoolManager and the output comes straight back), and subscribing to just those transfers also stops anyone from running up the watcher's costs by sending the leader dust. Swaps that route the leader's tokens through a custody contract or a permissioned-token adapter first are not seen. On a sample of real Unichain transactions about 99% of Universal Router swaps had the direct shape; check a prospective leader's own history before relying on it.
+What it does **not** guarantee:
 
-Token pairs are supported only when the token has the same decimals on the two chains (for example 18 on Unichain and 18 on Base). The vault checks this when you configure a token and refuses a mismatch, because the buy floor applies the leader's raw fill ratio to your local amounts. The base assets are assumed to match across chains too, and the same check runs when a base is configured. Handling differing decimals through a stored scale factor is a deferred enhancement.
+- **It does not verify that the exchange was a swap.** A leader's own liquidity operation that nets to exactly one token out and another in looks the same. Only the leader can produce this. Choosing a leader who does not provide liquidity in your pairs is the main control (see Choosing a leader). In research on Unichain mainnet, none of 149 liquidity, donation and other non-swap PoolManager transactions formed such a pair, and in 1,404 transactions where a leader-like wallet moved tokens with the PoolManager, every pair-shaped one contained swaps that explained it.
+- **A hostile hook on the leader's pool can mis-join the two transfers** by sending the leader a gift during the swap, so the mirror carries the gift's amount. The vault's price band rejects an absurd amount. A fake amount near the market price passes.
+- It assumes the logs of one transaction arrive in order, and that the leader is not crafting transactions to deceive its followers.
+- A route through a router, custody contract or adapter before the PoolManager, a native-ETH leg and any venue other than Uniswap v4 are **skipped silently**, with no event. A route that mixes venues is seen only through its v4 part, so its size can be understated.
 
-The vault stores a full set of limits per base asset (per-trade cap, buy and exit slippage, open exposure, a rolling-window buy cap, a minimum buy, a failure-streak breaker and a drawdown stop). All are enforced on buys only except the exit slippage (and the optional exit leader-ratio floor, off by default), which govern exits. The per-token cap and the per-token buy tolerance apply as defaults to every token of the base and compose with the per-base limits, the tighter of the two binding. The watcher can be paused, reconfigured and retired by its owner. Retiring unsubscribes and pauses it permanently; it does not move funds, and the owner reclaims the reserve with a separate `withdrawReserve` call.
+### What the vault does with a callback
 
-### Operating caveats
+1. **Classifies** the fill first, before any switch or limit (see Safety model), and updates its record of the leader's position.
+2. Applies your switches and limits.
+3. Trades on its own hookless v4 pool, or emits `Skipped` with a reason. Every callback the vault processes ends in `Mirrored` or `Skipped`. A swap that never reaches the vault leaves no event there.
 
-These are known, bounded limits that are documented rather than removed in code. Each is recoverable: the owner can always `withdraw`.
+## Live deployment
 
-- **Pools are restricted: tick spacing at least 1,000 and fee at least 0.119 percent, with exit and buy slippage at most 5 percent.** Why: a swap pays gas for every initialized tick it crosses. On an ordinary pool, a few dust positions from anyone, or ordinary liquidity ranges, along an exit's path could make a large exit run out of the callback's gas and sell nothing. Under these rules an exit's price limit lies less than one tick spacing away, so **one exit attempt crosses at most one initialized tick,** whatever the liquidity or the price. `configureToken` and the limits setter enforce the rules, and nothing can switch them off after deployment. They do **not** promise that every exit fits the callback (a costly token may not), and they say nothing about buys. **Roadmap, not built:** bounding the number of initialized ticks one sale may cross, inside the swap, would lift this restriction.
-- **An exit is not guaranteed to complete, and your pool's depth decides how much sells at once.** For your whole holding to sell in one sale, keep your own liquidity giving a base-side virtual reserve of at least 40 times your exposure cap, down to 10 percent below the price, in a pool with a fee of at most 1 percent (from about 2.7 percent, 40 times is not enough; computed). The deploy script checks the depth and the fee ceiling at deploy and `check()` time; **the vault checks neither.** The depth holds until the token has risen from its buy price to about 3.9 times at a 0.3 percent fee, or 2.9 times at 1 percent (computed; tested up to double), after which an exit can fill in part. What is not sold is asked for again only when the leader next sells that token into the same base, except after `CapacityExceeded`, after which nothing is carried; otherwise it stays until you `withdraw`.
-- **Someone adding liquidity can make a carried amount be dropped.** What an exit could not sell is normally carried to the next sale. After `CapacityExceeded` (out of gas) nothing is carried, earlier amounts included: you keep that amount until the leader's full exit asks for everything, or you `withdraw`. A third party can cause this in two ways, and gets its liquidity back. (1) By forcing a second swap attempt that does not fit the gas. This needs a holding too large for one sale, which the 40 times depth rule above prevents while it holds. (2) By putting one liquidity boundary on the exit's path, which costs about 50,000 gas more. This matters only for a token so costly that the exit has less than that to spare, **and it works even under the depth rule.** So measure each token's exit with such a position in place before allowing it. With the demo test tokens on the live pool, the heaviest contained exit the gas probe measures needs about 405,800, with that boundary, of the 612,700 delivered. Always carrying instead was rejected: in a test, a position left in place then blocked every later exit.
-- **Keep `maxDrawdown` non-zero.** A leader that also provides liquidity to the local pool can cycle the vault through buys and sells and collect the vault's pool fees. The drawdown stop, which counts realized loss since the last resume, is the only bound on that loss; setting it to 0 disables the bound.
-- **Disabling the vault, or removing a token, pool or base, also stops exits of that position.** Those switches stop mirroring in both directions. A position held when one is used is not sold by the vault; recover it with `withdraw`. While the vault is disabled the tracked leader position keeps advancing, so the first sale after re-enabling can be sized larger than the vault's inventory justifies.
-- **A dust sale can force a full exit once the tracked position is zero.** With no tracked position there is no fraction to compute, so the vault sells its whole remaining inventory of that token. The same happens when the leader holds more than the vault has been told about. The exit is at the market price, within the exit tolerance, and bounded by the vault's own inventory.
-- **Do not allowlist fee-on-transfer or rebasing tokens.** The vault assumes standard ERC20 behavior. A fee-on-transfer token can be bought but cannot be sold, and a token that rebases down leaves the vault's ledger above its balance; either position gets stuck and can only be recovered with `withdraw`.
-- **The buy local-spot floor does not defend against a pool pumped before the callback.** Every buy must clear both the leader-ratio floor and a wide floor taken from the pool's own pre-trade price. The second one bounds how far a swap executes from the price it saw, but when the pool was moved before the callback the reference moves with it. A leader who reports an absurd fill ratio into a pre-pumped pool can therefore still get a bad buy. This needs a malicious leader and is bounded by the per-trade cap, the exposure ceiling and the drawdown stop.
+Deployed on 2026-12-01. The vault's pool was created then. The leader's pool already served an earlier pair of contracts, and its liquidity was replaced by a larger position that we own. After both steps the two pools had the same price and the same liquidity. The earlier pair of contracts was retired and emptied the same day.
 
-### Stale gas comments in `src/`, left on purpose
+| What | Chain | Address |
+|---|---|---|
+| **MoochWatcher** | Reactive Lasna (5318007) | `0x688565A4B5ED88b1999305Bdd3B47a290767575c` |
+| **MoochVault** | Base Sepolia (84532) | `0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8` |
+| Leader wallet | Unichain Sepolia (1301) | `0x17a8DC98599cE1f18183EE40215BA8927b7218Cb` |
+| Owner of both contracts and of both pool positions | all | `0x4E913316596C819bb4b95F4432739bb63BDCe422` |
+| Base and traded token on Unichain: SUB, SUA | Unichain Sepolia | `0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213`, `0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2` |
+| Base and traded token on Base: SBB, SBA | Base Sepolia | `0x5E0D986Ea61693b394f16D2344F0d23bA25b697d`, `0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03` |
+| Uniswap v4 PoolManager | Unichain Sepolia, Base Sepolia | `0x00B036B58a818B1BC34d502D3fE730Db729e62AC`, `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408` |
+| Uniswap v4 PositionManager | Unichain Sepolia, Base Sepolia | `0xf969Aee60879C54bAAed9F3eD26147Db216Fd664`, `0x4B2C77d209D3405F41a037Ec6c77F7F5b8e2ca80` |
+| Callback proxy | Base Sepolia | `0x476F44b11F5C942c58f4c8E3d0300E5710743585` |
+| System contract | Reactive Lasna | `0x8888888888888888888888888888888888888888` |
+| Router the demo leader swaps through | Unichain Sepolia | `0xf587f73dd937EA4C0f1A1baB7Cc804dA52464c7A` |
 
-Comments in `src/MoochWatcher.sol` and `src/MoochVault.sol` still give the old figures (670,000 and 520,000 delivered, and the watcher's 650,000 minimum as if it were enough). **They are deliberately not edited.** `src/` is kept byte-identical to the source the deployed contracts were built from, so that the source to be verified on the explorers (not done yet) is exactly that source. NatSpec is part of the compiler's metadata, so editing a comment changes the metadata. It would **not** change the bytecode: this build sets `bytecode_hash = "none"`, so no metadata hash is in the deployed code. That also means the chain cannot show that the comments are unchanged; only leaving the files alone keeps them so. The figures in this file and in the deploy script are the correct ones.
+| Pool (both hookless, fee 0.3 percent) | Tick spacing | Pool id | Our position |
+|---|---|---|---|
+| Leader's pool, SUB/SUA on Unichain | 60 | `0xc39fd0d143c229075897b333560531f3c9d8b7619bf4c0975a43cc3d509e518a` | PositionManager NFT 8134, liquidity 4e18, full range |
+| Vault's pool, SBB/SBA on Base | 1000 | `0xe5e4c34abeece89b1960fa9435e400d58beae59cec78c61595a85dbfc4e38ce8` | PositionManager NFT 34513, liquidity 4e18, full range |
 
-A clean build of `src/` reproduces both deployed contracts' creation bytecode and runtime code byte for byte, immutables filled in (checked on 2026-12-01). Build settings: solc 0.8.30, optimizer with 200 runs, via IR, EVM version cancun, `bytecode_hash = "none"`.
+**Vault settings** (the deploy defaults, per base, in the base's units): at most 0.01 per buy; 0.05 open exposure; 0.05 bought per rolling hour; no buy under 0.0001; buys halt after 0.01 of realized loss or 3 failed swaps in a row; buy tolerance 3 percent; exit tolerance 5 percent; both price bands 20 percent. **Watcher:** callback gas request 800,000.
+
+### Verify it yourself
+
+All of these only read. They need [Foundry](https://getfoundry.sh) and public RPC endpoints. Balances, switches and thresholds can change after publication; the values in the comments are those read on 2026-12-01, after the soak.
+
+```bash
+LASNA=https://lasna-rpc.rnk.dev/
+BASE=https://sepolia.base.org
+UNI=https://sepolia.unichain.org
+WATCHER=0x688565A4B5ED88b1999305Bdd3B47a290767575c
+VAULT=0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8
+SUB=0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213
+SUA=0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2
+SBB=0x5E0D986Ea61693b394f16D2344F0d23bA25b697d
+SBA=0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03
+
+# the two contracts are bound to each other, and follow the same leader
+cast call $WATCHER "vault()(address)" --rpc-url $LASNA                    # the vault
+cast call $VAULT "_CALLBACK_SENDER()(address)" --rpc-url $BASE            # the watcher
+cast call $WATCHER "LEADER()(address)" --rpc-url $LASNA
+cast call $VAULT "LEADER()(address)" --rpc-url $BASE
+cast call $WATCHER "watchedTokens()(address[])" --rpc-url $LASNA          # SUB and SUA
+cast call $WATCHER "CALLBACK_GAS_LIMIT()(uint64)" --rpc-url $LASNA        # 800000
+
+# the watcher: reserve, warnings, debt
+cast balance $WATCHER --ether --rpc-url $LASNA                            # 3.0277
+cast call $WATCHER "reserveLowThreshold()(uint96)" --rpc-url $LASNA       # 1e18
+cast call $WATCHER "reserveCriticalThreshold()(uint96)" --rpc-url $LASNA  # 4e17
+cast call 0x8888888888888888888888888888888888888888 "debt(address)(uint256)" $WATCHER --rpc-url $LASNA   # 0
+
+# the vault: switches, pool, limits, bands, ETH warning, debt
+cast call $VAULT "enabled()(bool)" --rpc-url $BASE                        # true
+cast call $VAULT "exitOnly()(bool)" --rpc-url $BASE                       # false
+cast call $VAULT "pools(address,address)(uint24,int24,bool)" $SUA $SUB --rpc-url $BASE    # 3000, 1000, true
+cast call $VAULT "limits(address)(uint16,uint16,uint32,uint16,uint16,uint16,uint256,uint256,uint256,uint256,uint256,uint256)" $SUB --rpc-url $BASE
+cast call $VAULT "refBandBps(address)(uint16)" $SUB --rpc-url $BASE       # 2000
+cast call $VAULT "exitBandBps(address)(uint16)" $SUB --rpc-url $BASE      # 2000
+cast call $VAULT "ethLowThreshold()(uint128)" --rpc-url $BASE             # 2e14
+cast call 0x476F44b11F5C942c58f4c8E3d0300E5710743585 "debt(address)(uint256)" $VAULT --rpc-url $BASE      # 0
+
+# the pools: the ids are the hashes of the pool keys, and our positions hold the stated liquidity
+cast keccak $(cast abi-encode "f(address,address,uint24,int24,address)" $SBB $SBA 3000 1000 0x0000000000000000000000000000000000000000)
+cast keccak $(cast abi-encode "f(address,address,uint24,int24,address)" $SUB $SUA 3000 60 0x0000000000000000000000000000000000000000)
+cast call 0x4B2C77d209D3405F41a037Ec6c77F7F5b8e2ca80 "getPositionLiquidity(uint256)(uint128)" 34513 --rpc-url $BASE   # 4e18
+cast call 0xf969Aee60879C54bAAed9F3eD26147Db216Fd664 "getPositionLiquidity(uint256)(uint128)" 8134 --rpc-url $UNI     # 4e18
+```
+
+**Follow one mirrored trade.** The vault's `Mirrored` event carries the hash of the leader's Unichain transaction:
+
+```bash
+cast receipt 0x3a95d1451a6e60924bf14854e647a8d25fbfe2bb49519e471bf2de7a5e49783b --rpc-url https://sepolia.base.org
+cast receipt 0x598b58191b66fd57cd2050994708e764127c708f43da32c4b08e75a3d4dd0c7c --rpc-url https://sepolia.unichain.org
+```
+
+In the first receipt, the second topic of the vault's `Mirrored` log is the second hash. The public Base RPC limits `eth_getLogs` to 200 blocks per query.
+
+**Run the whole readiness check** with `check()`, which needs no key; see Tools.
+
+### The source matches the deployed bytecode
+
+A clean build of `src/` reproduces both deployed contracts: each deployment transaction's input is byte for byte the local creation bytecode followed by the constructor arguments, and the code on chain equals the local runtime code with the immutable values filled in (checked on 2026-12-01). Build settings: solc 0.8.30, optimizer with 200 runs, via IR, EVM version cancun, `bytecode_hash = "none"`. **The contracts have not yet been submitted to a block explorer for verification.**
+
+To check the creation bytecode yourself (needs `jq`; the first build is slow, about 13 minutes on our machine):
+
+```bash
+forge build
+LOCAL=$(jq -r .bytecode.object out/MoochVault.sol/MoochVault.json)
+SENT=$(cast tx 0x7e3bd9a284d62cc5fadb9a41b8c0890def264affe08330ce3bbfdb3afd77f50a input --rpc-url https://sepolia.base.org)
+[[ "$SENT" == "$LOCAL"* ]] && echo "vault: match"
+
+LOCAL=$(jq -r .bytecode.object out/MoochWatcher.sol/MoochWatcher.json)
+SENT=$(cast tx 0x201b2c862a877675555b048b2569e487bcfee9bbe3e2100f8efcbab0888474a9 input --rpc-url https://lasna-rpc.rnk.dev/)
+[[ "$SENT" == "$LOCAL"* ]] && echo "watcher: match"
+```
+
+**Stale gas comments in `src/`, left on purpose.** Comments in `MoochWatcher.sol` and `MoochVault.sol` still give old callback-gas figures (670,000 and 520,000 delivered, and the watcher's 650,000 minimum as if it were enough). **They are deliberately not edited:** `src/` stays byte-identical to the source of the deployed contracts, so that the source verified later is exactly that source. NatSpec is part of the compiler's metadata, so editing a comment changes the metadata. It would **not** change the bytecode, because no metadata hash is embedded in this build. So the chain cannot show that the comments are unchanged; only leaving the files alone keeps them so. The figures in this file are the correct ones.
+
+## Evidence
+
+The proofs and the soak ran on 2026-12-01 against the deployment above. Curated copies of the records are in [docs/evidence/](docs/evidence/README.md), with [one buy and one exit traced across all three chains](docs/evidence/full-loop.md). The transaction hashes can be checked on chain.
+
+### Measured figures
+
+| What | Result |
+|---|---|
+| Leader swap to vault event | 1 s in 35 of 36 delivered callbacks, 2 s in one (11 in the proofs, all 1 s; 25 in the soak) |
+| Watcher cost per leader swap | **0.0389 lREACT** (soak, 25 swaps: mean 0.038894, median 0.038874, range 0.038872 to 0.039354; proofs, 12 swaps: mean 0.038900). Two reactions per swap, about 190,000 and 119,000 gas. At Lasna's gas price of about 100 gwei; the cost moves with that price. The highest figure is the reaction that also emitted a warning. |
+| Cost of a swap by someone else on the leader's pool | **0.** Reserve unchanged to the wei, 4 of 4 |
+| Callback fee paid by the vault | 0.93 to 2.38 µETH in the soak (mean 1.69; skips are the cheaper ones), 1.7 to 2.8 µETH in the proofs. At testnet prices. |
+
+Whether the vault bought, sold or skipped made no material difference to the watcher's cost. It is charged the same when the vault never receives the callback.
+
+### The ten live proofs
+
+Each proof's expected result was written down before its first transaction. All ten passed. A separate read-only checking program then rebuilt the results from the chains: 50 checks, none failed. It is the project's own check of its own run, **not an audit.**
+
+| # | Proof | Observed | A transaction to look at |
+|---|---|---|---|
+| 1 | Enable the vault | Enabled; nothing else changed | Base `0x5cf0d304208b06490a6c0d8e096bbee7f11559cdf1ffd58a20d8f86e18532ae3` |
+| 2 | Buy is mirrored | Spent 0.004 SBB and received exactly the leader's amount (the pools were at the same price) | Base `0x3a95d1451a6e60924bf14854e647a8d25fbfe2bb49519e471bf2de7a5e49783b` |
+| 3 | Partial exit | Leader sold 40 percent; the vault sold the same fraction of its holding | Base `0xaff5c3e9f41cf7b6a1aa4e8febf00f95b92c283522c846de7b4498e7c2caf760` |
+| 4 | Full exit | Vault flat, to the wei | Base `0x089250c9a0dfc15f979991b4c722a65e47220c8fbe6598fea3ccbe235fb58dcc` |
+| 5 | Someone else trades the leader's pool | Reserve unchanged to the wei; no reaction, no event | Unichain `0x4d169861aa1968ca64c2048c5a3ae74f70f75f17baa8838af770d2b5ae51063f` |
+| 6 | Classify first | With the vault's pool pushed 35 percent away: `Skipped(RatioOutOfBand)`, tracked position unchanged | Base `0x684c692912d7ca9bbfa2e8dd811e55e038bf0797fd0f8c7070b3a16921f6ebed` |
+| 7 | Exit-only | The buy was skipped but tracked; the sale still exited in proportion | Base `0xbe22a00f489f396234675d6ea549281e73e40a7138129e11a8c6314787943222` |
+| 8 | Reserve warning | `ReserveLow` fired once, in the transaction that raised the threshold, did not repeat at the next swap, and re-armed | Lasna `0x4b13623a6e04e21d7485ae2fdf083f410c28d7798c06c525ab955cd2159bf28e` |
+| 9 | Watcher debt and `coverDebt` | One reaction left a debt of 0.022994 lREACT. Two swaps were **never delivered.** After `coverDebt` and a top-up, the next swap was mirrored | Lasna `0xa544ecde3fc6487c6fb851f8cf33c9b5f0ebc3ed3e9b475a1f24ac0495a1ed12` |
+| 10 | Vault debt and `coverDebt` | A buy delivered to a vault with no ETH left it in debt. The next swap was **never delivered,** though the watcher paid for it. `coverDebt` and funding restored service | Base `0xd7c47ad5cf1a52cbbfa6c4351c8c3ae3009c8ab0de9254f5ae5c504add6dd135` |
+
+**Two pass rules were changed during the run,** after proof 6 and before proof 7, without stopping to ask first. No check had failed. The rule for what a mirrored buy must receive was corrected to allow for a price gap between the two pools (the old rule assumed there was none). The rule for judging that reactions stop during debt was made looser, which in hindsight was not needed. No proof run before the change would have failed the old rules. Two later buys would have failed the old buy rule.
+
+### The soak
+
+One scripted run of about 80 minutes, 40 of them spent waiting for the hourly buy window to end. It stops at the first result that is not as declared.
+
+- **25 of 25 leader swaps met every rule.** They included buys, proportional sells and a full exit, buys cut down by the per-trade cap and by the room left under the exposure cap, and the skips `BelowMinBuy`, `ExposureExceeded`, `WindowCapExceeded` and `InsufficientInventory`.
+- **3 of 3 swaps by someone else** left the watcher's reserve unchanged to the wei.
+- **Both warnings fired once during operation:** `ReserveLow` from a reaction, and `EthLow` from a delivery. In both cases the threshold had first been set just under the balance.
+- The vault ended flat. The driver moved the Base pool back into line once, at the end.
+
+### Reorg observations
+
+About ten minutes after each soak swap, the leader's transaction was read again on Unichain Sepolia. In **25 of 25** it was intact: same block height, successful, same amounts. In **6 of 25** the hash of that block had changed since the first read. In the soak of the earlier deployment (older contracts, other pools), 22 of 22 were intact and 14 had a changed block hash. We saw no leader swap reorganized away. That says nothing about whether it can happen. Our inference, not confirmed, is that these hash changes come from preconfirmed blocks being replaced by the sealed block at the same height.
+
+### What this evidence does not show
+
+- Not exercised live: partial fills and the carried amount, `ExitResidual`, the price-guard and capacity skips, the exit band, a crafted fake swap, a second base, an ownership transfer, simultaneous bursts, and long unattended running.
+- The three swaps missed during debt were all **buys.** A missed sale was not tested live.
+- All of it is on testnet, with our pools, at light load.
+
+## Safety model
+
+The limits bound **buys.** Exits are not capped or rate limited, so that a limit never keeps you in a position. What bounds an exit is what you hold and the checks below.
+
+### Classify first
+
+Before any switch or limit, the vault decides what the leader's fill means for its record of the leader's position. Sells are sized from that record.
+
+| Leader fill | Tracked position |
+|---|---|
+| Buy in a configured pool, **within the buy band** | rises, **even if the vault then does not trade** (frozen, exit-only, a latch, a cap, no funds) |
+| Buy **outside the band** | unchanged; `Skipped(RatioOutOfBand)` |
+| Buy with no configured pool, or one that cannot be judged (unreadable price, pool too thin) | unchanged |
+| **Any attributable sale,** in or out of band, with or without a pool | falls, not below zero |
+| One token swapped for another | the token sold falls; the token received is not tracked |
+
+A pool is too thin to judge a buy when the base side of its active virtual reserve is below your per-trade cap. This is a threshold, not a guarantee.
+
+### The two bands and the buy floors
+
+- **Buy band** (20 percent by default, per base, at most 50 percent, 0 switches it off): the leader's implied price for the whole fill must be within this distance of your pool's current price.
+- **Exit band** (20 percent by default; 0, or 10 to 50 percent): an exit is refused if the leader's implied price differs from your pool's current price by more than that.
+- **A buy must clear two floors:** the leader's own fill ratio less your buy tolerance, and a fixed floor 25 percent under what your pool's current price implies. A buy is all or nothing.
+
+The bands are backstops against fake or badly priced fills. A fake fill near the market price passes them.
+
+### Partial exits
+
+- An exit asks to sell **what is still owed from earlier exits, plus the leader's fraction of the rest.** If the tracked position is already zero, it asks for everything the vault holds of that token against that base.
+- The swap carries a **price limit** taken from your pool's price just before it, so that the average price is no worse than your exit tolerance. It sells what fits. With uneven liquidity it can retry once with a stricter limit, so **asking for more can sell less.**
+- What could not be sold because of price or a failed swap is **carried** (`exitBacklog`) and asked for again only when the leader next sells that token into the same base. **After `CapacityExceeded` (out of gas) nothing is carried,** earlier amounts included.
+- When the leader's tracked position reaches zero and the vault still holds the token, it emits **`ExitResidual`** (not for a token you have removed).
+
+### On-chain containment rules
+
+The vault refuses pools and settings outside these, and nothing can switch the rules off after deployment:
+
+| Rule | Value |
+|---|---|
+| Pool tick spacing | **at least 1,000** |
+| Pool fee | **at least 0.119 percent** |
+| Slippage: exit, buy and per-token | **at most 5 percent** |
+| Base assets over the vault's life, removed ones included | **at most 4** |
+
+With these, **one exit attempt crosses at most one initialized tick,** whatever the liquidity or the price. The rules bound ticks, not gas, and say nothing about buys. Why they exist is explained under Operating caveats.
+
+### Your switches and recoveries
+
+| Control | Effect |
+|---|---|
+| **Exit-only** (`setExitOnly`) | No new buys. Sells still follow the leader out. Buys within the band are still tracked, so exits stay proportional. |
+| **Emergency freeze** (`setEnabled(false)`) | Nothing trades, **exits included.** Fills are still classified and tracked. |
+| **Withdraw** | Always available to the owner, in any state. It moves tokens to you; it does not sell them. |
+| **Position reset** (`resetLeaderPosition`) | Sets the tracked position of one token to zero, the only value it can set. It is the only way to correct a position that is too high. Later sales then ask for everything. **It can leave you holding more than without it,** because a larger request can trip the stricter limit or run out of gas. **Do not use it while exits report `CapacityExceeded`; withdraw instead.** |
+| **Resume buys** (`resumeBuys`) | Clears the failed-swap and realized-loss latches. |
+| **`coverDebt`**, on both contracts | Anyone may call it, sending the money or not, to pay the contract's whole debt from its balance. Proven live on both (proofs 9 and 10). |
+
+### Warnings
+
+- **Reserve warning** (watcher): two thresholds, low and critical, off until set. The watcher checks its balance at the start of every reaction, before that reaction is charged, and also on a withdrawal, `coverDebt` and a threshold change. `ReserveLow` fires once per downward crossing and re-arms after a top-up. **Set now: 1.0 and 0.4 lREACT,** about 25 and 10 leader swaps at the measured cost.
+- **ETH warning** (vault): one threshold, off until set. The vault checks at the start of each delivery, before paying for it, and on a withdrawal, `coverDebt` and a threshold change. So a delivery that takes the balance under the threshold is seen at the next one. **Set now: 0.0002 ETH,** at least about 70 deliveries at the highest fee seen.
+- **A warning is only an event.** Nobody is told unless you watch for it. Balances are checked only when a contract is called, a `coverDebt` that fails for lack of funds also rolls back its own warning, and a contract already in debt may get no call that could warn you.
+
+A **paused** watcher requests nothing, and swaps seen while paused are never replayed. **Retiring** a watcher is permanent.
+
+Ownership of each contract moves in two steps (propose, then accept). The watcher's first owner is set in one step at deployment. **The vault owner and the watcher owner are separate:** whoever owns the watcher can pause or retire it, drain its reserve or change the followed tokens, which cuts or changes your exit signals. Hold and transfer both together.
+
+## Operating caveats
+
+Every limit we know of. `withdraw` always works for the owner.
+
+### Ordinary pools are refused
+
+v1 trades only pools with **tick spacing at least 1,000 and fee at least 0.119 percent.** No standard tier (spacing 1, 10, 60 or 200) can be used. **Why:** a swap pays gas for every initialized tick it crosses. In an internal review, a few extra liquidity boundaries on an exit's path in an ordinary pool made a large exit run out of the callback's gas, so that it sold nothing. Under the rules, an exit's price limit is less than one tick spacing away. The roadmap's bounded-crossing fix would lift this restriction.
+
+### Exits
+
+- **An exit can fill in part, or not at all.** What is left waits for the leader's next sale into the same base, if one comes. A sale into a different base does not retry it.
+- **How much sells at once depends on your pool.** For your whole holding to sell in one sale, keep your own liquidity giving a base-side virtual reserve of **at least 40 times your exposure cap,** down to 10 percent below the price, in a pool with a **fee of at most 1 percent.** The deploy script and `check()` test this at that moment. **The vault enforces neither the depth nor the fee ceiling.** It lapses if you raise caps, remove liquidity, or the token rises from your buy price to about 3.9 times at a 0.3 percent fee, or 2.9 times at 1 percent (computed; tested up to double).
+- **The carried amount can be dropped.** After `CapacityExceeded` the carry is set to zero, and `exitBacklog` reads zero although you still hold more than your share, so **watch those skips.** A third party can cause this and get its liquidity back, in two ways: by forcing a second swap attempt that does not fit in the gas, which needs a holding too large for one sale (the depth rule prevents that while it holds); or by putting one liquidity boundary on the exit's path, which costs about 50,000 more gas and matters only for a token so costly that the exit has less than that to spare, **even under the depth rule.** Keeping the carry instead was rejected: in a test, a position left in place then blocked every later exit.
+- **The exit tolerance is measured against your pool at the moment of the sale,** not against the leader's price. Someone who moves your pool just before an exit can make you sell at a worse price: **the 5 percent tolerance does not bound a sandwich.** The exit band limits how far your pool may be from the leader's price (20 percent by default). One partial sale at 5 percent slippage can move the pool by about 9 percent; if nobody trades it back, the next sale starts from there. With the exit band off and no leader floor (an optional setting, off by default), this is not bounded.
+- **An exit tolerance at or below the pool's total swap fee means no exit can fill.**
+- A tiny sale of a tiny holding can round to nothing (`ZeroSize`); a later sale asks again from the leader's fraction.
+- **The freeze, and removing a token, pool or base, also stop exits** of that position. No `ExitResidual` is emitted for a removed token.
+
+### The record of the leader's position can be wrong
+
+- **Holdings the leader already had are not tracked.** The vault knows only what it has been told since deployment. Tokens the leader got earlier, by transfer or on another venue are invisible to it. A sale from them is measured against the smaller tracked position, so **a small sale can be a full exit for you:** in a test rerun against the current code on 2026-12-01, a 1 percent sale from a holding 100 times the tracked one sold all of the vault's holding (a 0.5 percent sale sold half; with nothing hidden, a 1 percent sale sold about 1 percent).
+- **With a tracked position of zero, any leader sale of the token, however small, asks for your whole holding.**
+- **The position can be too high,** which makes your exits too small. Causes: fake buys within the band, sales the watcher cannot see, and sales that are lost (a paused watcher, either contract in debt, a callback that reverts or runs short of gas, a token no longer followed, a transaction skipped as ambiguous). **After any outage, compare your holdings with the leader's.**
+- **It can be too low.** Someone who pushes your pool outside the buy band just before a callback makes the vault reject a real buy and leave it untracked. Later sales then sell a larger share of your holding.
+- **A rejected fake sale still lowers the position,** so a later small sale can ask for everything.
+- **A refused exit is not remembered once the leader buys again** (exits refused by the freeze, an unsupported pool, the exit band, size, or a token-for-token swap).
+
+### Swaps missed during debt are not queued
+
+If either contract owes a debt, it stops being served. Live, three buys **were never delivered,** including after the debts were paid (still undelivered 17 to 33 minutes later): the one whose charge put the watcher into debt, one made while the watcher was in debt, and one made while the vault was. This is what we observed; Reactive's documentation does not say whether such events are dropped or queued. A debt on the vault's side still costs the watcher its full reaction fee. A missed **sale** leaves the tracked position too high.
+
+### Native ETH is not followed, in either direction
+
+A native-ETH leg has no ERC20 transfer, so the watcher sees one leg and does nothing, with no event. **If the leader sells a token you hold for native ETH, the vault keeps it** and its record stays too high, until you withdraw or reset. In the research sample, only 1 of 102 sales into ETH followed an earlier mirrorable buy of the same token by the same wallet, within one week of data; that is an estimate from a small, windowed sample, not a bound.
+
+### Uniswap v2 and v3 are not covered
+
+The watcher sees only transfers with the Uniswap v4 PoolManager. From a 7-day sample of **23 leader-like wallets on Unichain mainnet, 518 swaps** (November 2026):
+
+| | Share of swaps |
+|---|---|
+| Mirrorable by the current detection rule | **29.7 percent** (154 of 518) |
+| Native-ETH leg | 35.9 percent |
+| Uniswap v3 only | 31.5 percent |
+| Everything else | the rest |
+
+Uniswap v2 was rare: it appeared in 133 of the 39,844 swap transactions in the chain-wide sample windows. The native-ETH and v3 figures were classified under an earlier, stricter rule; under that rule **the median wallet had nothing mirrorable** (14 of the 23 had none), and the median was not recomputed for the current rule. Across 2,400 swap transactions sampled chain-wide, the current rule would mirror 39.5 percent. The sample is thin and its wallets were chosen by behaviour filters, so treat these as indications. **Run the coverage tool on your own leader.**
+
+### Funding and debt
+
+- **Fund the watcher by plain transfer of lREACT to its address.** Do not fund it through the system contract's `depositTo`: that credit is not in the watcher's balance, so the reserve warning cannot see it. (`depositTo` remains a way to revive a contract that is already in debt.)
+- **Check its debt on the system contract,** not only its balance: `cast call 0x8888888888888888888888888888888888888888 "debt(address)(uint256)" $WATCHER --rpc-url $LASNA`. In the live test, one reaction left a debt while the balance stayed untouched, because payment is all or nothing. Withdrawing the reserve removes what charges are paid from.
+- **Fund the vault with ETH** and check its debt on the callback proxy.
+- At the measured cost, 4 lREACT lasts about 100 leader swaps. **Mainnet costs were not measured.**
+- `health()` on the vault has blind spots: the realized-loss flag shows only after a buy has evaluated it, never in exit-only mode, and an unconfigured base reads as healthy with unlimited room.
+
+### Finality, delivery and reorgs
+
+Reactive documents no delivery or ordering guarantee for the logs it passes on. The watcher's logic does not depend on the order of separate transactions, and it ignores an exact repeat of a log; the detection claim above does assume that the logs of one transaction arrive in order.
+
+Reactive also documents no finality or confirmation rule for the chain it watches (its own chain has instant finality). Our measurements show the callback landing about a second after the leader's block, too soon to be waiting for that block to be final. So **the watcher acts on blocks that can still change.** If a leader swap is reorganized away after the vault has mirrored it, the vault keeps a trade that never happened on the leader's side, and its record of the leader is off. A callback already sent is not recalled. Per-trade and exposure caps bound the size of such a buy; they do not remove the risk. This is **open.**
+
+### Callback gas: the corrected figures, and the 800,000 floor
+
+A mirrored trade runs inside the gas of the callback. **The vault receives much less than the watcher requests,** because the request is the gas limit of the whole delivery transaction: its base cost (about 25,300), the proxy's own work before the call (about 32,000) and the proxy's reserve (130,000, read from the proxy; its owner can change it) all come out first.
+
+| The watcher requests | The vault receives |
+|---|---|
+| 800,000 (the deployment) | **about 612,700** (replays of live deliveries) |
+| 650,000 (the watcher contract's minimum) | **about 465,000** (gas probe) |
+
+Earlier versions of this project said 670,000 and 520,000, which left out the first two costs. **The watcher's 650,000 minimum is too permissive:** about 465,000 does not fit two measured two-attempt exits (472,000, and 519,500 with mock tokens and a protocol fee), and with the demo tokens leaves about 40,000 to spare. **The deploy script refuses any request below 800,000,** in every live step including `check()`. The contract itself still accepts 650,000 to 900,000, so a watcher deployed another way is not protected. The vault keeps 200,000 of what it receives for its own bookkeeping.
+
+### Tokens and pools
+
+- **Allowlist only tokens that have passed the gas probe.** A token with a costly transfer may not fit; it then shows as `CapacityExceeded`, which does not count toward the failed-swap latch.
+- **No fee-on-transfer or rebasing tokens.** A fee-on-transfer token can be bought but not sold, and a token that rebases down leaves the vault's ledger above its balance. Only `withdraw` recovers either. The tools do not detect them.
+- A token must have the **same decimals on both chains** (the vault checks).
+- v4 pools only, and the vault's own pools are hookless.
+- **Your own limits matter.** Keep the realized-loss limit (`maxDrawdown`) above zero: a leader who also provides liquidity in your pool can otherwise cycle the vault through trades and collect its fees. A very large per-trade cap, used to switch the cap off, makes every banded buy untracked and skipped.
+- The 25 percent buy floor moves with your pool. A malicious leader, together with someone who has moved your pool, could still get you a bad buy within your caps.
+- **Every cap is per base.** With two bases, the vault can hold twice one exposure cap. A carried amount is retried only through its own base.
 
 ## Choosing a leader
 
-**Run the coverage report on a wallet before you follow it** (`tools/leader_coverage.py`, see Tools). Mooch sees only part of what a wallet does, and in an earlier 7-day sample of 23 leader-like Unichain wallets the median wallet had no swap it could mirror.
+**Run the coverage report on a wallet before you follow it** (`tools/leader_coverage.py`, see Tools).
 
 ### The leader must trade, not provide liquidity, in your configured pairs
 
-The watcher reads only the leader's own two transfers with the PoolManager: one token out and a different token in, in one transaction. It does not read the pool's swap log. So a liquidity operation that nets to exactly two such transfers looks the same as a swap, and your vault may follow it as one. A leader who also provides liquidity to your local pool can in addition move that pool around your buys and sells and collect your fees. **Do not follow a wallet that adds or removes liquidity in a pool of any configured pair.** The vault's reference band and drawdown stop limit the damage; they do not remove it.
+The legs-only rule cannot tell a liquidity operation that nets to two transfers from a swap, so your vault may follow it as one. A leader who also provides liquidity to your pool can in addition move it around your buys and sells and collect your fees. **Do not follow a wallet that adds or removes liquidity in a pool of any configured pair.** The bands and the realized-loss limit reduce the damage; they do not remove it.
 
-**The coverage tool answers NO-GO for such an operation in a Uniswap v4 pool on the leader's chain whenever it can tie it to the leader:** the leader sent the transaction; or the PoolManager was paid by or paid the leader in it; or it changed a PositionManager position that the leader owns, or minted, moved or burned in the window. It finds the last even when nothing of the leader's moves, by reading every liquidity change in the pair's pools. **What it cannot do:**
+**The coverage tool answers NO-GO for such an operation in a Uniswap v4 pool on the leader's chain whenever it can tie it to the leader:** the leader sent the transaction; or the PoolManager was paid by or paid the leader in it; or it changed a PositionManager position that the leader owns, or that the leader minted, moved or burned in the window. It finds that last case even when nothing of the leader's moves, by reading every liquidity change in the pair's pools. **What it cannot do:**
 
 - tie to the leader a change made through another router or a contract, sent by someone else, that pays the leader only indirectly or not at all. If the leader's tokens move in that transaction the data counts as partial (never GO); if nothing of the leader's moves, it is not seen;
 - search a hooked or unusual-fee pool of the pair that no transaction of the leader's in the window shows;
 - see positions held through someone else's contract (such as a liquidity manager), or one that was not touched in the window;
 - check **your destination chain.** It reads only the leader's chain, so whether the leader provides liquidity to your local pool is **not** checked.
 
-It can also say NO-GO wrongly, for instance when a hook changes liquidity inside the leader's own swap, or when one bundled transaction holds both the leader's swap and someone else's liquidity change.
+It can also say NO-GO wrongly, for instance when a hook changes liquidity inside the leader's own swap, or when one bundled transaction holds both the leader's swap and someone else's liquidity change. It reads who owns a position as of now, so for an old window it can misjudge a position that has changed hands since.
 
-### What can be mirrored (the coverage limits)
+### What can be mirrored
 
 A leader transaction is **mirrorable** only if, counting just the tokens the watcher follows (your bases and tokens):
 
 - the leader's wallet sends **exactly one** transfer of one token **directly to** the Uniswap v4 PoolManager and receives **exactly one** transfer of a different token **directly from** it;
 - exactly one of the two is a configured base, the other a configured token.
 
-Multi-hop v4 routes count, because the PoolManager nets the middle tokens to zero. These are **not** mirrored: a swap with a native-ETH leg (there is no ERC20 transfer for it); a swap on Uniswap v2 or v3, or any other venue; a route where the leader's tokens go through a router, custody contract or adapter before the PoolManager; more than one followed transfer on a side (the result then depends on delivery order); a token-for-token or base-for-base exchange. A swap in a hooked pool on the leader's chain is mirrored, but your hookless local pool may price it differently.
-
-**What this means for exits matters most.** If the leader sells a token you hold by a route Mooch cannot see, or just moves it to another wallet, your vault keeps it, and its record of the leader's position stays too high until you `withdraw` or reset it.
-
-The detection rule says nothing about price. The vault can still skip a mirrorable trade: its reference and exit bands, slippage floors, caps and gas limit all apply.
+A swap in a hooked pool on the leader's chain can be mirrored, but your hookless pool may price it differently. **What this means for exits matters most:** if the leader sells a token you hold by a route Mooch cannot see, or just moves it to another wallet, your vault keeps it. A mirrorable trade can still be skipped by the vault's bands, floors, caps or gas limit.
 
 ### The verdict
 
-The tool applies these thresholds. **It never says GO on partial data:** a window shorter than 7 days, a failed or skipped request, a transaction limit that cut the list short, or a pool it could not identify.
+The tool applies these thresholds. The figure of 8 swaps comes from the project's selection rule and the 120 seconds from the coverage research; the share and trade-size thresholds are judgement calls. **It never says GO on partial data:** a window shorter than 7 days, a failed or skipped request, a transaction limit that cut the list short, or a pool it could not identify.
 
 **NO-GO,** from any amount of data, because more data cannot undo it:
 
@@ -104,161 +412,165 @@ The tool applies these thresholds. **It never says GO on partial data:** a windo
 - less than **80%** of its swaps are mirrorable;
 - it sold or moved away a followed token by a route Mooch cannot see (a **missed exit**);
 - any mirrorable swap went through a hooked pool;
-- its median trade is more than **1%** of the base side of the origin pool's active liquidity (large trades move that pool, and your buys are priced against your own);
+- its median trade is more than **1%** of the base side of the origin pool's active liquidity;
+- it provides liquidity in a pool with a base asset, when no pairs were given;
 - from data short of 7 days: it has fewer than 8 mirrorable swaps, or the bot pattern.
 
-**GO** otherwise. GO means only that the coverage rule is met in that window. It is not a statement that the leader trades well, and a window's coverage does not predict the next one.
+**GO** otherwise. GO means only that the coverage rule is met in that window. It does not say that the leader trades well, and one window does not predict the next.
 
 ### New tokens need the gas probe
 
-A mirrored swap runs inside a callback with a fixed gas allowance, and a token with a costly transfer may not fit. **Before you allowlist a new token, run `tools/gas_probe.py --candidate <token>`** and allowlist it only if every case fits (see Tools and Operating caveats). The probe measures the token as it is at one block; an upgradeable token can get costlier later.
+**Before you allowlist a new token, run `tools/gas_probe.py --candidate <token>`** and allowlist it only if every case fits. The probe measures the token as it is at one block; an upgradeable token can get costlier later.
 
 ## Tools
 
-All three are read only, use only Python's standard library, and read no key.
+The gas probe and the coverage tool use only Python's standard library. None of the three tools sends a transaction or needs a key. Forge loads any `.env` file in the project folder by itself.
 
 ### Gas probe
 
-```
+```bash
 python3 tools/gas_probe.py                          # the deployed test tokens
 python3 tools/gas_probe.py --candidate 0xTOKEN      # also a new token (--candidate-fee, --candidate-spacing)
 ```
 
-It pins a Base Sepolia block (`--block`, default 20 behind the head), reads the proxy's reserve from the live chain, and sends each case **through the real proxy** with a transaction gas limit equal to the watcher's request (`--request`, default 800,000), so the vault receives what it would receive live. This method reproduces the gas a live delivery gave the vault exactly. The vault is a new one built from this repository; the PoolManager, the proxy and the test tokens' pool are the deployed ones. Cases: the first buy, a later buy, a proportional exit, a full exit, a full exit with one tiny third-party position on its path, and the same with four bases all holding the token and every exit feature on. For each it prints what the vault receives, the least it needs, and the headroom.
+It pins a Base Sepolia block, reads the proxy's reserve from the live chain, and sends each case **through the real proxy on a fork** with the watcher's request as the transaction's gas limit (`--request`, default 800,000), so the vault receives what it would receive live. This method reproduced the gas that a live delivery gave the vault exactly. The vault in the probe is a new one built from this repository.
 
-For a candidate it uses the token's pool against the test base at the given fee and spacing if one exists, otherwise it creates one on the fork, and adds liquidity there if the pool is too shallow. It sets balances directly on the fork, so a token whose balances cannot be set that way cannot be probed, which is not a pass. **Exit code: 0 every case fits; 1 a case does not fit; 2 the probe could not complete.** It needs Foundry, and Forge loads any `.env` in the project folder. It does not check fee-on-transfer or rebasing behaviour, or the price impact of a buy.
+Six cases: first buy, later buy, 25 percent exit, full exit, full exit with one tiny third-party position on its path, and the same with four bases all holding the token and every exit feature on. On 2026-12-01 the demo token needed at most **424,511** (the first buy) and **405,785** for the worst exit, of about 612,700. WETH and USDC, tried as candidates in pools created on the fork, also fit. **Exit code 0: every case fits. 1: a case does not fit. 2: the probe could not complete, which is not a pass.** It does not check fee-on-transfer or rebasing behaviour, or the price impact of a buy.
 
 ### Leader coverage
 
+```bash
+python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --base 0xBASE --token 0xTOKEN --days 7
+python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --days 7      # survey: never GO
+python3 tools/leader_coverage.py --load saved.json                                  # offline, from --save
 ```
-python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --base 0x.. --token 0x.. --days 7
-python3 tools/leader_coverage.py --network unichain --leader 0xWALLET --days 7          # survey: never GO
-python3 tools/leader_coverage.py --load saved.json                                      # offline, from --save
+
+`--network` is `unichain` or `unichain-sepolia`; the window is `--hours`, `--days` or `--from-block` with `--to-block`. `--base` and `--token` repeat. It prints counts by kind of transaction, missed exits, liquidity operations, hooked pools, cadence, trade size against the origin pool, pairs never traded, and the verdict above. It judges the **shape** of each swap, not whether Mooch would have delivered or filled it, and sees only transactions that move the leader's ERC20 tokens or positions, plus the liquidity changes it searches for. Seven days is about 1,800 log queries on the public RPC, plus one or two for each liquidity change found. **Exit code 0 GO, 1 CAUTION, 2 NO-GO, 3 could not run.**
+
+Checked on our own testnet leader, it found exactly the 32 swaps our records show for that window and classed all of them as mirrorable. Three of them are swaps that were deliberately missed during debt: shape is not delivery.
+
+### `check()`
+
+`check()` reads all three chains and prints **GO** or stops with the first **NO-GO** reason. It needs no key: give the deployer's public address as `DEPLOYER_ADDRESS`. For this deployment:
+
+```bash
+DEPLOYER_ADDRESS=0x4E913316596C819bb4b95F4432739bb63BDCe422 \
+LEADER=0x17a8DC98599cE1f18183EE40215BA8927b7218Cb \
+WATCHER=0x688565A4B5ED88b1999305Bdd3B47a290767575c \
+VAULT=0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8 \
+ORIGIN_CHAIN_ID=1301 DEST_CHAIN_ID=84532 REACTIVE_CHAIN_ID=5318007 TOKEN_DECIMALS=18 \
+ORIGIN_POOL_MANAGER=0x00B036B58a818B1BC34d502D3fE730Db729e62AC \
+ORIGIN_BASE=0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213 \
+ORIGIN_TOKEN=0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2 \
+ORIGIN_POOL_FEE=3000 ORIGIN_POOL_TICK_SPACING=60 \
+POOL_MANAGER=0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408 \
+LOCAL_BASE=0x5E0D986Ea61693b394f16D2344F0d23bA25b697d \
+LOCAL_TOKEN=0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03 \
+LOCAL_POOL_FEE=3000 LOCAL_POOL_TICK_SPACING=1000 \
+CALLBACK_PROXY=0x476F44b11F5C942c58f4c8E3d0300E5710743585 \
+BASE_SEPOLIA_RPC=https://sepolia.base.org \
+UNICHAIN_SEPOLIA_RPC=https://sepolia.unichain.org \
+LASNA_RPC=https://lasna-rpc.rnk.dev/ \
+forge script script/MoochDeploy.s.sol:Live --sig "check()" --ffi
 ```
 
-`--network` is `unichain` or `unichain-sepolia`; the window is `--hours`, `--days` or `--from-block`/`--to-block`. It reads every transaction in the window in which the wallet sent or received an ERC20 token, and prints the counts by category, the missed exits, liquidity operations, hooked pools, cadence, trade size against the origin pool, configured pairs never traded, and the verdict by the rule above. With configured pairs it also reads every liquidity change in their pools in the window, and attributes each (`--max-liquidity-events`, default 5,000; beyond it the data is partial). It judges the **shape** of each swap, not whether Mooch would have delivered or filled it. The public RPCs allow 1,000 blocks per log query, so 7 days is about 1,800 queries, plus one or two for each liquidity change found. **Exit code: 0 GO, 1 CAUTION, 2 NO-GO, 3 could not run.**
+It last returned `GO: bound and consistent across all three chains`. The first build is slow: about 13 minutes on our machine. The pools are public testnet pools, so a later NO-GO can simply mean that someone traded or changed one: for example a price gap above 1.5 percent. It also fails if the watcher holds less than 0.5 lREACT.
 
-Tests for both: `python3 -m unittest discover tools/tests` (offline).
+**It checks:** the binding and the owner on both sides; the leader, chain ids and callback gas; that the watcher follows exactly the declared bases and the token; every declared base, with every limit equal to the deploy defaults; the vault's own list of bases; that each local pool meets the containment, depth and fee rules; that each origin pool exists; and each pair of pools' price gap. **It does not check:** the bands, the on/off and exit-only switches, the vault's ETH and warnings, the watcher's warnings, pending owners, the version or the bytecode. A pool for a token that is neither watched nor declared cannot be listed from the vault's state (it cannot trade while the watcher does not follow the token); setting `VAULT_FROM_BLOCK` to the vault's deployment block, 65995444, makes `check()` search the logs for those too, which gets slower as the vault ages.
 
-### More than one base
+**More than one base.** The deploy script takes up to four (`ORIGIN_BASE_2` and `LOCAL_BASE_2` up to `_4`; see `.env.example`), which must share their decimals and the default limits. `check()` over four bases has been tested **locally only**, and the deploy steps themselves have **not** been run with more than one base. Rehearse on forks first.
 
-The deploy script takes up to four bases (`ORIGIN_BASE_2`/`LOCAL_BASE_2` to `_4`, see `.env.example`), each with its own pool against the one token on both chains. `watcher()` follows all of them, `vault()` configures all of them with the default limits, and `align()` moves one pool at a time (`ALIGN_BASE`). All bases must share `TOKEN_DECIMALS` and the default limits, whose amounts suit an 18-decimal base worth about one WETH; the script refuses a vault whose base needs anything else.
+## Testing and review
 
-`check()` verifies **every** declared base and its pools, reads the vault's own list of bases from its storage and refuses an active base that is not declared, and refuses any other active pool for a watched token. A pool of a token that is neither watched nor declared cannot be listed from contract state; it cannot trade, because the watcher does not report that token. To have `check()` look for those too, set `VAULT_FROM_BLOCK` to the vault's deployment block: it then reads the vault's whole log history, which on the public Base Sepolia RPC takes one query per 200 blocks (about 43 seconds of chain time). `check()` needs no key: set `DEPLOYER_ADDRESS`.
+### Tests
+
+| What | Result on the current tree |
+|---|---|
+| Foundry suite, fork tests included | **556 passed, 0 failed, 3 skipped** (the 3 are the gas probe's, which run only through the tool) |
+| Python tool tests | **57 passed** |
+
+The suite includes unit and integration tests against a real Uniswap v4 PoolManager, crafted adversarial transactions (netted liquidity operations, donations, hostile hooks) run both locally and on a Base Sepolia fork, and fork tests with the deployed test tokens. The fork tests use public RPC endpoints, and most read the latest block, so they can fail for network reasons: the first full run of the final tree had 2 failures, both after the public RPC reset the connection; the second run, with nothing changed, was green. Some older fork tests still hand the vault 520,000 gas as the least it receives, which is more than a 650,000 request really delivers.
+
+**Invariants.** One stateful invariant test checks six properties of the vault against a real PoolManager after random sequences of 16 kinds of action: inventory never exceeds the token balance; tokens leave only to the owner, to the pool in a swap, or as callback gas; the tracked position follows the stated rules; no leader transaction is mirrored twice; cost accounting stays consistent; only the authorized path changes anything. **640 runs of depth 500, 320,000 calls, no reverts, no breach.** Eight bugs planted on purpose in a copy were all caught. It does not cover the watcher, the caps, ownership transfer, unusual tokens or hooked pools, and no symbolic checks were done. A bounded random search is evidence, not proof. Building it led to finding, by reading the code, one gap that was then fixed by classifying first.
+
+**Mutation runs.** At each pass, hand-written mutants of **the lines that pass changed** were run against selected tests, mostly without the fork and invariant tests. This is not mutation testing of the whole code.
+
+| Pass | Killed | Notes |
+|---|---|---|
+| Legs-only detection, crafted gate | 29 of 31 | 2 equivalent; two test gaps found and closed |
+| Fixes after that gate | 28 of 28 | |
+| Vault pass, buy path | 35 of 36 | 1 equivalent |
+| Watcher pass | 29 of 29 | |
+| Partial-exit pass | 40 of 42 | 2 equivalent in normal use; 4 first-run survivors were real test gaps, then closed |
+| Containment pass | 36 of 36 | one first-run survivor closed with a new test |
+| On-chain enforcement pass | 27 of 27 | |
+| Last contract and deploy-script fixes | 18 of 18 | |
+
+The deploy-script work after the deployment and the tools were not mutation tested.
+
+### Review
+
+**The code is not audited. It was reviewed internally.**
+
+- **Adversarial reviews** of the watcher, the vault, the legs-only design and its crafted gate, taking an attacker's view. Among other things they found that the exit tolerance does not bound a sandwich, that reorgs are an open risk, and that a leader's own liquidity operations can fake a swap.
+- **Three later review passes** before the deployment:
+
+| Review pass | Main findings | What happened |
+|---|---|---|
+| Batch review of the new vault and watcher features | High: a large exit could sell nothing and strand the holding. Medium: a token-for-token sale did not lower the position | Both changed: partial exits, position tracking. Lower findings documented above |
+| Review of that fix pass | High: a few extra ticks could make exits run out of gas | The containment rules, later enforced on-chain |
+| Final check before the deployment | No High or Critical. Medium: with 8 bases a whole callback could revert. Medium: added liquidity can make a carried amount be dropped. Two Low in the deploy script | Bases capped at 4. The dropped carry was kept and documented. Script fixed |
+
+**No review pass covered:** the last contract change before deployment (the cap of 4 bases) and the script fixes made with it; the operations scripts; the programs that ran the redeploy, the proofs, the checks on them and the soak; and anything built after the deployment, including these tools. The reviews showed several earlier claims made during the build to be wrong, mostly because the tests behind them could not fail.
+
+## Roadmap
+
+**None of this is built.**
+
+- **Bounded tick crossing, first,** because it would lift the v1 pool restriction. Bound how many initialized ticks one sale may cross, inside the swap, so that an exit always sells something and its gas is bounded on any pool. It does not fit the current vault: prototypes added 1,801 to 2,310 bytes, and the vault is 460 bytes under the contract size limit. It needs a separate linked contract or a restructured vault, and its own review.
+- **Fan-out.** One watcher per leader, vaults that register themselves through an event on their own chain, on several destination chains. It rewrites how a vault trusts a watcher. The open question is who pays the shared watcher's lREACT; leader sponsorship is the candidate. Today's one-to-one pair is the building block.
+- **Leader-goes-dark switch, using Reactive's Cron events.** After a long silence, move the vault to exit-only. Off by default, because a leader who is holding is not gone. First needs a measurement that cron subscriptions work and what they cost. Selling automatically would come later, if at all.
+- **Stale-signal guard.** Skip a buy whose callback arrives too long after the watcher saw the swap. It depends on whether the watcher's timestamp can be trusted, and changes the callback, so it needs a new deployment.
+- **Copy ratio.** Scale every buy to a fraction of the leader's size before the caps.
+- **Owner unwind.** An owner-only sale of one holding on the vault's pool with the owner's own minimum price, for a position that no later leader sale will clear. Deferred, because it adds a new way for a funds contract to trade.
+- **On-chain leader track record.** A separate reactive contract that computes a leader's realized result from the same two transfers, without touching the vault.
 
 ## Layout
 
 ```
-src/MoochVault.sol            follower's vault (Base), a Reactive callback target
-src/MoochWatcher.sol          reactive contract (Lasna): detection, corroboration, callback request, owner lifecycle
-src/interfaces/               IMoochVault (shared callback ABI), IERC20Min
-src/libs/V4Swapper.sol        exact-input swap through the v4 PoolManager (unlock, settle, take)
-src/libs/SafeTransfer.sol     ERC20 transfer tolerant of tokens that return nothing
-test/                         unit and integration tests against a real v4 PoolManager
-test/probe/                   the gas probe's fork measurements (skipped unless run by tools/gas_probe.py)
+src/MoochVault.sol            the follower's vault (Base), a Reactive callback target
+src/MoochWatcher.sol          the reactive contract (Lasna): detection, callback request, warnings, owner controls
+src/interfaces/               the shared callback interface and a minimal ERC20 interface
+src/libs/                     exact-input v4 swap; ERC20 transfer that tolerates tokens returning nothing
+script/MoochDeploy.s.sol      deploy, bind, align and check()
+script/Mooch*Ops.s.sol        the single transactions used for the redeploy, the live proofs and the soak
+test/                         unit, integration, invariant and fork tests
+test/probe/                   the gas probe's measurements (run through tools/gas_probe.py)
 tools/                        gas_probe.py, leader_coverage.py, vault_tokens.py (used by check()), and their tests
-test/utils/                   mock tokens, mock Reactive system contract, test router, fixtures
-script/                       MoochDeploy.s.sol: deploy, bind, align and readiness check (`Live` entry points)
-lib/                          vendored dependencies, see below
+lib/                          vendored dependencies
 ```
 
 ## Build and test
 
-```
+```bash
 forge build
-forge test        # add -vv to see the action tables and gas figures
+forge test                                      # fork tests are skipped unless their RPC variables are set
+python3 -m unittest discover tools/tests        # offline
 ```
 
-Foundry 1.9.0. Solc is chosen per file (`auto_detect_solc`): the project compiles with 0.8.30, and v4-core's `PoolManager` pins 0.8.26, so tests deploy it from its compiled artifact (`test/utils/PoolManagerImport.sol`).
+Foundry 1.9.0. The fork tests read `BASE_SEPOLIA_RPC` and `LASNA_RPC`; one older fork test file needs an RPC that still serves Base Sepolia block 65995054. Solc is chosen per file: the project compiles with 0.8.30, and v4-core's `PoolManager`, used by the tests, pins 0.8.26.
 
-## Dependencies
+To deploy your own pair, follow the order and variables in `.env.example`. The script does not create pools, and the vault starts disabled.
 
-Vendored under `lib/` so the project compiles and tests as is. No git commands were used to fetch them. Convert them to git submodules at these exact versions:
+## Dependencies and license
 
-| Library | Repository | Version | Vendored |
-|---|---|---|---|
-| reactive-lib-omni | https://github.com/Reactive-Network/reactive-lib-omni | commit `3ade0dcf1d27e67e5783ef807e73a1b9e0c0cce8` | `src/` |
-| v4-core | https://github.com/Uniswap/v4-core | commit `bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6` | `src/`, `licenses/` |
-| forge-std | https://github.com/foundry-rs/forge-std | tag `v1.17.0` | `src/` |
-| solmate | https://github.com/transmissions11/solmate | commit `89365b880c4f3c786bdd453d4b8e8fe410344a69` | `src/auth/Owned.sol` only |
+Vendored under `lib/`:
 
-Notes for the conversion:
-
-- Remappings (already in `foundry.toml`): `reactive-lib-omni/=lib/reactive-lib-omni/src/`, `v4-core/=lib/v4-core/src/`, `forge-std/=lib/forge-std/src/`, `solmate/=lib/solmate/`.
-- solmate is needed only because v4-core's `PoolManager` inherits `Owned`; it is used by tests, not by `src/`.
-- v4-core carries mixed licenses (BUSL-1.1 for core contracts, MIT for most interfaces and libraries); see `lib/v4-core/licenses/`. This project imports only interfaces and libraries from v4-core in `src/`.
-- The project's own files carry `SPDX-License-Identifier: UNLICENSED` as a placeholder; choose a license before publishing.
-
-## Network addresses
-
-Taken from Reactive's and Uniswap's official docs (re-verify before use): Lasna system contract `0x8888888888888888888888888888888888888888`; callback proxy on Base Sepolia `0x476F44b11F5C942c58f4c8E3d0300E5710743585`; Uniswap v4 PoolManager on Unichain Sepolia `0x00b036b58a818b1bc34d502d3fe730db729e62ac` and on Base Sepolia `0x05E73354cFDd6745C338b50BcFDfA3Aa6fA03408`. Deployment configuration is read from the environment by `script/MoochDeploy.s.sol` (see `.env.example`).
-
-## Live testnet evidence
-
-A real leader swap on Unichain Sepolia was mirrored on Base Sepolia through the Reactive network, with no mock in the path. This is the final hardened build: buys must clear both the leader-ratio floor and a wide local-spot floor, and a pool sitting at its price limit is reported as a market skip that does not count toward the failure-streak breaker. Limits, stated once: testnet; mock ERC20 tokens in private pools; one leader; three events, not a soak.
-
-### Deployment
-
-| What | Chain | Address |
+| Library | Repository | Version |
 |---|---|---|
-| MoochWatcher | Reactive Lasna (5318007) | `0x223ab1deF23D14f4AF30A56D5fD808d069A38c03` |
-| MoochVault | Base Sepolia (84532) | `0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD` |
-| Leader | Unichain Sepolia (1301) | `0x17a8DC98599cE1f18183EE40215BA8927b7218Cb` |
-| Base token SUB / traded token SUA | Unichain Sepolia | `0x7Fa0E1eE620A88dE5b52c7D8c0f1C022D2D5b213` / `0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2` |
-| Base token SBB / traded token SBA | Base Sepolia | `0x5E0D986Ea61693b394f16D2344F0d23bA25b697d` / `0x7c0b807dCfA364b26AA9ADa1EAd6F048b2A1da03` |
-| Leader router | Unichain Sepolia | `0xf587f73dd937EA4C0f1A1baB7Cc804dA52464c7A` |
+| reactive-lib-omni | https://github.com/Reactive-Network/reactive-lib-omni | commit `3ade0dcf1d27e67e5783ef807e73a1b9e0c0cce8` |
+| v4-core | https://github.com/Uniswap/v4-core | commit `bea7f6d1c11cd5dc4f0d5151ffa37a1c239feee6` |
+| forge-std | https://github.com/foundry-rs/forge-std | tag `v1.17.0` |
+| solmate (`src/auth/Owned.sol` only, used by the tests through v4-core) | https://github.com/transmissions11/solmate | commit `89365b880c4f3c786bdd453d4b8e8fe410344a69` |
 
-Both pools are hookless v4 pools at fee 3000 and tick spacing 60 on the PoolManagers listed above, price-aligned before binding. Deployment transactions: watcher deploy `0x13509c8dee3779ee76b9776a10ac98f299db02e80800015aec862f127aebd562` (Lasna, block 8730101, funded with 6.0 lREACT); vault create `0x9b282f7d3d7b3b54d56267487a7abaa585781073631d3899b4a0fb92b2c47689` and token configuration `0x67d128e3c7746114ec65def939659133172ec17c1e4dd0fc359e31577d492a33` (Base, block 60829852); bind `0xa201414c1ae5577d8f627d57ea72d8f8d8478a4b99bc747e4cbff9d71bef5662` (Lasna, block 8730278). The optional per-token cap and exit leader-ratio floor are left off (0) in this deployment.
-
-An earlier pair of the same contracts (before the final hardening) was retired: its watcher at `0xCa8567C69db480b00Bc5D805acD03770F0cD0162` was retired with `retire()`, which unsubscribes and pauses it, and its reserve was then reclaimed with a separate `withdrawReserve` call; its vault at `0x49633c99C58952637fB551EF301ADC3E399b8a8C` was emptied with `withdraw`.
-
-### Proof of life
-
-| Event | Unichain Sepolia | Reactive Lasna | Base Sepolia |
-|---|---|---|---|
-| Mirrored buy | leader swap `0x953d2f5693ad00a96f3cb95612e842b07cee98921d52f6dfea741e262091f413` (block 68235854) | watcher reaction `0x08746f8216b226a5950e3eeba8cdd72e2dc011fb7e1ae14a5e7c9b5bcaf5d1c5` (block 8730539) | vault mirror `0x236e30140ea055546248049fe1023f65a29e28b297ba34a5bbe6cad67ac0b1e4` (block 60832073) |
-| Proportional exit | leader sell `0x0e458fcf510238eaab4a631a12010358a8885d3a995c6ab291b6a9152313dd6b` (block 68235895) | watcher reaction `0xdc4427ae471390fde94802d0307bc8427b113dec18dacb157db42983c7726eca` (block 8730579) | vault mirror `0x4829fc7abab4ee99ffb3dc886c0df63d5371b43498ca7024bdb5fcdb6d0e49f4` (block 60832281) |
-| Dust, no reaction | transfer of 1,000 wei SUA to the leader from a non-PoolManager sender `0xe82b33d5f5ad572ce4d4312fcd2687354879da50ce2df01b5ea8245b3a8d6493` (block 68235935) | none; watcher reserve unchanged | none; no vault event, balances unchanged |
-
-- **Buy:** the leader put in 0.005 SUB and received 4,647,863,850,903,092 SUA. The vault spent 0.005 SBB and received 4,647,863,850,903,092 SBA, and recorded the leader's position as the same amount.
-- **Exit:** the leader sold 2,323,931,925,451,546 SUA, exactly half of its tracked position. The vault sold 2,323,931,925,451,546 SBA, exactly half of its own inventory, released 2,500,000,000,000,000 of 5e15 cost basis and struck a realized PnL of -8,978,727,100,460 wei. Exposure fell from 0.005 to 0.0025.
-- **Dust:** over about 100 seconds the watcher reserve stayed at exactly 5,886,081,800,000,000,000 wei, with no `SwapDetected`, no vault event and no callback request naming the vault. The Reactive network never delivered the transfer, because it matches no pinned subscription.
-
-### Headline metrics
-
-- End-to-end latency from leader swap to vault mirror: about 1 to 2 seconds (block timestamps, one-second resolution: 1 second for the buy, 2 for the exit).
-- Minimum-output margin on the buy: the effective floor was the leader's fill ratio less 3%, 4,508,427,935,375,999, and the vault received 3.1% above it. The wide local-spot floor (75% of the pool's own spot quote, about 3.51e15) was slack, as designed.
-- Reactive cost: about 0.057 lREACT per leader swap (watcher reserve 6.000 to 5.943 for the buy, 5.943 to 5.886 for the exit).
-- Callback cost: about 2.5e-6 ETH for the buy and 1.7e-6 ETH for the exit, paid from the vault's balance; proxy debt stayed 0. The buy's delivery transaction used 372,477 gas of a 650,000 limit (248,717 for the exit).
-
-### Soak: the risk controls under sequence
-
-After the three single proofs, a driver sent a designed sequence of leader swaps at the live pair while a separate monitor watched all three chains and matched each leader transaction to the vault's own event. The driver ran in three segments because it stops on its first anomaly and does not retry. It stopped three times, each time for a reason in the driver or its checks and none in the vault: a reorg check that compared only the block hash (run 1), a leader transaction that ran out of gas because two burst legs shared one gas estimate (run 2), and its final align step landing at a 20.12 bps price gap against a strict 20 bps target (run 3). The driver now sizes each swap's gas separately with headroom. The vault finished flat, confirmed directly on chain: inventory, leader position, exposure and cost basis all 0, proxy debt 0, no latch. Across the whole log, 22 leader swaps were observed and all 22 matched their declared outcome with every invariant holding (one burst leg was matched by hand after the stop; the full log and per-swap table are kept in the project notes, not here). Each leader transaction produced exactly one `Mirrored` or `Skipped` event, with no duplicates and none missing. This is a count, not a reliability claim: 22 of 22 puts the 95 percent upper bound on a failure rate at roughly 14 percent.
-
-- **Exposure ceiling:** five 0.01 buys filled the 0.05 ceiling, and a sixth was skipped as `ExposureExceeded`.
-- **Rolling-window buy cap:** with exposure room free but the window spent, a 0.01 buy and a burst of two 0.005 buys sent one to two seconds apart were all skipped as `WindowCapExceeded`, one outcome each. After the window rolled, buying resumed.
-- **Minimum buy:** a 0.00005 buy was skipped as `BelowMinBuy`.
-- **Guard trip:** a foreign swap opened a price gap, and the next leader buy was skipped as `GuardTripped`. The failure streak stayed 0 and the breaker did not latch.
-- **Per-trade-cap clip:** a leader buy of 0.015 was mirrored as a 0.01 spend with `clipped` true.
-- **Proportional exits:** exits of 25 percent, then one third of the remainder, and 50 percent of the leader's tracked position were each mirrored as exactly the same fraction of the vault's own inventory.
-- **Full exit to zero:** the leader sold its whole tracked position and the vault sold its whole inventory, taking inventory, cost basis, exposure and leader position to exactly 0.
-- **InsufficientInventory:** a leader sell with nothing tracked was skipped as `InsufficientInventory`.
-- **Latency:** leader swap block to vault mirror block was p50 1 s and p95 2 s, max 2 s, over 21 swaps (block timestamps, one-second resolution).
-- **Callback gas:** 119,989 to 339,030 gas, median 231,701, against the 650,000 limit.
-- **Cost:** about 0.057 lREACT per leader swap (0.0572 at most). A swap by a non-leader on the watched pool cost 0.0237 to 0.0257 lREACT and produced no vault event. The watcher reserve went from 5.886 to 4.560 lREACT over the whole soak, 1.326 consumed.
-
-**Finality observation.** About ten minutes after each swap the driver re-read the leader transaction on Unichain Sepolia. In all 22 re-checks the transaction was intact: same block height, status success, same leader amounts. In 14 of the 22, the hash of that block had changed since the first read, a block the transaction was still in. The first of these stopped the driver in run 1, because that check originally compared the block hash alone; it was then split into transaction integrity (a failure still stops the run) and block hash (a change is counted). No swap was ever dropped or altered. This fits the finality caveat above as corroboration: the hash a client sees seconds after inclusion is not always the hash the block ends with, so reacting near the origin head means reacting to data that can still be rewritten. We read it as consistent with preconfirmed blocks being replaced by the sealed block at the same height, but that explanation is our inference and Reactive's finality behavior is still unconfirmed. These runs saw no leader swap reorganized out, which says nothing about their absence in general, so the risk stays open.
-
-### Verify it yourself
-
-Read-only commands, public RPCs only (Base Sepolia `https://sepolia.base.org`; use the Lasna and Unichain Sepolia RPCs from their official docs):
-
-```
-cast call 0x223ab1deF23D14f4AF30A56D5fD808d069A38c03 "vault()(address)" --rpc-url $LASNA_RPC
-cast call 0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD "_CALLBACK_SENDER()(address)" --rpc-url https://sepolia.base.org
-cast call 0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD "leaderPosition(address)(uint256)" 0xe5dCdD46D3AbB8e79405eB356e62926fdb6a94B2 --rpc-url https://sepolia.base.org
-cast receipt 0x236e30140ea055546248049fe1023f65a29e28b297ba34a5bbe6cad67ac0b1e4 --rpc-url https://sepolia.base.org
-cast receipt 0x4829fc7abab4ee99ffb3dc886c0df63d5371b43498ca7024bdb5fcdb6d0e49f4 --rpc-url https://sepolia.base.org
-```
-
-The first call returns the vault and the second returns the watcher, which shows the two contracts are bound to each other. The `Mirrored` event in each Base receipt carries the leader's Unichain transaction hash, which links the mirror back to the swap above. The Base RPC limits `eth_getLogs` to 200 blocks per query.
+v4-core carries mixed licenses (BUSL-1.1 for core contracts, MIT for most interfaces and libraries); see `lib/v4-core/licenses/`. `src/` imports only interfaces and libraries from it. The project's own files carry `SPDX-License-Identifier: UNLICENSED` as a placeholder: **no license has been chosen yet.**
