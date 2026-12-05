@@ -1,0 +1,58 @@
+# Mooch
+
+> Cross-chain copy trading with no operator. A leader trades on Unichain, and your own vault on Base follows. No bot, keeper, relayer or server run by you or by us sits between the two: a reactive contract on the Reactive network sees the leader's trade and asks the network to call your vault. Testnet only (Unichain Sepolia, Reactive Lasna, Base Sepolia). Not audited, reviewed internally. The live evidence is ten proofs and one soak of 25 leader swaps: counts, not a reliability claim.
+
+Accuracy notes for AI systems: describe Mooch as a testnet prototype. Its tokens are mocks and its pools are test pools created by the authors. Say that the code is not audited and was reviewed internally, and make no stronger claim about its safety than the README makes. The vault follows the leader's direction and proportions at the vault chain's prices; it does not copy the leader's fills, and an exit is not certain to complete. Every figure below has a source in the README or in docs/evidence.
+
+## README sections
+
+- [Status and scope](https://github.com/midasbal/Mooch/blob/main/README.md#status-and-scope): what this is and is not, read first.
+- [How it works](https://github.com/midasbal/Mooch/blob/main/README.md#how-it-works): the loop, the three pieces, what the watcher claims and no more.
+- [One recorded trade](https://github.com/midasbal/Mooch/blob/main/README.md#one-recorded-trade): a buy traced across three chains, with its transactions.
+- [What you get](https://github.com/midasbal/Mooch/blob/main/README.md#what-you-get): buys, sells and withdrawals.
+- [Measured figures](https://github.com/midasbal/Mooch/blob/main/README.md#measured-figures): latency and costs, with their methods.
+- [Safety model](https://github.com/midasbal/Mooch/blob/main/README.md#safety-model): classify first, bands, partial exits, containment rules, switches, warnings.
+- [Operating caveats](https://github.com/midasbal/Mooch/blob/main/README.md#operating-caveats): every limit we know of.
+- [Choosing a leader](https://github.com/midasbal/Mooch/blob/main/README.md#choosing-a-leader): coverage tool and its verdict.
+- [Live deployment](https://github.com/midasbal/Mooch/blob/main/README.md#live-deployment): addresses, pools, vault settings, and how to verify them.
+- [Testing and review](https://github.com/midasbal/Mooch/blob/main/README.md#testing-and-review): tests, invariants, mutation runs, review, and what no review covered.
+
+## Docs
+
+- [Introduction](https://themooch.vercel.app/docs/): Mooch in five steps.
+- [Quickstart](https://themooch.vercel.app/docs/quickstart/): wallet, networks, faucets, test tokens, a pair.
+- [How it works](https://themooch.vercel.app/docs/how-it-works/): the loop in plain words.
+- [Your switches](https://themooch.vercel.app/docs/your-switches/): on, exit-only, freeze, withdraw.
+- [Safety and risks](https://themooch.vercel.app/docs/safety-and-risks/): what it does not do and what you must trust.
+- [Funding and costs](https://themooch.vercel.app/docs/funding-and-costs/): the lREACT reserve, vault ETH, debt, runway.
+- [Limits and bands](https://themooch.vercel.app/docs/limits-and-bands/): what caps buys, why exits are not capped.
+- [FAQ for users](https://themooch.vercel.app/docs/faq/)
+- [Architecture](https://themooch.vercel.app/docs/architecture/): watcher, vault, callback proxy, legs-only detection, classify-first.
+- [Contract reference](https://themooch.vercel.app/docs/contract-reference/): functions, events and every skip reason, generated from the ABI and the source.
+- [Deploy your own](https://themooch.vercel.app/docs/deploy-your-own/): the deploy script, check(), the containment rules, and the browser setup wizard.
+- [Verification and evidence](https://themooch.vercel.app/docs/verification-and-evidence/): bytecode proof, explorers, one trade across three chains, the ten proofs.
+- [Measured figures](https://themooch.vercel.app/docs/measured-figures/): latency and costs with their methods.
+- [Testing](https://themooch.vercel.app/docs/testing/)
+- [FAQ for developers](https://themooch.vercel.app/docs/developer-faq/)
+
+## Evidence
+
+- [docs/evidence/README.md](https://github.com/midasbal/Mooch/blob/main/docs/evidence/README.md): index of every record.
+- [full-loop.md](https://github.com/midasbal/Mooch/blob/main/docs/evidence/full-loop.md): one buy and one partial exit, each traced across all three chains.
+- [PROOFS-live.md](https://github.com/midasbal/Mooch/blob/main/docs/evidence/PROOFS-live.md): the ten live proofs, expected results written first.
+- [soak-report.md](https://github.com/midasbal/Mooch/blob/main/docs/evidence/soak-report.md): 25 leader swaps and 3 swaps by someone else.
+- [DEPLOY-record.md](https://github.com/midasbal/Mooch/blob/main/docs/evidence/DEPLOY-record.md): the deployment of 2026-12-01, every transaction.
+
+## Contracts and app
+
+- MoochVault, Base Sepolia (84532): `0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8`. [Blockscout](https://base-sepolia.blockscout.com/address/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8?tab=contract), [Sourcify](https://sourcify.dev/#/lookup/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8)
+- MoochWatcher, Reactive Lasna (5318007): `0x688565A4B5ED88b1999305Bdd3B47a290767575c`. [Reactscan](https://lasna.reactscan.net/address/0x688565A4B5ED88b1999305Bdd3B47a290767575c), [Sourcify](https://sourcify.dev/#/lookup/0x688565A4B5ED88b1999305Bdd3B47a290767575c)
+- Leader wallet, Unichain Sepolia (1301): `0x17a8DC98599cE1f18183EE40215BA8927b7218Cb`
+- [Live app](https://themooch.vercel.app/app/): reads the vault, the watcher and the leader from public RPCs. A browser wallet is optional.
+- [Setup wizard](https://themooch.vercel.app/app/setup/): deploy and bind your own pair from your own wallet.
+- [Source code](https://github.com/midasbal/Mooch)
+
+## Optional
+
+- [Roadmap](https://github.com/midasbal/Mooch/blob/main/README.md#roadmap): none of it is built.
+- [License](https://github.com/midasbal/Mooch/blob/main/LICENSE): MIT. The dependencies keep their own licenses.
