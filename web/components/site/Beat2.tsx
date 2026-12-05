@@ -22,6 +22,12 @@ export function Beat2() {
             <div className={styles.lanes}>
               <LanesFigure />
             </div>
+            <p className={styles.total}>
+              From the leader&rsquo;s swap to the vault&rsquo;s event: {TRADE_GAP.seconds} second, block timestamps.
+              <span className={styles.receipt}>
+                <Receipt kind="source" label="full-loop.md, example 1" href={README_LINKS.fullLoop} />
+              </span>
+            </p>
             <p className={styles.caption}>
               A recorded testnet trade ({RECORDED_DATE}). Checked on each chain&rsquo;s explorer. The steps are in order of
               cause: block timestamps from three chains are not one clock, so no per-step times are shown.
@@ -79,13 +85,6 @@ export function Beat2() {
               </li>
             </ol>
 
-            <p className={styles.total}>
-              From the leader&rsquo;s swap to the vault&rsquo;s event: {TRADE_GAP.seconds} second, block timestamps.
-              <span className={styles.receipt}>
-                <Receipt kind="source" label="full-loop.md, example 1" href={README_LINKS.fullLoop} />
-              </span>
-            </p>
-
             <div className={styles.control} data-control>
               <p className={styles.controlText}>
                 Buys are capped by the limits you set. Exits are not capped, on purpose. Exit-only mode stops new buys, freeze
@@ -96,6 +95,10 @@ export function Beat2() {
               </p>
             </div>
           </div>
+        </div>
+        <div className={styles.cue} aria-hidden>
+          <span>Scroll</span>
+          <i />
         </div>
       </div>
     </Beat2Scroll>

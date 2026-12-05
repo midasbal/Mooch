@@ -2,97 +2,68 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Logo } from "@/components/Logo";
-import { REPO_URL } from "@/lib/deployments";
 import styles from "./Header.module.css";
 
-const START_HIDING_AT = 80; // px scrolled before the header may hide
-const DIRECTION_THRESHOLD = 12; // px of travel in one direction before it reacts
+const COMPACT_AFTER = 80; // px scrolled before the pill shrinks
+const EXPAND_BELOW = 40; // px from the top at which it expands again (a gap so it does not flicker at the edge)
 
-export function Header() {
+// docsHref is passed in, so this client component does not pull the deployments module into the browser bundle.
+export function Header({ docsHref }: { docsHref: string }) {
   const ref = useRef<HTMLElement>(null);
-  const [hidden, setHidden] = useState(false);
+  const [compact, setCompact] = useState(false);
 
   useEffect(() => {
-    let lastY = window.scrollY;
-    let travel = 0; // signed distance since the direction last changed
+    const el = ref.current;
     let frame = 0;
+    const focusInside = () => !!el && el.contains(document.activeElement);
 
-    const focusInside = () => !!ref.current && ref.current.contains(document.activeElement);
-
+    // Keyboard rule: while focus is inside the pill it stays full, so every link can be reached.
     const update = () => {
       frame = 0;
       const y = window.scrollY;
-      const dy = y - lastY;
-      lastY = y;
-      if (dy === 0) return;
-      if (Math.sign(dy) !== Math.sign(travel)) travel = 0;
-      travel += dy;
-
-      if (y <= START_HIDING_AT || focusInside()) {
-        setHidden(false);
-        travel = 0;
-        return;
-      }
-      if (travel >= DIRECTION_THRESHOLD) setHidden(true);
-      else if (travel <= -DIRECTION_THRESHOLD) setHidden(false);
+      setCompact((was) => {
+        if (focusInside()) return false;
+        if (y > COMPACT_AFTER) return true;
+        if (y < EXPAND_BELOW) return false;
+        return was;
+      });
     };
-
     const onScroll = () => {
       if (!frame) frame = window.requestAnimationFrame(update);
     };
-    const onFocusIn = () => setHidden(false);
+    const onFocusIn = () => setCompact(false);
+    const onFocusOut = () => {
+      // after focus has moved on, settle to the state the scroll position asks for
+      window.requestAnimationFrame(update);
+    };
 
+    update();
     window.addEventListener("scroll", onScroll, { passive: true });
-    const el = ref.current;
     el?.addEventListener("focusin", onFocusIn);
+    el?.addEventListener("focusout", onFocusOut);
     return () => {
       window.removeEventListener("scroll", onScroll);
       el?.removeEventListener("focusin", onFocusIn);
+      el?.removeEventListener("focusout", onFocusOut);
       if (frame) window.cancelAnimationFrame(frame);
     };
   }, []);
 
   return (
-    <header ref={ref} className={styles.hdr} data-hidden={hidden ? "true" : "false"}>
+    <header ref={ref} className={styles.hdr} data-compact={compact ? "true" : "false"}>
       <a href="#top" className={styles.home} aria-label="Mooch, back to the top">
         <Logo variant="c" size={24} animated />
       </a>
       <nav className={styles.nav} aria-label="Sections">
         <a href="#how-it-works">How it works</a>
         <a href="#limits">Limits</a>
-        <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
+        <a href={docsHref} target="_blank" rel="noopener noreferrer">
           Docs<span className="sr"> (opens GitHub)</span>
         </a>
       </nav>
-      <NetworkPill />
-      <a href="#recorded-trade" className="btn btn-accent">
-        <span className={styles.long}>See a recorded trade</span>
-        <span className={styles.short}>Recorded trade</span>
+      <a href="/app/" className="btn btn-accent">
+        Open App
       </a>
     </header>
-  );
-}
-
-function NetworkPill() {
-  return (
-    <div className={styles.net} role="group" aria-label="Network">
-      <span className={`${styles.opt} ${styles.on}`} aria-current="true">
-        <i aria-hidden />
-        Testnet
-      </span>
-      <button
-        type="button"
-        className={`${styles.opt} ${styles.off}`}
-        aria-disabled="true"
-        aria-describedby="net-tip"
-        title="Mainnet is planned"
-        onClick={(e) => e.preventDefault()}
-      >
-        Mainnet
-      </button>
-      <span id="net-tip" role="tooltip" className={styles.tip}>
-        Mainnet is planned
-      </span>
-    </div>
   );
 }

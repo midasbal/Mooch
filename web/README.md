@@ -2,7 +2,8 @@
 
 The Mooch frontend. A static export, no server. Two routes:
 
-- `/` the landing page: hero, Built on row, the short version, one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer.
+- `/` the landing page: hero, Built on ticker, the short version (the manual way, and a process list that completes as you scroll), one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer. The header never hides: a full pill at the top, a compact pill (logo and Open App) after about 80 px of scroll.
+- `/app` a placeholder in the in-app page-header style. The app is not built yet; every Open App button points here.
 - `/preview` the foundations preview, kept as a reference (palette, type, logo, motion, header, backdrops, state pills). It has its own layout, fonts, stylesheet and control panel, is `noindex` and is disallowed in `public/robots.txt`.
 
 Testnet only. The contracts are not audited, they were reviewed internally.
@@ -62,12 +63,18 @@ build. The build fails if the page and the repository disagree.
 - The Enter rings are a separate chunk that loads when the section is within 800 px of the screen and never under reduced
   motion, where the server-rendered still frame stays.
 - No animation library is loaded on the landing. `motion` is used by `/preview` only.
+- The Built on ticker pauses on hover and on focus (its Pause button), and is one static wrapped row under reduced motion.
+- Logo variant (c) rests in line at sizes under 64 px so it reads "Mooch"; the drop, the 120 ms lag and the tether show only in motion.
 
-## Adding logos to the Built on row
+## Built on logos
 
-`components/site/BuiltOn.tsx` renders a `.mark` slot beside each name. Put the official white file for each brand there,
-at most 18 px tall, and keep the name as visible text. Check each brand's usage rules first (the landing plan review,
-section 3, lists them). `lint-copy` rejects gradient elements in SVGs.
+`public/brands/` holds four unmodified official files (the brand's own white variant for dark backgrounds), with the exact
+URL, size, hash and the rules read for each in `public/brands/SOURCES.txt`. They are shown by height only, never stretched or
+recoloured, and never taken from third-party logo sites. None contains a gradient. `lint-copy` still rejects gradient
+elements in SVGs everywhere, including this folder. Read each brand's guide before launch: the Uniswap and Base PDFs could not
+be read when the files were added.
+
+`components/NetworkPill.tsx` (Testnet active, Mainnet greyed with "Mainnet is planned") is kept for the app. It is not on the landing.
 
 ## Fonts
 

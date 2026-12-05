@@ -14,34 +14,42 @@
 .o2a { color: var(--accent); }
 .o2b { color: transparent; -webkit-text-stroke: 0.06em var(--accent); }
 
-/* Variant (c): the second o is offset and joined to the first by a thin tether. --ly and --fy are the vertical offsets of
-   the two o's in em. The hover lag sets them from script; at rest the follower sits slightly lower than the leader.
-   The tether is drawn from them in CSS, so it is in the server HTML and needs no measuring. */
+/* Variant (c): the second o can be offset and joined to the first by a thin tether. --ly, --fy and --fx are offsets in em
+   (leader up/down, follower down, follower right), --gapw the space between the o's, --tether the tether's opacity.
+   Large sizes rest offset with the tether showing. Small sizes (the Logo component decides) rest in line, so the word reads
+   as "Mooch", and the drop, the lag and the tether appear only in motion. The tether is drawn from these in CSS, so it is
+   in the server HTML and needs no measuring. */
 .c {
   --ly: 0;
   --fy: 0.12;
+  --fx: 0;
+  --gapw: 0.3;
+  --tether: 1;
 }
 .lo,
 .fo { display: inline-block; }
 .lo { transform: translateY(calc(var(--ly) * 1em)); }
 .fo {
   color: var(--accent);
-  transform: translateY(calc(var(--fy) * 1em));
+  transform: translate(calc(var(--fx) * 1em), calc(var(--fy) * 1em));
 }
 .gap {
   display: inline-block;
   position: relative;
-  width: 0.3em;
+  width: calc(var(--gapw) * 1em);
   height: 0;
 }
 .tether {
+  --dx: calc((var(--gapw) + var(--fx)) * 1em + 0.06em);
+  --dy: calc((var(--fy) - var(--ly)) * 1em);
   position: absolute;
   left: -0.03em;
   top: -0.27em;
-  width: hypot(0.36em, calc((var(--fy) - var(--ly)) * 1em));
+  width: hypot(var(--dx), var(--dy));
   height: max(1px, 0.035em);
   border-radius: 999px;
   background: var(--muted-small);
+  opacity: var(--tether);
   transform-origin: 0 50%;
-  transform: translateY(calc(var(--ly) * 1em)) rotate(atan2(calc((var(--fy) - var(--ly)) * 1em), 0.36em));
+  transform: translateY(calc(var(--ly) * 1em)) rotate(atan2(var(--dy), var(--dx)));
 }

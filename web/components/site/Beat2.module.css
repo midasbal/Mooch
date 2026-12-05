@@ -60,8 +60,9 @@
 .stepBody { margin: 0; max-width: 52ch; color: var(--muted); }
 .receipts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 
-.total { margin: 36px 0 0; font-size: 15px; color: var(--bone); }
+.total { margin: 24px 0 0; font-size: 15px; color: var(--bone); }
 .total .receipt { display: block; margin-top: 8px; }
+.cue { display: none; }
 
 .control { margin-top: 36px; padding-top: 24px; border-top: 1px solid var(--line); }
 .control p { margin: 0; max-width: 56ch; }
@@ -83,11 +84,12 @@
   display: flex;
   align-items: center;
 }
+/* Both columns start on the same line. The right column's steps share one grid cell, so its height does not change from step to step. */
 .root[data-pinned="true"] .grid {
   grid-template-columns: 1.1fr 1fr;
   gap: 56px;
-  align-items: center;
-  padding-top: 48px;
+  align-items: start;
+  padding-top: 32px;
 }
 .root[data-pinned="true"] .title { margin-bottom: 20px; }
 .root[data-pinned="true"] .steps { gap: 0; }
@@ -105,10 +107,44 @@
   --out: clamp(0, (0.6333 - var(--p, 0)) / 0.03, 1);
 }
 .root[data-pinned="true"] .step[data-step="2"] { --in: clamp(0, (var(--p, 0) - 0.6333) / 0.04, 1); }
-.root[data-pinned="true"] .total { margin-top: 28px; }
+.root[data-pinned="true"] .total { margin-top: 20px; }
 .root[data-pinned="true"] .control {
   margin-top: 24px;
   opacity: clamp(0, (var(--p, 0) - 0.88) / 0.08, 1);
   pointer-events: none;
 }
 .root[data-pinned="true"] .control[data-active] { pointer-events: auto; }
+
+/* Scroll cue: shown only on the pinned panel, gone as soon as the reader starts scrolling. */
+.root[data-pinned="true"] .cue {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted-small);
+  opacity: clamp(0, (0.1 - var(--p, 0)) / 0.06, 1);
+  pointer-events: none;
+}
+.cue i { position: relative; display: block; width: 1px; height: 30px; background: var(--line-control); overflow: hidden; }
+.cue i::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 12px;
+  background: var(--bone);
+  animation: cue 1.6s var(--ease-io) infinite;
+}
+@keyframes cue {
+  from { transform: translateY(-12px); }
+  to { transform: translateY(30px); }
+}

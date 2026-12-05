@@ -41,44 +41,20 @@
   line-height: 1.35;
   color: var(--bone);
 }
-/* Scattered and tilted on desktop only, by at most 2.5 degrees. Straight on phones. */
+/* Scattered and tilted on desktop only, by at most 2.4 degrees. Straight on phones. */
 @media (min-width: 900px) {
-  .card { max-width: 82%; }
-  .card:nth-child(1) { transform: rotate(-2deg); }
-  .card:nth-child(2) { transform: rotate(1.6deg); margin-left: 12%; }
-  .card:nth-child(3) { transform: rotate(-1.2deg); margin-left: 3%; }
-  .card:nth-child(4) { transform: rotate(2.4deg); margin-left: 15%; }
-  .card:nth-child(5) { transform: rotate(-1.8deg); margin-left: 6%; }
+  .card { max-width: 82%; transform: rotate(var(--tilt, 0deg)); }
+  .card:nth-child(1) { --tilt: -2deg; }
+  .card:nth-child(2) { --tilt: 1.6deg; margin-left: 12%; }
+  .card:nth-child(3) { --tilt: -1.2deg; margin-left: 3%; }
+  .card:nth-child(4) { --tilt: 2.4deg; margin-left: 15%; }
+  .card:nth-child(5) { --tilt: -1.8deg; margin-left: 6%; }
 }
-.caption { margin: 22px 0 0; font-size: 13px; color: var(--muted-small); }
-
-.clean {
-  background: var(--surface);
-  border: 1px solid var(--line-control);
-  border-radius: 18px;
-  padding: 28px;
+/* A small lift and a slight straightening on hover, for a mouse only and never under reduced motion. */
+@media (min-width: 900px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .card { transition: transform 260ms var(--ease-out), border-color 260ms var(--ease-out); }
+  .card:hover {
+    transform: translateY(-3px) rotate(calc(var(--tilt, 0deg) * 0.4));
+    border-color: var(--line-control);
+  }
 }
-.rows { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
-.rows li {
-  position: relative;
-  padding: 14px 0 14px 34px;
-  border-bottom: 1px solid var(--line);
-  font-size: 17px;
-  color: var(--bone);
-}
-.rows li:last-child { border-bottom: 0; }
-/* The bullet is the logo's own shape: a ring. The last row, the result, takes the follower's accent. */
-.rows li::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 50%;
-  width: 14px;
-  height: 14px;
-  margin-top: -7px;
-  box-sizing: border-box;
-  border: 2.5px solid var(--bone);
-  border-radius: 50%;
-}
-.rows li:last-child::before { border-color: var(--accent); }
-.after { margin: 18px 0 0; font-size: 14px; color: var(--muted); }

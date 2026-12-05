@@ -1,0 +1,40 @@
+/* The Testnet / Mainnet pill. Not on the landing; kept for the app. Mainnet is greyed and blocked: it is planned. */
+.net {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  padding: 3px;
+  border: 1px solid var(--line-control);
+  border-radius: 999px;
+  font-size: 13px;
+}
+.opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--muted-small);
+}
+.on { background: var(--bone); color: var(--ink); font-weight: 600; }
+.on i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; border: 1px solid var(--ink); }
+.off { cursor: not-allowed; color: var(--muted); }
+.tip {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--bone);
+  color: var(--ink);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.off:hover ~ .tip,
+.off:focus-visible ~ .tip { visibility: visible; opacity: 1; }

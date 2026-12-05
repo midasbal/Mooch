@@ -1,0 +1,42 @@
+Third-party logos used in the Built on ticker. Each file is an unmodified copy of an official file, downloaded on
+2026-12-05 from the project's own site, brand kit or GitHub organisation. Nothing is recoloured, stretched or edited.
+The marks belong to their owners. They are shown here only to say what Mooch is built on.
+
+Each file is the brand's own variant for dark backgrounds (white). None contains a gradient, so the build has no
+exception for gradients in this folder.
+
+reactive-logotype-white.svg
+  bytes   3260
+  sha256  bd3c7465ee0ea583e38d01a80bf79e9119d3ed25d8fe06ce4ac811b65812af45
+  url     https://reactive.network/brand/logotype-white.svg
+  page    https://reactive.network/press (Brand Kit, "White")
+  rules   read on the press page: keep clear space of at least the height of the symbol; do not recolour, rotate,
+          stretch or apply effects; on busy backgrounds use the solid white logotype.
+
+uniswap-horizontal-white.svg
+  bytes   10854
+  sha256  0f429a6cb060ec46781e86d6e6a49cd694cd62c6ccb524096c909c59a9e87233
+  url     https://raw.githubusercontent.com/Uniswap/brand-assets/main/Uniswap%20Brand%20Assets/Uniswap_horizontallogo_white.svg
+  repo    https://github.com/Uniswap/brand-assets (commit 1d829912a8b1c154b700984f88baa83142ee1a1b, 2025-05-14)
+  rules   the repository points to a Brand Guide (Uniswap_Brand_Guidelines.pdf in the same folder) and to
+          https://uniswap.org/trademark. The PDF could not be read in this environment and the trademark page
+          returned 403, so the rules are not recorded here. Read both before launch.
+
+unichain-lockup-light.svg
+  bytes   2620
+  sha256  d908294b2d27be821425584aab986630d14b93e581462aab1baca2de7835df1e
+  url     https://www.unichain.org/assets/zip/unichain-brand-kit.zip
+  member  "Unichain Brand Kit /Unichain Logo Assets/Unichain Lockup - Light.svg" (the kit's white lockup)
+  page    https://www.unichain.org/brand-kit
+  rules   read on the brand kit page: use only the official logos; do not stretch, skew or rotate; do not recolour to
+          match a theme; black and white can be applied to the logo when additional contrast is necessary; give the
+          logo enough space next to other brands.
+
+base-lockup-white.svg
+  bytes   1918
+  sha256  9e8f22c610dbadad0741ca70354277efe9f24b39cc14376cd805da6f70b486f1
+  url     https://raw.githubusercontent.com/base/brand-kit/main/logo/Logotype/Digital/Base_lockup_white.svg
+  repo    https://github.com/base/brand-kit (commit eba9e730be34f8c9ae7f9a21f32cc6aafebe2ad1, 2025-08-07)
+  rules   the visual rules are in guides/brand-guide.pdf, which could not be read in this environment. The editorial
+          guide (guides/editorial-style-guide.md) says to write "Base", to say a project is built on or launched on
+          Base rather than claim a collaboration, and to put your own brand first. Read the PDF before launch.

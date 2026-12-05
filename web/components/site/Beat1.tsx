@@ -1,3 +1,4 @@
+import { Process } from "@/components/site/Process";
 import { RECORDED_DATE } from "@/lib/facts";
 import styles from "./Beat1.module.css";
 
@@ -8,15 +9,6 @@ const MANUAL = [
   "Switch networks.",
   "Work out the size by hand.",
   "Swap at the price your chain has by then.",
-];
-
-// The loop in words. Each row is backed by a receipt in the next section.
-const WITH_MOOCH = [
-  "Leader swap seen on Unichain",
-  "Both transfers paired on Reactive",
-  "Callback delivered to Base",
-  "Checked against your limits",
-  "Traded in your vault, or skipped with a reason",
 ];
 
 export function Beat1() {
@@ -39,18 +31,9 @@ export function Beat1() {
                 </li>
               ))}
             </ol>
-            <p className={styles.caption}>An illustration of the manual way.</p>
           </div>
-          <div className={styles.mooch} data-reveal>
-            <div className={styles.clean}>
-              <p className={styles.tag}>With Mooch, on testnet</p>
-              <ul className={styles.rows}>
-                {WITH_MOOCH.map((r) => (
-                  <li key={r}>{r}</li>
-                ))}
-              </ul>
-              <p className={styles.after}>A recorded testnet trade follows ({RECORDED_DATE}).</p>
-            </div>
+          <div className={styles.mooch}>
+            <Process recordedDate={RECORDED_DATE} />
           </div>
         </div>
       </div>

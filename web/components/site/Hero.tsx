@@ -1,7 +1,6 @@
-import { Receipt } from "@/components/site/Receipt";
 import { vars } from "@/lib/css";
 import { REPO_URL } from "@/lib/deployments";
-import { CLAIMS, LATENCY, README_LINKS } from "@/lib/facts";
+import { CLAIMS, LATENCY } from "@/lib/facts";
 import styles from "./Hero.module.css";
 
 // 370 x 10 viewBox. The path is hand-set so the line is not a perfect curve.
@@ -37,8 +36,8 @@ export function Hero() {
         </p>
 
         <div className={`${styles.actions} reveal-soft`} style={vars({ "--d": "850ms" })}>
-          <a href="#recorded-trade" className="btn btn-accent btn-lg">
-            See a recorded trade
+          <a href="/app/" className="btn btn-accent btn-lg">
+            Open App
           </a>
           <a href={REPO_URL} className="btn btn-ghost btn-lg" target="_blank" rel="noopener noreferrer">
             Docs<span className="sr"> (opens GitHub)</span>
@@ -49,9 +48,6 @@ export function Hero() {
           <p>
             Measured on testnet: the vault&rsquo;s event came {LATENCY.fastSeconds} second after the leader&rsquo;s swap in {LATENCY.ratio}{" "}
             delivered callbacks, {LATENCY.slowSeconds} seconds in one. Block timestamps, whole seconds.
-            <span className={styles.receipt}>
-              <Receipt kind="source" label="README, What you get" href={README_LINKS.whatYouGet} />
-            </span>
           </p>
           <p>Demo market: {CLAIMS.demoMarket.text}.</p>
         </div>

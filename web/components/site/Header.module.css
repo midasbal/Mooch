@@ -1,4 +1,5 @@
-/* Solid floating pill. No blur, no glass, no shadow. */
+/* Solid floating pill. No blur, no glass, no shadow. It never hides. At the top of the page it is the full pill; after about
+   80 px of scroll it shrinks to the logo and the Open App button, and expands again near the top. */
 .hdr {
   position: fixed;
   top: 12px;
@@ -13,80 +14,54 @@
   border-radius: 999px;
   max-width: calc(100vw - 24px);
   transform: translateX(-50%);
-  transition: transform calc(280ms * var(--reveal-scale, 1)) var(--ease-out);
+  transition: gap calc(320ms * var(--reveal-scale, 1)) var(--ease-out), padding calc(320ms * var(--reveal-scale, 1)) var(--ease-out);
 }
-.hdr[data-hidden="true"] { transform: translate(-50%, calc(-100% - 24px)); }
-
 .home { display: inline-flex; text-decoration: none; }
 
-.nav { display: none; gap: 2px; }
+/* The links collapse to nothing. visibility keeps them out of the tab order while collapsed. */
+.nav {
+  display: none;
+  overflow: hidden;
+  white-space: nowrap;
+  max-width: 420px;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    max-width calc(320ms * var(--reveal-scale, 1)) var(--ease-out),
+    opacity calc(220ms * var(--reveal-scale, 1)) var(--ease-out),
+    visibility 0s;
+}
 .nav a {
+  display: inline-block;
   text-decoration: none;
   color: var(--muted-small);
   font-size: 14px;
   padding: 6px 12px;
   border-radius: 999px;
-  white-space: nowrap;
 }
 .nav a:hover { color: var(--bone); }
-@media (min-width: 900px) { .nav { display: flex; } }
+@media (min-width: 900px) { .nav { display: flex; gap: 2px; } }
 
-.long { display: inline; }
-.short { display: none; }
-
-.net {
-  display: inline-flex;
-  position: relative;
-  align-items: center;
-  padding: 3px;
-  border: 1px solid var(--line-control);
-  border-radius: 999px;
-  font-size: 13px;
-}
-.opt {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
-  border-radius: 999px;
-  border: 0;
-  background: transparent;
-  font: inherit;
-  color: var(--muted-small);
-}
-.on { background: var(--bone); color: var(--ink); font-weight: 600; }
-.on i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; border: 1px solid var(--ink); }
-.off { cursor: not-allowed; color: var(--muted); }
-.tip {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
-  white-space: nowrap;
-  font-size: 12px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  background: var(--bone);
-  color: var(--ink);
-  visibility: hidden;
+.hdr[data-compact="true"] { gap: 14px; }
+.hdr[data-compact="true"] .nav {
+  max-width: 0;
   opacity: 0;
-  pointer-events: none;
+  visibility: hidden;
+  transition:
+    max-width calc(320ms * var(--reveal-scale, 1)) var(--ease-out),
+    opacity calc(180ms * var(--reveal-scale, 1)) var(--ease-out),
+    visibility 0s calc(320ms * var(--reveal-scale, 1));
 }
-.off:hover ~ .tip,
-.off:focus-visible ~ .tip { visibility: visible; opacity: 1; }
 
 @media (max-width: 560px) {
   .hdr { gap: 8px; padding: 5px 5px 5px 14px; }
-  .opt { padding: 3px 8px; font-size: 12px; }
-  .long { display: none; }
-  .short { display: inline; }
 }
 @media (max-width: 440px) {
-  .hdr { gap: 6px; padding: 4px 4px 4px 12px; }
   .home span[role="img"] { font-size: 19px !important; }
-  .opt { padding: 3px 7px; font-size: 11px; }
-  .on i { display: none; }
-  .hdr :global(.btn) { padding: 0 11px; min-height: 34px; font-size: 12px; }
+  .hdr :global(.btn) { padding: 0 14px; min-height: 34px; font-size: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hdr { transition: none; }
+  .hdr,
+  .nav,
+  .hdr[data-compact="true"] .nav { transition: none; }
 }

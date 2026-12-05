@@ -10,14 +10,13 @@ export function EnterSection() {
           <h2 id="enter-title" className={styles.statement} data-reveal="blur">
             Ready when you are.
           </h2>
-          <a href="#recorded-trade" className="btn btn-accent btn-lg">
-            See a recorded trade
+          <a href="/app/" className="btn btn-accent btn-lg">
+            Open App
           </a>
         </div>
         <EnterRings>
           <RingsStill />
         </EnterRings>
-        <p className={styles.caption}>An illustration, not data. The leader moves, the followers follow a moment later.</p>
       </div>
     </section>
   );

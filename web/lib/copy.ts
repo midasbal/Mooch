@@ -7,5 +7,20 @@ export const NOT_AUDITED = "Testnet. Not audited, reviewed internally.";
 
 export const BUILDATHON = "Built for the Reactive Omni Buildathon.";
 
-/** In this order. A logo can be added to an entry later (BuiltOn.tsx renders one beside the name when it has one). */
-export const BUILT_ON: { name: string }[] = [{ name: "Reactive Network" }, { name: "Uniswap v4" }, { name: "Unichain" }, { name: "Base" }];
+export interface BuiltOnItem {
+  name: string;
+  /** an unmodified official file in public/brands, shown at a fixed height (never stretched) */
+  logo: { src: string; w: number; h: number };
+  /** display height in px at desktop sizes; the lockups carry different padding, so each is set to look level with the others */
+  height?: number;
+  /** a short mark shown beside the logo when the logo does not say it (the version) */
+  tag?: string;
+}
+
+/** In this order. Sources and rules for each file are in public/brands/SOURCES.txt. */
+export const BUILT_ON: BuiltOnItem[] = [
+  { name: "Reactive Network", logo: { src: "/brands/reactive-logotype-white.svg", w: 159, h: 32 } },
+  { name: "Uniswap v4", logo: { src: "/brands/uniswap-horizontal-white.svg", w: 1001, h: 251 }, tag: "v4" },
+  { name: "Unichain", logo: { src: "/brands/unichain-lockup-light.svg", w: 1010, h: 244 } },
+  { name: "Base", logo: { src: "/brands/base-lockup-white.svg", w: 1280, h: 324 }, height: 18 },
+];

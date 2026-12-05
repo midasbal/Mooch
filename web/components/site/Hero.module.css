@@ -40,7 +40,6 @@
 .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
 .facts { display: grid; gap: 14px; margin-top: 44px; max-width: 70ch; }
 .facts p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted-small); }
-.facts .receipt { display: block; margin-top: 8px; }
 
 @media (max-width: 699px) {
   .hero { padding: 120px 0 64px; }

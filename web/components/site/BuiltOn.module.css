@@ -1,6 +1,8 @@
-.row { border-block: 1px solid var(--line); padding-block: 22px 18px; }
-.inner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 36px; }
+/* A slim ticker that works as a quiet divider. Logos are official files at a fixed height, never stretched or recoloured. */
+.row { border-block: 1px solid var(--line); padding-block: 18px 16px; }
+.bar { display: flex; align-items: center; gap: 24px; }
 .label {
+  flex: none;
   margin: 0;
   font-family: var(--mono);
   font-size: 12px;
@@ -8,8 +10,42 @@
   text-transform: uppercase;
   color: var(--muted-small);
 }
-.list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; margin: 0; padding: 0; list-style: none; }
-.item { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 500; letter-spacing: -0.01em; color: var(--bone); }
-/* A logo goes here, beside the name, at most 18 px tall. Empty for now. */
-.mark { display: inline-flex; align-items: center; height: 18px; }
-.note { margin: 14px 0 0; font-size: 13px; color: var(--muted-small); max-width: 70ch; }
+.viewport { position: relative; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.track { display: flex; width: max-content; animation: ticker 44s linear infinite; }
+.viewport:hover .track,
+.block:focus-within .track,
+.block[data-paused="true"] .track { animation-play-state: paused; }
+@keyframes ticker { to { transform: translateX(-50%); } }
+
+.list { display: flex; flex: none; align-items: center; gap: 88px; padding: 0 44px; margin: 0; list-style: none; }
+.item { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.logo { display: block; height: 22px; width: auto; }
+.tag { font-family: var(--mono); font-size: 12px; color: var(--muted-small); }
+
+.ctl { flex: none; }
+.pause {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-control);
+  background: transparent;
+  color: var(--muted-small);
+  cursor: pointer;
+}
+.pause:hover { color: var(--bone); }
+.note { margin: 12px 0 0; font-size: 13px; color: var(--muted-small); max-width: 70ch; }
+
+@media (max-width: 640px) {
+  .bar { gap: 14px; }
+  .list { gap: 56px; padding: 0 28px; }
+  .logo { height: 20px; }
+}
+
+/* Reduced motion: no scrolling. One static row that wraps, and the duplicate row is gone. */
+@media (prefers-reduced-motion: reduce) {
+  .track { animation: none; width: auto; flex-wrap: wrap; }
+  .list { flex: 0 1 auto; max-width: 100%; flex-wrap: wrap; gap: 20px 56px; padding: 0; }
+  .dup, .ctl { display: none; }
+  .bar { align-items: flex-start; }
+}
