@@ -264,3 +264,12 @@ script is run.
 - **Content-Security-Policy for `/app`** (`vercel.json`): scripts and styles from the site and inline (Next's inline scripts need it), connections only to the three RPCs and
   the two Blockscout hosts, no frames, no objects. Checked in a browser on seven app pages with real data: no violations. A wallet extension is not affected (it is not a page request).
 - **Not done in Stage 7** (out of time): the 4x CPU trace of every page, an app open-graph image, a separate docs page. The app's pages and the guide stand in for it.
+
+### The docs (`/docs/`), 2026-12-05
+
+- Fifteen pages in two groups (Guide, Developers), one route each, in the same static export. The sources are `content/docs/*.md`, drawn from the repository README and `docs/evidence/`;
+  `scripts/gen-docs.mjs` (run first by the build) turns them into `lib/docs/generated.ts` and the static search index `public/docs/search-index.json`. "Copy Markdown" copies the page's own source.
+  The contract reference is generated from the compiled ABI and the `SkipReason` enum in `src/MoochVault.sol`.
+- The guards: `lint-copy` scans `content/` too; `check-facts` has a docs mode (every address, hash and figure on a docs page must appear in the README, the evidence records or the
+  web facts); `check-docs-links` checks every internal link and anchor on the built site. The docs pages' first load is 142.6 KB gzip (budget 150).
+- The plan is `/root/mooch-notes/DOCS-plan.md`. A Docs link is in the landing header and footer and in the app's navigation and footer.

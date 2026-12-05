@@ -220,7 +220,7 @@ export function Setup() {
 
   return (
     <>
-      <PageHeader label="setup" lines={LINES} />
+      <PageHeader label="setup" lines={LINES} neutralPair />
       <div className={styles.body}>
         <Banner kind="warn" title="Testnet only, and some steps cannot be undone">
           Two contracts are deployed and bound to each other, once and for good. Each step is simulated before you sign, and the page reads the chain after every step. A refresh loses nothing: the page works out where you are from the two contracts themselves.

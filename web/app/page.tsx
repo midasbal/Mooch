@@ -9,7 +9,6 @@ import { Hero } from "@/components/site/Hero";
 import { Limits } from "@/components/site/Limits";
 import { BackToTop } from "@/components/site/BackToTop";
 import { Reveals } from "@/components/site/Reveals";
-import { REPO_URL } from "@/lib/deployments";
 
 export default function Landing() {
   return (
@@ -17,7 +16,7 @@ export default function Landing() {
       <a href="#main" className="skip">
         Skip to content
       </a>
-      <Header docsHref={REPO_URL} />
+      <Header docsHref="/docs/" />
       <main id="main">
         <Hero />
         <BuiltOn />

@@ -149,6 +149,7 @@ export function PageHeader({
   everyMs,
   failing,
   status,
+  neutralPair,
 }: {
   label: string;
   lines: HeaderLine[];
@@ -157,6 +158,8 @@ export function PageHeader({
   everyMs?: number;
   failing?: boolean;
   status?: ReactNode;
+  /** the setup wizard has no pair yet: a neutral label replaces the pair selector */
+  neutralPair?: boolean;
 }) {
   return (
     <div className={styles.ph}>
@@ -177,7 +180,7 @@ export function PageHeader({
         ))}
       </h1>
       <div className={`${styles.status} reveal-soft`} style={vars({ "--d": "900ms" })}>
-        <PairSelector />
+        {neutralPair ? <span className={styles.statusItem}><b>New pair</b> <span className="muted-small">chosen in step 1</span></span> : <PairSelector />}
         {everyMs !== undefined && (
           <span className={styles.statusItem}>
             <LastRead at={readAt} everyMs={everyMs} failing={failing} />

@@ -156,7 +156,7 @@ export const FOOTER_COLUMNS: FooterColumn[] = [
   {
     label: "Learn",
     links: [
-      { label: "Docs", href: REPO_URL, external: true },
+      { label: "Docs", href: "/docs/" },
       { label: "What you\u2019re trusting", href: "/#faq-who-can-move-funds" },
       { label: "Evidence", href: REPO_EVIDENCE_URL, external: true },
     ],

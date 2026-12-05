@@ -35,6 +35,7 @@ export function AppHeader() {
             </span>
           ),
         )}
+        <a href="/docs/">Docs</a>
       </nav>
       <span className={styles.here}>{here.name}</span>
       <span className={styles.wallet}>
@@ -64,6 +65,7 @@ export function AppHeader() {
               </span>
             ),
           )}
+          <a href="/docs/">Docs</a>
         </nav>
       </Popover>
     </header>

@@ -244,8 +244,44 @@ const allowedBlocks = new Set([...facts.ALLOWED_BLOCKS, ...Object.values(dep.CHA
 const allowedAmounts = new Set([...facts.ALLOWED_AMOUNTS, ...appfacts.ALLOWED_APP_AMOUNTS]);
 const allowedPhrases = new Set(facts.ALLOWED_PHRASES);
 
+// The docs say nothing the repository does not: every address, hash and figure on a docs page must appear in the README, the evidence records
+// or the web app's facts. (The docs pages carry many more figures than the facts lists hold, so they get this corpus check, not the one below.)
+const corpus = (() => {
+  const parts = [readFileSync(join(web, "..", "README.md"), "utf8")];
+  const ev = join(web, "..", "docs", "evidence");
+  for (const n of readdirSync(ev)) if (n.endsWith(".md")) parts.push(readFileSync(join(ev, n), "utf8"));
+  (function walk(dir) {
+    for (const n of readdirSync(dir)) {
+      const f = join(dir, n);
+      if (statSync(f).isDirectory()) walk(f);
+      else if (/\.(ts|tsx)$/.test(n) && !f.includes(join("lib", "docs")) && !f.includes(join("lib", "abi"))) parts.push(readFileSync(f, "utf8"));
+    }
+  })(join(web, "lib"));
+  return parts.join("\n").toLowerCase();
+})();
+let docsPages = 0;
+
 for (const file of htmlFiles) {
   const rel = relative(web, file);
+  if (rel.split("\\").join("/").startsWith("out/docs/")) {
+    docsPages++;
+    const dtext = readFileSync(file, "utf8")
+      .replace(/<script[\s\S]*?<\/script>/g, " ")
+      .replace(/<style[\s\S]*?<\/style>/g, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&amp;/g, "&")
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/\s+/g, " ");
+    for (const m of dtext.matchAll(/0x[0-9a-fA-F]{6,}/g)) if (!corpus.includes(m[0].toLowerCase())) fail(`docs: ${rel}: ${m[0]} is in no README, evidence record or fact list`);
+    const noHex = dtext.replace(/0x[0-9a-fA-F]+/g, " ");
+    for (const m of noHex.matchAll(/(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w])/g)) {
+      const tok = m[0].replace(/,$/, "");
+      const digits = tok.replace(/[^0-9]/g, "");
+      if (digits.length < 3 && !tok.includes(".")) continue;
+      if (!corpus.includes(tok.toLowerCase())) fail(`docs: ${rel}: the figure ${tok} is in no README, evidence record or fact list`);
+    }
+    continue;
+  }
   const html = readFileSync(file, "utf8").replace(/<script[\s\S]*?<\/script>/g, " ").replace(/<style[\s\S]*?<\/style>/g, " ");
   const text = html
     .replace(/<[^>]+>/g, " ")
@@ -322,4 +358,4 @@ if (problems.length) {
   for (const p of problems) console.error("  " + p);
   process.exit(1);
 }
-console.log(`check-facts: ok (${checked} needles found in the repository files, ${htmlFiles.length} built pages compared)`);
+console.log(`check-facts: ok (${docsPages} docs pages against the README, the evidence and the facts, ${checked} needles found in the repository files, ${htmlFiles.length} built pages compared)`);

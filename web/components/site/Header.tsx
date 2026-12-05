@@ -58,9 +58,7 @@ export function Header({ docsHref }: { docsHref: string }) {
         <a href="#how-it-works">How it works</a>
         <a href="#limits">Limits</a>
         <a href="#faq">FAQ</a>
-        <a href={docsHref} target="_blank" rel="noopener noreferrer">
-          Docs<span className="sr"> (opens GitHub)</span>
-        </a>
+        <a href={docsHref}>Docs</a>
       </nav>
       <a href="/app/" className="btn btn-accent">
         Open App

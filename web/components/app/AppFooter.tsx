@@ -1,5 +1,5 @@
 import { NOT_AUDITED } from "@/lib/copy";
-import { CONTRACTS, REPO_URL, VERIFICATION } from "@/lib/deployments";
+import { CONTRACTS, VERIFICATION } from "@/lib/deployments";
 import styles from "./shell.module.css";
 
 /** The light footer: one row. Deployments and Setup join it when those pages exist. */
@@ -20,9 +20,7 @@ export function AppFooter() {
               <a href="/app/start/">Try it yourself</a>
             </li>
             <li>
-              <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
-                Docs<span className="sr"> (opens GitHub)</span>
-              </a>
+              <a href="/docs/">Docs</a>
             </li>
             <li>
               <a href={VERIFICATION.vault.explorer} target="_blank" rel="noopener noreferrer">

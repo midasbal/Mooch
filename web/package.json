@@ -8,9 +8,10 @@
     "node": "22.x"
   },
   "scripts": {
-    "dev": "next dev",
+    "dev": "node --no-warnings scripts/gen-docs.mjs && next dev",
+    "gen:docs": "node --no-warnings scripts/gen-docs.mjs",
     "lint:copy": "node scripts/lint-copy.mjs",
-    "build": "node scripts/lint-copy.mjs && next build && node scripts/lint-output.mjs && node --no-warnings scripts/check-facts.mjs && node scripts/guard-landing-deps.mjs && node scripts/measure-bundle.mjs",
+    "build": "node --no-warnings scripts/gen-docs.mjs && node scripts/lint-copy.mjs && next build && node scripts/lint-output.mjs && node --no-warnings scripts/check-facts.mjs && node scripts/check-docs-links.mjs && node scripts/guard-landing-deps.mjs && node scripts/measure-bundle.mjs",
     "guard:landing": "node scripts/guard-landing-deps.mjs",
     "check:facts": "node --no-warnings scripts/check-facts.mjs",
     "measure": "node scripts/measure-bundle.mjs",
