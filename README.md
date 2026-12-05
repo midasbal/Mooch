@@ -120,7 +120,6 @@ What it does **not** guarantee:
 | **Evidence** | [docs/evidence/](docs/evidence/README.md), starting with [one trade traced across three chains](docs/evidence/full-loop.md) |
 | **MoochVault** | [Blockscout, Base Sepolia](https://base-sepolia.blockscout.com/address/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8?tab=contract), [Sourcify](https://sourcify.dev/#/lookup/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8) |
 | **MoochWatcher** | [Reactscan, Reactive Lasna](https://lasna.reactscan.net/address/0x688565A4B5ED88b1999305Bdd3B47a290767575c), [Sourcify](https://sourcify.dev/#/lookup/0x688565A4B5ED88b1999305Bdd3B47a290767575c) |
-| **Demo video** | VIDEO_LINK |
 | **Source** | [https://github.com/midasbal/Mooch](https://github.com/midasbal/Mooch) |
 
 ## Contents
