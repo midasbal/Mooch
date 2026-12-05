@@ -31,7 +31,8 @@ Response headers are set in `vercel.json` (no CSP yet).
   `<linearGradient>` and `<radialGradient>` elements); no glow (box-shadow only with zero blur, no drop-shadow or
   text-shadow); no backdrop filters; `blur()` only in `styles/motion.css` and at most 8 px; banned words (audited unless
   "not audited", trustless, guaranteed, secure, instant, partner) and phrases ("same price as", "never miss",
-  "set and forget", "fully automatic").
+  "set and forget", "fully automatic"); the accent highlight (`components/Highlight.tsx`) at most once per heading, only inside
+  a heading, at most four words, and never in the hero (which keeps its underline).
 - `scripts/lint-output.mjs` (after the build): the same visual rules on the generated CSS and HTML in `out/`.
 - `scripts/check-facts.mjs` (after the build): every needle in `lib/facts.ts` and `lib/deployments.ts` must appear in the
   repository file it cites (`../README.md`, `../docs/evidence/...`; skipped with a warning if those files are not on

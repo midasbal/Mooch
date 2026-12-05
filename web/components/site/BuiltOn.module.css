@@ -1,5 +1,6 @@
 /* A slim ticker that works as a quiet divider. Logos are official files at a fixed height, never stretched or recoloured. */
 .row { border-block: 1px solid var(--line); padding-block: 18px 16px; }
+.block { position: relative; }
 .bar { display: flex; align-items: center; gap: 24px; }
 .label {
   flex: none;
@@ -22,18 +23,38 @@
 .logo { display: block; height: 22px; width: auto; }
 .tag { font-family: var(--mono); font-size: 12px; color: var(--muted-small); }
 
-.ctl { flex: none; }
+/* The pause control is visually hidden. It appears, over the end of the strip, only when a keyboard user focuses it
+   (focus-visible), so the moving strip can still be paused (WCAG 2.2.2). The strip also pauses on hover and on focus. */
 .pause {
-  font-family: var(--mono);
-  font-size: 11px;
-  padding: 3px 9px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.pause:focus-visible {
+  right: 0;
+  top: 50%;
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  transform: translateY(-50%);
+  z-index: 2;
+  padding: 5px 12px;
+  border: 1px solid var(--bone);
   border-radius: 999px;
-  border: 1px solid var(--line-control);
-  background: transparent;
-  color: var(--muted-small);
+  background: var(--ink);
+  color: var(--bone);
+  font-family: var(--mono);
+  font-size: 12px;
   cursor: pointer;
 }
-.pause:hover { color: var(--bone); }
 .note { margin: 12px 0 0; font-size: 13px; color: var(--muted-small); max-width: 70ch; }
 
 @media (max-width: 640px) {
@@ -46,6 +67,6 @@
 @media (prefers-reduced-motion: reduce) {
   .track { animation: none; width: auto; flex-wrap: wrap; }
   .list { flex: 0 1 auto; max-width: 100%; flex-wrap: wrap; gap: 20px 56px; padding: 0; }
-  .dup, .ctl { display: none; }
+  .dup, .pause { display: none; }
   .bar { align-items: flex-start; }
 }

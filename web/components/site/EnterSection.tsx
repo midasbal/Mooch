@@ -1,3 +1,4 @@
+import { Highlight } from "@/components/Highlight";
 import { EnterRings } from "@/components/site/EnterRings";
 import { RingsStill } from "@/components/site/RingsStill";
 import styles from "./Enter.module.css";
@@ -8,7 +9,7 @@ export function EnterSection() {
       <div className="wrap">
         <div className={styles.copy}>
           <h2 id="enter-title" className={styles.statement} data-reveal="blur">
-            Ready when you are.
+            <Highlight>Ready</Highlight> when you are.
           </h2>
           <a href="/app/" className="btn btn-accent btn-lg">
             Open App

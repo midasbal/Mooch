@@ -38,6 +38,9 @@ export function BuiltOn() {
     <section aria-label="Built on" className={styles.row}>
       <div className="wrap">
         <div className={styles.block} data-paused={paused ? "true" : "false"}>
+          <button type="button" className={styles.pause} aria-pressed={paused} onClick={() => setPaused((p) => !p)}>
+            {paused ? "Play" : "Pause"} moving strip
+          </button>
           <div className={styles.bar}>
             <p className={styles.label}>Built on</p>
             <div className={styles.viewport}>
@@ -45,11 +48,6 @@ export function BuiltOn() {
                 <Row />
                 <Row hidden />
               </div>
-            </div>
-            <div className={styles.ctl}>
-              <button type="button" className={styles.pause} aria-pressed={paused} onClick={() => setPaused((p) => !p)}>
-                {paused ? "Play" : "Pause"}
-              </button>
             </div>
           </div>
         </div>

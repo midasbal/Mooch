@@ -9,6 +9,7 @@
 //   banned words: audited (unless "not audited"), trustless, guaranteed, secure, instant, partner
 //   banned phrases: "same price as", "never miss", "set and forget", "fully automatic"
 //   no <linearGradient> or <radialGradient> elements in any SVG, inline or in a file
+//   accent highlight: at most one <Highlight> per heading, only inside a heading, at most four words
 //
 // Scans app, components, lib, styles, content and public (except public/fonts). Scripts and config files are not copy.
 
@@ -59,6 +60,23 @@ for (const dir of SCAN_DIRS) {
     let text = readFileSync(file, "utf8");
     for (const s of ALLOWED_SENTENCES) text = text.split(s).join(" ".repeat(s.length));
     const lines = text.split("\n");
+
+    // The accent highlight (components/Highlight.tsx): one per heading, inside a heading, a short phrase.
+    if (file.endsWith(".tsx") && !rel.endsWith(join("components", "Highlight.tsx"))) {
+      const lineOf = (index) => text.slice(0, index).split("\n").length;
+      let inHeadings = 0;
+      for (const h of text.matchAll(/<h[1-6]\b[\s\S]*?<\/h[1-6]>/g)) {
+        const n = (h[0].match(/<Highlight\b/g) || []).length;
+        inHeadings += n;
+        if (n > 1) report(rel, lineOf(h.index), "highlight-more-than-one-per-heading", h[0].slice(0, 80).replace(/\s+/g, " "));
+      }
+      const total = (text.match(/<Highlight\b/g) || []).length;
+      if (total > inHeadings) report(rel, lineOf(text.indexOf("<Highlight")), "highlight-outside-heading", "Highlight belongs inside a heading");
+      for (const m of text.matchAll(/<Highlight\b[^>]*>([^<]*)<\/Highlight>/g)) {
+        if (m[1].trim().split(/\s+/).length > 4) report(rel, lineOf(m.index), "highlight-too-long", m[1].trim());
+      }
+      if (/Hero\.tsx$/.test(rel) && total > 0) report(rel, 1, "highlight-in-hero", "the hero keeps its underline");
+    }
 
     lines.forEach((line, i) => {
       const n = i + 1;

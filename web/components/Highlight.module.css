@@ -1,0 +1,55 @@
+/* An accent highlight: a solid accent block behind a word or short phrase, with ink text on top. No gradient, no glow, no blur.
+   It wipes in from the left, once, about 600 ms after the heading's own reveal.
+   - Shown in place by default: no script, reduced motion, and anything on screen at load.
+   - Reveals.tsx marks one that starts off screen as pre (hidden) and then in (wipes).
+   - Inside the pinned step of the recorded trade it waits for its step (data-active, then data-seen), so it wipes when the step shows.
+   The block (scaleX from the left) and the ink copy of the text (clipped from the right) share one timing, so ink text appears
+   exactly where the block has reached. The phrase never wraps: it is one unbreakable unit. */
+
+.hl {
+  position: relative;
+  display: inline-block;
+  white-space: nowrap;
+  padding: 0 0.1em;
+  margin: 0 -0.1em;
+}
+.bg {
+  position: absolute;
+  inset: 0.08em 0 0.03em;
+  background: var(--accent);
+  transform-origin: 0 50%;
+}
+.txt { position: relative; }
+.ink {
+  position: absolute;
+  inset: 0;
+  padding: 0 0.1em;
+  color: var(--ink);
+  clip-path: inset(0 0 0 0);
+}
+
+.hl[data-hl="pre"] .bg { transform: scaleX(0); }
+.hl[data-hl="pre"] .ink { clip-path: inset(0 100% 0 0); }
+
+.hl[data-hl="in"] .bg,
+.hl[data-hl="in"] .ink {
+  transition-property: transform, clip-path;
+  transition-duration: calc(600ms * var(--reveal-scale, 1));
+  transition-timing-function: var(--ease-out);
+  transition-delay: calc(700ms * var(--reveal-scale, 1));
+}
+
+/* The pinned recorded-trade panel: wait for the step to be shown. */
+:global([data-pinned="true"]) :global([data-step]):not(:global([data-active])):not(:global([data-seen])) .hl .bg {
+  transform: scaleX(0);
+  transition: none;
+}
+:global([data-pinned="true"]) :global([data-step]):not(:global([data-active])):not(:global([data-seen])) .hl .ink {
+  clip-path: inset(0 100% 0 0);
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hl .bg { transform: none !important; transition: none !important; }
+  .hl .ink { clip-path: inset(0 0 0 0) !important; transition: none !important; }
+}

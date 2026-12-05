@@ -1,3 +1,4 @@
+import { Highlight } from "@/components/Highlight";
 import { README_LINKS } from "@/lib/facts";
 import styles from "./Limits.module.css";
 
@@ -35,7 +36,7 @@ export function Limits() {
     <section id="limits" className={styles.section} aria-labelledby="limits-title">
       <div className="wrap">
         <h2 id="limits-title" className={styles.title} data-reveal="blur">
-          What it does not do.
+          What it does <Highlight>not</Highlight> do.
         </h2>
         <p className={styles.lede} data-reveal>
           Mooch is a testnet demo. These are the limits you should know before anything else.

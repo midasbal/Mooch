@@ -1,3 +1,4 @@
+import { Highlight } from "@/components/Highlight";
 import { LanesFigure } from "@/components/LanesFigure";
 import { Receipt } from "@/components/site/Receipt";
 import { Beat2Scroll } from "@/components/site/Beat2Scroll";
@@ -17,7 +18,7 @@ export function Beat2() {
               the proof
             </p>
             <h2 id="proof-title" className={styles.title} data-reveal="blur">
-              One recorded trade, step by step.
+              One <Highlight>recorded trade</Highlight>, step by step.
             </h2>
             <div className={styles.lanes}>
               <LanesFigure />
@@ -72,7 +73,9 @@ export function Beat2() {
                   <span className={styles.number}>three</span>
                   <span>Base Sepolia</span>
                 </p>
-                <h3 className={styles.stepTitle}>Your vault checks your limits, then trades on Base.</h3>
+                <h3 className={styles.stepTitle}>
+                  Your vault checks <Highlight>your limits</Highlight>, then trades on Base.
+                </h3>
                 <p className={styles.stepBody}>
                   The callback arrives through the Reactive callback proxy. The vault checks it against your switches and
                   limits, then trades in its own v4 pool, or skips and says why. Here it spent {AMOUNTS.vaultSpends}{" "}

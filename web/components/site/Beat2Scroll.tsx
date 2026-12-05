@@ -72,6 +72,7 @@ export function Beat2Scroll({ children }: { children: ReactNode }) {
         const a = p < STEP_START[1] ? 0 : p < STEP_START[2] ? 1 : 2;
         if (a !== active) {
           steps.forEach((s, i) => s.toggleAttribute("data-active", i === a));
+          steps[a]?.setAttribute("data-seen", ""); // latched: a highlight inside a step wipes once, the first time its step shows
           active = a;
         }
         const c = p >= CONTROL_ON;
@@ -122,7 +123,10 @@ export function Beat2Scroll({ children }: { children: ReactNode }) {
         if (raf) cancelAnimationFrame(raf);
         delete root.dataset.pinned;
         for (const v of ["--p", "--q", "--qs"]) root.style.removeProperty(v);
-        steps.forEach((s) => s.removeAttribute("data-active"));
+        steps.forEach((s) => {
+          s.removeAttribute("data-active");
+          s.removeAttribute("data-seen");
+        });
         control?.removeAttribute("data-active");
       };
     }

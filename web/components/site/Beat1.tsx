@@ -1,3 +1,4 @@
+import { Highlight } from "@/components/Highlight";
 import { Process } from "@/components/site/Process";
 import { RECORDED_DATE } from "@/lib/facts";
 import styles from "./Beat1.module.css";
@@ -19,7 +20,7 @@ export function Beat1() {
           the short version
         </p>
         <h2 id="how-title" className={styles.title} data-reveal="blur">
-          Following a wallet on another chain is a job.
+          Following a wallet on another chain is <Highlight>a job</Highlight>.
         </h2>
         <div className={styles.cols}>
           <div className={styles.manual} data-reveal>

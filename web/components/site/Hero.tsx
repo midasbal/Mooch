@@ -1,5 +1,4 @@
 import { vars } from "@/lib/css";
-import { REPO_URL } from "@/lib/deployments";
 import { CLAIMS, LATENCY } from "@/lib/facts";
 import styles from "./Hero.module.css";
 
@@ -38,9 +37,6 @@ export function Hero() {
         <div className={`${styles.actions} reveal-soft`} style={vars({ "--d": "850ms" })}>
           <a href="/app/" className="btn btn-accent btn-lg">
             Open App
-          </a>
-          <a href={REPO_URL} className="btn btn-ghost btn-lg" target="_blank" rel="noopener noreferrer">
-            Docs<span className="sr"> (opens GitHub)</span>
           </a>
         </div>
 

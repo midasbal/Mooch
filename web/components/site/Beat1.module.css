@@ -55,6 +55,6 @@
   .card { transition: transform 260ms var(--ease-out), border-color 260ms var(--ease-out); }
   .card:hover {
     transform: translateY(-3px) rotate(calc(var(--tilt, 0deg) * 0.4));
-    border-color: var(--line-control);
+    border-color: var(--accent);
   }
 }
