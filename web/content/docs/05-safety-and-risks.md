@@ -20,7 +20,7 @@ The Reactive network (if it stops delivering, mirroring stops and you can still 
 - **It does not complete every exit.** An exit can fill in part, or not at all. What is left waits for the leader's next sale into the same base, if one comes.
 - **It does not protect an exit against a sandwich.** The exit tolerance is measured against your pool at the moment of the sale, not against the leader's price. Someone who moves your pool just before an exit can make you sell at a worse price: the 5 percent tolerance does not bound a sandwich.
 - **It does not follow native ETH, Uniswap v2 or v3, or routes through a router.** If the leader sells a token you hold for native ETH, the vault keeps it.
-- **It does not queue swaps missed during debt.** If either contract owes a debt, it stops being served. Live, three buys were never delivered, including after the debts were paid.
+- **It does not queue swaps missed during debt.** If either contract owes a debt, it stops being served. Live, three buys were never delivered, all in the two deliberate debt proofs (one caused the watcher's debt, two were made while a contract was in debt), and they stayed undelivered after the debts were paid.
 - **It does not verify that an exchange was a swap.** A leader's own liquidity operation that nets to exactly one token out and another in looks the same. Only the leader can produce this, which is why the choice of leader matters.
 
 :::warning

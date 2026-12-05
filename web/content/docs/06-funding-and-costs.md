@@ -35,7 +35,7 @@ If a contract cannot pay for a reaction or a delivery, it owes a debt, and it st
 `coverDebt` pays the whole debt from the contract's own balance. Anyone may call it, and it was proven live on both contracts.
 
 :::warning
-**Swaps missed during debt are not queued.** Live, three buys were never delivered, and they were still undelivered 17 to 33 minutes later. Reactive's documentation does not say whether such events are dropped or queued. A missed sale leaves your tracked position too high.
+**Swaps missed during debt are not queued.** Live, three buys were never delivered, all in the two deliberate debt proofs (one caused the watcher's debt, two were made while a contract was in debt), and they were still undelivered 17 to 33 minutes later. Reactive's documentation does not say whether such events are dropped or queued. A missed sale leaves your tracked position too high.
 :::
 
 ## Warnings

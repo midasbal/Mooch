@@ -261,14 +261,19 @@ export const CLAIMS = {
 // ---------------------------------------------------------------------------------------------------------------------
 // Figures the FAQ uses.
 
-/** Leader swaps in the live runs that were never delivered, out of all those made. The total is DERIVED: the 36 delivered
- *  callbacks (LATENCY) plus the 3 swaps the README says were never delivered. */
+/** Leader swaps in the live runs that were never delivered. There is no total in the repository (any total would be derived), so the
+ *  site states the two counts the README gives: 36 delivered callbacks (LATENCY) and 3 swaps never delivered, all in the two deliberate
+ *  debt proofs: one caused the watcher's debt, two were made while a contract was in debt. */
 export const UNDELIVERED = {
   count: 3,
-  total: LATENCY.delivered + 3,
-  ratio: `3 of ${LATENCY.delivered + 3}`,
-  derivation: "3 never delivered (README, Swaps missed during debt) plus the 36 delivered callbacks in LATENCY",
-  source: src("README.md", "Swaps missed during debt are not queued", "three buys were never delivered,"),
+  delivered: LATENCY.delivered,
+  /** one sentence, the exact claim; the sources below carry every part of it */
+  sentence: `${LATENCY.delivered} callbacks were delivered and 3 leader swaps were never delivered, all in the two deliberate debt proofs: one caused the watcher's debt, and two were made while a contract was in debt`,
+  source: src("README.md", "Swaps missed during debt are not queued", [
+    "three buys were never delivered,",
+    "the one whose charge put the watcher into debt, one made while the watcher was in debt, and one made while the vault was",
+    "Three of them are swaps that were deliberately missed during debt",
+  ]),
 };
 
 /** The 7-day November 2026 sample of 23 leader-like wallets on Unichain mainnet (README, Uniswap v2 and v3 are not covered). */
@@ -345,7 +350,6 @@ export const ALLOWED_AMOUNTS: string[] = [
 /** "N of M" figures and "N second(s)" phrases that may appear in text */
 export const ALLOWED_PHRASES: string[] = [
   LATENCY.ratio,
-  UNDELIVERED.ratio,
   SAMPLE.ratio,
   `${LATENCY.fastSeconds} second`,
   `${LATENCY.slowSeconds} seconds`,

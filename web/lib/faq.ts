@@ -64,7 +64,7 @@ export const FAQ: FaqItem[] = [
   {
     id: "faq-missed-trades",
     question: "Can it miss a trade?",
-    answer: `Yes. ${UNDELIVERED.ratio} leader swaps in the live runs were never delivered, all while a contract was in debt, and they were dropped, not queued. Reactive does not document any promise that every event is delivered. A missed sale leaves the vault${R}s record of the leader${R}s position too high. After any outage, compare your holdings with the leader${R}s.`,
+    answer: `Yes. In the live runs ${UNDELIVERED.sentence}. They were dropped, not queued. Reactive does not document any promise that every event is delivered. A missed sale leaves the vault${R}s record of the leader${R}s position too high. After any outage, compare your holdings with the leader${R}s.`,
     sources: [
       { label: "README, Swaps missed during debt", href: README_LINKS.missedDebt },
       { label: "README, Finality and delivery", href: README_LINKS.reorgs },
