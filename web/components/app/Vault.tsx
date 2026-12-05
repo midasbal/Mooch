@@ -1,20 +1,24 @@
 "use client";
 
+import type { Address } from "viem";
 import { AddressChip } from "@/components/ui/Chips";
 import { Banner, EmptyState, ErrorState, Panel, Row, Rows, Skeleton, TokenAmount } from "@/components/ui/Kit";
 import { Live } from "@/components/ui/Live";
 import { StatePill } from "@/components/ui/StatePill";
 import { ActionCard } from "@/components/wallet/ActionCard";
 import { RoleBanners } from "@/components/wallet/RoleBanners";
-import { acceptOwnershipAction, coverDebtAction, setEnabledAction, setExitOnlyAction } from "@/lib/app/actions";
-import { useBases, useVault, useWatcher } from "@/lib/app/hooks";
-import { isSet } from "@/lib/app/roles";
+import { coverDebtAction, setEnabledAction, setExitOnlyAction } from "@/lib/app/actions";
+import { useBases, useTokens, useVault, useWatcher } from "@/lib/app/hooks";
+import { useConfigured, usePositions } from "@/lib/app/hooks-positions";
 import type { ResolvedPair } from "@/lib/app/pairs";
+import { isSet } from "@/lib/app/roles";
 import { PageHeader, type HeaderLine } from "./PageHeader";
 import { PairGate } from "./PairGate";
 import { BasePanel, Unanswered } from "./OverviewParts";
-import { useTokens } from "@/lib/app/hooks";
+import { AddBaseForm, AddTokenForm, BandCards, ConfigList, EthWarningCard, FundingCards, LimitsForm, OwnershipCards, ResumeCard } from "./VaultForms";
+import { OwnersDiffer } from "./OwnersDiffer";
 import styles from "./ownerpages.module.css";
+import forms from "./vaultforms.module.css";
 
 const LINES: HeaderLine[] = ["The vault does what", { before: "", mark: "you", after: " set." }];
 
@@ -22,8 +26,12 @@ function Body({ pair }: { pair: ResolvedPair }) {
   const basesQ = useBases(pair);
   const vaultQ = useVault(pair, basesQ.bases);
   const watcherQ = useWatcher(pair);
-  const locals = (vaultQ.data?.bases ?? []).map((b) => b.local).filter((x): x is NonNullable<typeof x> => !!x);
-  const tokensQ = useTokens(locals);
+  const cfg = useConfigured(pair);
+  const positionsQ = usePositions(pair, cfg.bases, cfg.tokens);
+  const locals = (vaultQ.data?.bases ?? []).map((b) => b.local).filter((x): x is Address => !!x);
+  const posLocals = (positionsQ.data?.bases ?? []).flatMap((b) => b.tokens.map((t) => t.local).filter((x): x is Address => !!x));
+  const tokensQ = useTokens([...locals, ...posLocals]);
+  const symbols = tokensQ.data ?? {};
   const v = vaultQ.data;
   const owners = { owner: v?.owner, pending: v?.pendingOwner };
   const wOwners = { owner: watcherQ.data?.owner, pending: watcherQ.data?.pendingOwner };
@@ -38,9 +46,12 @@ function Body({ pair }: { pair: ResolvedPair }) {
       </ErrorState>
     );
   const pending = isSet(v.pendingOwner);
+  const activeBases = v.bases.filter((b) => b.active !== false && b.local);
+  const symOf = (a?: Address) => (a ? symbols[a.toLowerCase()]?.symbol : undefined) ?? "the base";
   return (
     <>
       <RoleBanners pair={pair} vault={owners} watcher={wOwners} />
+      <OwnersDiffer vault={owners.owner} watcher={wOwners.owner} />
       {v.enabled === false && <Banner kind="warn" title="The vault is switched off">Nothing follows the leader, and exits are stopped too. Every control below stays usable.</Banner>}
       <div className={styles.cols}>
         <Panel title="Switches" note="Only the vault's owner can change them">
@@ -69,44 +80,68 @@ function Body({ pair }: { pair: ResolvedPair }) {
           </div>
         </Panel>
         <Panel title="Debt" note="Anyone may pay it">
-          <div className={styles.stack}>
-            <ActionCard
-              action={coverDebtAction(pair, "vault")}
-              owners={owners}
-              title="Callback proxy debt"
-              state={<StatePill kind={v.proxyDebt === undefined ? "warn" : v.proxyDebt > 0n ? "bad" : "ok"}>{v.proxyDebt === undefined ? "Unknown" : v.proxyDebt > 0n ? "Debt owed" : "No debt"}</StatePill>}
-              text="A delivery from Reactive that finds the vault without ETH leaves a debt, and the next delivery may not arrive until it is paid. Covering it pays the whole debt from the vault's own ETH."
-              unavailable={v.proxyDebt === 0n ? "There is no debt to cover." : undefined}
-            >
-              <Rows>
-                <Row label="Debt">{v.proxyDebt === undefined ? "unknown" : <Live text={String(v.proxyDebt)}><TokenAmount value={v.proxyDebt} decimals={18} symbol="ETH" /></Live>}</Row>
-                <Row label="The vault's ETH">{v.ethBalance === undefined ? "unknown" : <Live text={String(v.ethBalance)}><TokenAmount value={v.ethBalance} decimals={18} symbol="ETH" /></Live>}</Row>
-              </Rows>
-            </ActionCard>
+          <ActionCard
+            action={coverDebtAction(pair, "vault")}
+            owners={owners}
+            title="Callback proxy debt"
+            state={<StatePill kind={v.proxyDebt === undefined ? "warn" : v.proxyDebt > 0n ? "bad" : "ok"}>{v.proxyDebt === undefined ? "Unknown" : v.proxyDebt > 0n ? "Debt owed" : "No debt"}</StatePill>}
+            text="A delivery from Reactive that finds the vault without ETH leaves a debt, and the next delivery may not arrive until it is paid. Covering it pays the whole debt from the vault's own ETH."
+            unavailable={v.proxyDebt === 0n ? "There is no debt to cover." : undefined}
+          >
+            <Rows>
+              <Row label="Debt">{v.proxyDebt === undefined ? "unknown" : <Live text={String(v.proxyDebt)}><TokenAmount value={v.proxyDebt} decimals={18} symbol="ETH" /></Live>}</Row>
+              <Row label="The vault's ETH">{v.ethBalance === undefined ? "unknown" : <Live text={String(v.ethBalance)}><TokenAmount value={v.ethBalance} decimals={18} symbol="ETH" /></Live>}</Row>
+            </Rows>
+          </ActionCard>
+        </Panel>
+      </div>
+
+      {basesQ.bases && basesQ.bases.length === 0 ? (
+        <EmptyState title="No base asset is configured">Nothing can be mirrored until one is added. Add one below, once the vault has ETH and you are the owner.</EmptyState>
+      ) : (
+        activeBases.map((b) => {
+          const sym = symOf(b.local);
+          const decimals = b.decimals ?? 18;
+          return (
+            <Panel key={b.remote} title={`Limits and bands, ${sym}`} note="Edited here, checked against the contract's own rules before anything is sent">
+              <div className={forms.stack}>
+                <LimitsForm pair={pair} base={b} sym={sym} decimals={decimals} owners={owners} />
+                <BandCards pair={pair} base={b} sym={sym} owners={owners} />
+                <ResumeCard pair={pair} base={b} sym={sym} owners={owners} />
+              </div>
+            </Panel>
+          );
+        })
+      )}
+
+      <div className={styles.cols}>
+        <Panel title="ETH warning and funding" note="What the vault pays deliveries from">
+          <div className={forms.stack}>
+            <EthWarningCard pair={pair} current={v.ethLowThreshold} balance={v.ethBalance} owners={owners} />
+            <FundingCards pair={pair} base={activeBases[0]} sym={symOf(activeBases[0]?.local)} decimals={activeBases[0]?.decimals ?? 18} owners={owners} />
+          </div>
+        </Panel>
+        <Panel title="Ownership" note="A transfer takes two steps: the owner offers, the new owner accepts">
+          <div className={forms.stack}>
+            <Rows>
+              <Row label="Owner"><span className={styles.addr}>{v.owner ? <AddressChip address={v.owner} chain="base" /> : "unknown"}</span></Row>
+              <Row label="Offered to">{pending ? <span className={styles.addr}><AddressChip address={v.pendingOwner!} chain="base" /></span> : "no offer is pending"}</Row>
+            </Rows>
+            <OwnershipCards pair={pair} contract="vault" owners={owners} />
           </div>
         </Panel>
       </div>
-      <Panel title="Ownership" note="A transfer takes two steps: the owner offers, the new owner accepts">
-        <div className={styles.stack}>
-          <Rows>
-            <Row label="Owner"><span className={styles.addr}>{v.owner ? <AddressChip address={v.owner} chain="base" /> : "unknown"}</span></Row>
-            <Row label="Offered to">{pending ? <span className={styles.addr}><AddressChip address={v.pendingOwner!} chain="base" /></span> : "no offer is pending"}</Row>
-          </Rows>
-          <ActionCard
-            action={acceptOwnershipAction(pair, "vault")}
-            owners={owners}
-            title="Accept ownership"
-            state={<StatePill kind={pending ? "info" : "info"} quiet={!pending}>{pending ? "An offer is waiting" : "No offer"}</StatePill>}
-            text="Only the account that was offered ownership can accept. The watcher has its own owner and is accepted separately, on Reactive Lasna."
-          />
+
+      <Panel title="Bases and tokens" note="What the vault is configured to follow">
+        <div className={forms.stack}>
+          <ConfigList pair={pair} bases={v.bases} positions={positionsQ.data?.bases} symbols={symbols} owners={owners} />
+          <AddBaseForm pair={pair} count={v.bases.length} owners={owners} />
+          <AddTokenForm pair={pair} bases={v.bases} symbols={symbols} owners={owners} />
         </div>
       </Panel>
-      <p className={styles.note}>Limits, bands, bases, tokens and withdrawals are read below and become editable in the next release. Today the owner can switch mirroring and exit-only mode, pay a debt, and take over an offered ownership.</p>
-      {basesQ.bases && basesQ.bases.length === 0 ? (
-        <EmptyState title="No base asset is configured">Nothing can be mirrored until the owner configures one.</EmptyState>
-      ) : (
-        v.bases.map((b) => <BasePanel key={b.remote} b={b} tokens={tokensQ.data ?? {}} />)
-      )}
+
+      <p className={styles.note}>Withdrawing, and resetting a tracked leader position, are on the Positions page, next to what the vault holds.</p>
+      {v.bases.map((b) => <BasePanel key={b.remote} b={b} tokens={symbols} />)}
     </>
   );
 }

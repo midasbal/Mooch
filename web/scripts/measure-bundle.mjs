@@ -17,9 +17,10 @@ const out = join(web, "out");
 //        client with TanStack Query and the vault ABI 245.1 KB, and the Overview itself adds the shell and its panels. The wallet stack
 //        (wagmi, the injected connector: +14.7 KB over the read client) and the setup wizard (the two creation bytecodes) are lazy
 //        chunks loaded on demand, and are not part of this figure.
-//  The other app pages are budgeted as what a visitor who lands on them directly downloads: the shell plus the page.
+//  The other app pages are budgeted as what a visitor who lands on them directly downloads: the shell plus the page. The plan's rule is that a
+//  page's own code stays under 40 KB gzip over the /app first load; the largest, the Watcher, adds about 30 KB (its forms and the write pipeline).
 //  Lazy chunks (the wallet engine, the guide's add-network code) are reported after the routes, and the wallet engine has its own budget.
-const BUDGETS_KB = { "/": 155, "/app/": 285, "/app/feed/": 290, "/app/positions/": 295, "/app/deployments/": 300, "/app/vault/": 300, "/app/watcher/": 300, "/app/start/": 285 };
+const BUDGETS_KB = { "/": 155, "/app/": 285, "/app/feed/": 290, "/app/positions/": 318, "/app/deployments/": 300, "/app/vault/": 318, "/app/watcher/": 322, "/app/leader/": 300, "/app/start/": 285 };
 const LAZY_WALLET_BUDGET_KB = 90;
 
 if (!existsSync(out)) {
@@ -27,7 +28,7 @@ if (!existsSync(out)) {
   process.exit(1);
 }
 
-const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/", "/app/", "/app/feed/", "/app/positions/", "/app/deployments/", "/app/vault/", "/app/watcher/", "/app/start/"];
+const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/", "/app/", "/app/feed/", "/app/positions/", "/app/deployments/", "/app/vault/", "/app/watcher/", "/app/leader/", "/app/start/"];
 const kb = (n) => (n / 1024).toFixed(1);
 let over = false;
 

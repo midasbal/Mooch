@@ -9,7 +9,7 @@
    Horizontal padding is 0.14em each side, which also covers the serif "R" and the last glyph's side bearing.
 
    How it wipes. Two copies of the phrase sit on the block: a bone one (the real text, for assistive technology and selection)
-   and an ink one (aria-hidden). The ink copy is clipped to the SAME rounded shape as the block, and the clip grows with the
+   and an ink one (drawn by a pseudo-element from data-t, so it is not a second text node). The ink copy is clipped to the SAME rounded shape as the block, and the clip grows with the
    block, so ink text appears exactly where the block has reached and no glyph is ever cut by the shape's edge. When the wipe has
    finished the bone copy turns transparent, so there is no bone fringe around the ink letters.
 
@@ -51,6 +51,14 @@
   white-space: nowrap;
   color: var(--ink);
   clip-path: inset(var(--hl-t) 0 var(--hl-b) 0 round var(--hl-r));
+  user-select: none;
+  pointer-events: none;
+}
+/* the phrase is drawn, not written: a pseudo-element has no text node to copy or to read (the alternative-text form says so to
+   browsers that expose generated content to assistive technology; the plain form is the fallback for those that do not parse it) */
+.ink::before {
+  content: attr(data-t);
+  content: attr(data-t) / "";
 }
 
 .hl[data-hl="pre"] .bg { transform: scaleX(0); }

@@ -49,8 +49,8 @@ export function LoopFigure({
             <div key={l.name} className={styles.lane} style={vars({ "--n": i })}>
               <span className={styles.name}>{l.name}</span>
               <span className={styles.track} aria-hidden />
-              <span className={styles.mk} data-shape={lit ? l.shape : "ring"} data-lit={lit ? "true" : "false"} style={{ left: `${l.x}%` }} aria-hidden />
-              <span className={styles.blk} style={{ left: `${l.x}%` }}>
+              <span className={styles.mk} data-shape={lit ? l.shape : "ring"} data-lit={lit ? "true" : "false"} style={vars({ "--x": l.x / 100 })} aria-hidden />
+              <span className={styles.blk} style={vars({ "--x": l.x / 100 })}>
                 {lit ? <>block {fmtBlock(l.p!.block!)}</> : <span className={styles.none}>no event yet</span>}
               </span>
             </div>

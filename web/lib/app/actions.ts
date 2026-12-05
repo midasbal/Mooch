@@ -20,6 +20,8 @@ export interface ReadBack {
 
 export interface ActionDef {
   id: string;
+  /** "value": a plain transfer of the chain's own currency to `address` (no function). Default: a contract call. */
+  kind?: "call" | "value";
   contract: "vault" | "watcher";
   chain: ChainKey;
   address: Address;
@@ -41,7 +43,6 @@ export interface ActionDef {
   argsText: string[];
   /** the state before and after, in words */
   effect: string;
-  /** the account whose permission is simulated when nobody is connected */
   readBack(c: PublicClient, block: bigint, account: Address): Promise<ReadBack>;
 }
 

@@ -1,0 +1,14 @@
+.stack { display: grid; gap: 14px; }
+.sectionTitle { margin: 22px 0 6px; font-size: 13px; font-family: var(--mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted-small); font-weight: 400; }
+.sectionTitle:first-child { margin-top: 0; }
+.note { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--muted-small); max-width: 84ch; }
+.cur { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13.5px; color: var(--muted-small); }
+.cur b { color: var(--bone); font-weight: 500; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.item { display: grid; gap: 6px 16px; grid-template-columns: minmax(0, 1fr); padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--ink); }
+@media (min-width: 760px) { .item { grid-template-columns: minmax(0, 1fr) auto; align-items: center; } }
+.item h4 { margin: 0; font-size: 15px; }
+.item p { margin: 2px 0 0; font-size: 13px; color: var(--muted-small); line-height: 1.5; overflow-wrap: anywhere; }
+.pills { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.sub { padding-left: 14px; border-left: 2px solid var(--line); display: grid; gap: 14px; }
+.small { font-size: 13px; color: var(--muted-small); }

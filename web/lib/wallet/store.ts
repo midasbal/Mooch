@@ -49,10 +49,14 @@ export function useWallet(): WalletState {
 export interface Engine {
   connect(id: string): Promise<void>;
   disconnect(): Promise<void>;
+  /** asks the wallet for this site's accounts again (eth_requestAccounts), for a wallet that answered 4100 */
+  reauthorize(): Promise<void>;
   /** switches the wallet to a chain, asking it to add the network first if it does not know it */
   switchTo(chain: ChainKey): Promise<void>;
   /** sends a contract call from the connected account; resolves with the transaction hash */
   write(req: WriteRequest): Promise<`0x${string}`>;
+  /** sends the chain's own currency from the connected account to `to`; resolves with the transaction hash */
+  sendValue(req: { chain: ChainKey; to: Address; value: bigint; gas?: bigint }): Promise<`0x${string}`>;
   /** a read-only view of the wallet's own provider, for the first read-back */
   provider(): Promise<unknown | undefined>;
 }

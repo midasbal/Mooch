@@ -33,7 +33,7 @@ export const ERROR_SENTENCES: Record<string, (args: Args) => string> = {
   GasLimitTooHigh: () => "The callback gas request is above the contract's limit.",
   GasLimitTooLow: () => "The callback gas request is below the contract's minimum.",
   InsufficientReserve: () => "The reserve does not hold enough for that.",
-  InvalidThresholds: () => "The low mark must be above the critical mark.",
+  InvalidThresholds: () => "The critical mark cannot be above the low mark.",
   NotWatched: () => "That token is not watched.",
   Retired: () => "The watcher is retired. That is permanent, and it can do nothing more.",
   VaultAlreadySet: () => "This watcher is already bound to a vault. That can be done once.",
@@ -84,4 +84,16 @@ export function isRejection(err: unknown): boolean {
   if (!x) return false;
   if (x.code === 4001 || x.cause?.code === 4001 || x.name === "UserRejectedRequestError") return true;
   return !!x.walk?.((y) => (y as Walkable)?.code === 4001 || (y as Walkable)?.name === "UserRejectedRequestError");
+}
+
+/**
+ * Error 4100: "The requested method and/or account has not been authorized by the user." The wallet no longer lets this site use the
+ * account, typically because a connection the app remembered was revoked or never carried over. Reconnecting (eth_requestAccounts) fixes it.
+ */
+export function isUnauthorized(err: unknown): boolean {
+  const x = err as { code?: number; name?: string; message?: string; cause?: { code?: number; name?: string }; walk?: Walkable["walk"] } | null;
+  if (!x) return false;
+  const hit = (y?: { code?: number; name?: string; message?: string }) => y?.code === 4100 || y?.name === "UnauthorizedProviderError" || /has not been authorized by the user/i.test(y?.message ?? "");
+  if (hit(x) || hit(x.cause)) return true;
+  return !!x.walk?.((y) => hit(y as { code?: number; name?: string; message?: string }));
 }

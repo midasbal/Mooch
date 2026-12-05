@@ -5,8 +5,9 @@ import { createPublicClient, custom, type Address, type Hex, type PublicClient }
 import { CHAINS } from "../deployments.ts";
 import { VIEM_CHAIN } from "./chains.ts";
 import { withRpc } from "./clients.ts";
-import { decodeError, isRejection, type DecodedError } from "./errors.ts";
+import { decodeError, isRejection, isUnauthorized, type DecodedError } from "./errors.ts";
 import { amount } from "./format.ts";
+import { feeOf, feeSource } from "./fees.ts";
 import type { ActionDef } from "./actions.ts";
 import { closeTx, startTx, stageDone, stageFail, updateTx } from "../wallet/tx.ts";
 import type { Engine } from "../wallet/store.ts";
@@ -17,6 +18,11 @@ export type SimResult = { ok: true; gas: bigint } | { ok: false; error: DecodedE
 export async function simulate(action: ActionDef, account: Address): Promise<SimResult> {
   try {
     const gas = await withRpc(action.chain, async (c) => {
+      if (action.kind === "value") {
+        // a plain transfer: there is no function to simulate, so the transfer itself is called and its gas estimated
+        await c.call({ account, to: action.address, value: action.value });
+        return c.estimateGas({ account, to: action.address, value: action.value });
+      }
       const req = { address: action.address, abi: action.abi, functionName: action.fn, args: action.args, account, value: action.value } as never;
       await c.simulateContract(req);
       return c.estimateContractGas(req);
@@ -40,7 +46,7 @@ export async function estimateFee(action: ActionDef, gas: bigint): Promise<FeeEs
 }
 export const feeText = (f: FeeEstimate) => `about ${amount(f.fee, 18, 8).short} ${f.symbol}`;
 
-export type Submitted = { ok: true; id: string; hash: Hex } | { ok: false; rejected: boolean; message: string };
+export type Submitted = { ok: true; id: string; hash: Hex } | { ok: false; rejected: boolean; unauthorized: boolean; message: string };
 
 let counter = 0;
 
@@ -52,7 +58,10 @@ export async function submit(action: ActionDef, engine: Engine, account: Address
   const id = `tx${Date.now()}-${counter++}`;
   startTx(id, action.title, CHAINS[action.chain].name);
   try {
-    const hash = await engine.write({ chain: action.chain, address: action.address, abi: action.abi as readonly unknown[], functionName: action.fn, args: action.args, value: action.value, gas });
+    const hash =
+      action.kind === "value"
+        ? await engine.sendValue({ chain: action.chain, to: action.address, value: action.value ?? 0n, gas })
+        : await engine.write({ chain: action.chain, address: action.address, abi: action.abi as readonly unknown[], functionName: action.fn, args: action.args, value: action.value, gas });
     updateTx(id, (r) => {
       r.hash = hash;
       r.explorerUrl = `${CHAINS[action.chain].explorer}/tx/${hash}`;
@@ -63,11 +72,18 @@ export async function submit(action: ActionDef, engine: Engine, account: Address
     return { ok: true, id, hash };
   } catch (e) {
     const rejected = isRejection(e);
+    // error 4100: the wallet has not authorized this account for this site (a connection the app remembered, which the wallet no longer honours)
+    const unauthorized = !rejected && isUnauthorized(e);
     const d = decodeError(e);
-    const message = rejected ? "You rejected it in your wallet. Nothing was sent." : `${d.text} Nothing was sent.`;
+    const message = rejected
+      ? "You rejected it in your wallet. Nothing was sent."
+      : unauthorized
+        ? "Your wallet has not authorized this account for this site. Nothing was sent. Reconnect your wallet, then try again."
+        : `${d.text} Nothing was sent.`;
     updateTx(id, (r) => stageFail(r, "signed", message));
-    window.setTimeout(() => closeTx(id), rejected ? 0 : 20_000);
-    return { ok: false, rejected, message };
+    // a refusal is shown in the confirm dialog, which stays open: the toast for it goes at once
+    window.setTimeout(() => closeTx(id), rejected || unauthorized ? 0 : 20_000);
+    return { ok: false, rejected, unauthorized, message };
   }
 }
 
@@ -150,12 +166,19 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
       stageDone(r, "readback", result!.text);
     });
 
-    // the fee, from the sender's balance change (a receipt's gas price can be 0 on Lasna)
+    // the fee: from the receipt where it prices the gas (Base), from the sender's balance change where it does not (Lasna, whose receipts
+    // report a price of 0). A balance read can be stale on a chain with 0.2 s blocks, so a change of 0 beside a priced receipt is ignored.
     let fee: string | undefined;
     try {
-      const [before, after] = await withRpc(chain, (c) => Promise.all([c.getBalance({ address: account, blockNumber: receipt!.blockNumber - 1n }), c.getBalance({ address: account, blockNumber: receipt!.blockNumber })]));
-      const spent = before - after - (action.value ?? 0n);
-      if (spent >= 0n) fee = `Fee paid: ${amount(spent, 18, 8).short} ${chain === "lasna" ? "lREACT" : "ETH"} (the sender's balance change, not the receipt's gas price).`;
+      let change: bigint | null = null;
+      try {
+        const [before, after] = await withRpc(chain, (c) => Promise.all([c.getBalance({ address: account, blockNumber: receipt!.blockNumber - 1n }), c.getBalance({ address: account, blockNumber: receipt!.blockNumber })]));
+        change = before - after - (action.value ?? 0n);
+      } catch {
+        /* the balance is left out; the receipt may still price the fee */
+      }
+      const f = feeOf({ gasUsed: receipt.gasUsed, effectiveGasPrice: receipt.effectiveGasPrice, l1Fee: (receipt as unknown as { l1Fee?: bigint }).l1Fee }, change);
+      if (f) fee = `Fee paid: ${amount(f.wei, 18, 8).short} ${chain === "lasna" ? "lREACT" : "ETH"} (${feeSource(f, chain)}).`;
     } catch {
       /* the fee line is left out */
     }
@@ -171,7 +194,8 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
 /** The reason a mined transaction reverted: the same call replayed at the block before it was included. */
 async function replay(action: ActionDef, account: Address, block: bigint): Promise<DecodedError> {
   try {
-    await withRpc(action.chain, (c) => c.simulateContract({ address: action.address, abi: action.abi, functionName: action.fn, args: action.args, account, value: action.value, blockNumber: block - 1n } as never));
+    if (action.kind === "value") await withRpc(action.chain, (c) => c.call({ account, to: action.address, value: action.value, blockNumber: block - 1n }));
+    else await withRpc(action.chain, (c) => c.simulateContract({ address: action.address, abi: action.abi, functionName: action.fn, args: action.args, account, value: action.value, blockNumber: block - 1n } as never));
     return { text: "The same call succeeds when replayed, so the state changed between your signature and its inclusion." };
   } catch (e) {
     return decodeError(e);

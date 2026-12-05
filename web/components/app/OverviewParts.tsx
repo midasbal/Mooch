@@ -332,7 +332,7 @@ export function BasePanel({ b, tokens }: { b: BaseState; tokens: Record<string, 
         ) : (
           <Rows>
             <Row label="Per trade, at most">{unit(l.perTradeCap, info)}</Row>
-            <Row label="Open exposure, at most">{unit(l.maxOpenExposure, info)}</Row>
+            <Row label="Open exposure, at most">{l.maxOpenExposure === 0n ? "No limit" : unit(l.maxOpenExposure, info)}</Row>
             <Row label="Bought per window, at most" hint={windowRatio !== null ? `${Math.round(windowRatio * 100)}% used` : undefined}>
               {l.rollingWindowBuyCap === 0n ? "No window cap" : unit(l.rollingWindowBuyCap, info)}
             </Row>

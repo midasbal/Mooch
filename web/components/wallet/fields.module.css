@@ -1,0 +1,20 @@
+/* Form fields: a label, an input with its unit inside, the bound under it, the error under that. 44 px tall, mono for data. */
+.field { display: grid; gap: 6px; min-width: 0; }
+.field label { font-size: 13.5px; color: var(--bone); font-weight: 500; }
+.row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+.box { position: relative; display: flex; align-items: center; flex: 1 1 160px; min-width: 0; }
+.box input,
+.box select { width: 100%; min-height: 44px; padding: 0 14px; border: 1px solid var(--line-control); border-radius: 10px; background: var(--ink); color: var(--bone); font: inherit; font-size: 14.5px; }
+.box input.mono { font-family: var(--mono); font-size: 14px; font-variant-numeric: tabular-nums; font-variant-ligatures: none; }
+.box input[readonly] { color: var(--muted-small); border-style: dashed; }
+.box input:focus-visible,
+.box select:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
+.unit { position: absolute; right: 12px; font-size: 12.5px; color: var(--muted-small); pointer-events: none; font-family: var(--mono); }
+.box:has(.unit) input { padding-right: 64px; }
+.field[data-invalid="true"] .box input { border-color: var(--bad); }
+.hint { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted-small); }
+.err { margin: 0; display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 1.45; color: var(--bone); }
+.err svg { width: 11px; height: 11px; flex: none; margin-top: 4px; color: var(--bad); }
+.grid { display: grid; gap: 14px 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 640px) { .grid[data-cols="2"], .grid[data-cols="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 960px) { .grid[data-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

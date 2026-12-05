@@ -13,7 +13,7 @@ export const PAGES: AppPage[] = [
   { key: "positions", name: "Positions", path: "/app/positions/", ready: true },
   { key: "vault", name: "Vault", path: "/app/vault/", ready: true },
   { key: "watcher", name: "Watcher", path: "/app/watcher/", ready: true },
-  { key: "leader", name: "Leader", path: "/app/leader/", ready: false },
+  { key: "leader", name: "Leader", path: "/app/leader/", ready: true },
 ];
 
 export function pageFor(pathname: string | null): AppPage {

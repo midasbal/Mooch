@@ -1,7 +1,7 @@
 // The wallet engine: @wagmi/core with EIP-6963 discovery (mipd) and the three chains. A lazy chunk (APP-plan 4, 9.1).
 // Injected wallets only: no WalletConnect, no project id, no third-party account. The engine never signs anything by itself: every
 // transaction is requested from the wallet, which asks the person.
-import { connect, createConfig, disconnect, getAccount, getConnectors, http, reconnect, switchChain, watchAccount, watchConnectors, writeContract } from "@wagmi/core";
+import { connect, createConfig, disconnect, getAccount, getConnectors, http, reconnect, sendTransaction, switchChain, watchAccount, watchConnectors, writeContract } from "@wagmi/core";
 import type { Address } from "viem";
 import { CHAINS, type ChainKey } from "../deployments.ts";
 import { VIEM_CHAIN } from "../app/chains.ts";
@@ -76,6 +76,19 @@ export function createEngine(): Engine {
       remember(null);
       sync();
     },
+    async reauthorize() {
+      const connector = getAccount(config).connector;
+      if (!connector) throw new Error("No wallet is connected.");
+      // the app still believes it is connected, so it is disconnected first: connecting again makes the wallet ask for its accounts
+      try {
+        await disconnect(config);
+      } catch {
+        /* a wallet that cannot revoke is connected again anyway */
+      }
+      await connect(config, { connector } as never);
+      remember(connector.id);
+      sync();
+    },
     async switchTo(chain) {
       // wagmi asks the wallet to switch, and to add the network first (wallet_addEthereumChain) if the wallet does not know it
       await switchChain(config, { chainId: CHAINS[chain].id as never });
@@ -91,6 +104,9 @@ export function createEngine(): Engine {
         value: req.value,
         gas: req.gas,
       } as never);
+    },
+    async sendValue(req) {
+      return sendTransaction(config, { chainId: CHAINS[req.chain].id as never, to: req.to, value: req.value, gas: req.gas } as never);
     },
     async provider() {
       const a = getAccount(config);

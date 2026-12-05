@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { StatePill } from "@/components/ui/StatePill";
 import type { ActionDef } from "@/lib/app/actions";
 import { dryRunAs, gateFor, shortAddress, type Owners } from "@/lib/app/roles";
@@ -18,6 +18,7 @@ import styles from "./wallet.module.css";
  */
 export function ActionCard({
   action,
+  blocked,
   owners,
   title,
   state,
@@ -25,8 +26,11 @@ export function ActionCard({
   unavailable,
   children,
 }: {
-  action: ActionDef;
+  /** null while a form is not valid: the buttons say why they are off */
+  action: ActionDef | null;
   owners: Owners;
+  /** why there is no action yet (a form to fix) */
+  blocked?: string;
   title: string;
   /** the current state of the thing this changes, as a pill */
   state?: ReactNode;
@@ -37,6 +41,10 @@ export function ActionCard({
 }) {
   const w = useWallet();
   const [confirm, setConfirm] = useState(false);
+  // a reconnect disconnects for a moment: the open confirm dialog keeps the account it was opened with, so it is not torn down and its message is not lost
+  const lastAddress = useRef(w.address);
+  if (w.address) lastAddress.current = w.address;
+  const dialogAccount = w.address ?? (confirm ? lastAddress.current : undefined);
   const [connect, setConnect] = useState(false);
   const [engine, setEngine] = useState<Engine | null>(null);
   const [dry, setDry] = useState<{ label: string; res: SimResult } | { running: true } | { why: string } | null>(null);
@@ -45,12 +53,13 @@ export function ActionCard({
     if (w.engine === "ready") void loadEngine().then(setEngine);
   }, [w.engine]);
   // a result belongs to the state it was run against: when the action itself changes, it goes
-  useEffect(() => setDry(null), [action.id, owners.owner, owners.pending]);
+  useEffect(() => setDry(null), [action?.id, owners.owner, owners.pending, action?.args.length ? JSON.stringify(action.args, (_k, v) => (typeof v === "bigint" ? v.toString() : v)) : ""]);
 
-  const gate = gateFor(action, w, owners);
-  const chain = CHAINS[action.chain];
+  const gate = action ? gateFor(action, w, owners) : ({ state: "blocked", text: blocked ?? "Fill in the fields above." } as const);
+  const chain = CHAINS[action?.chain ?? "base"];
 
   async function runDry() {
+    if (!action) return;
     const who = dryRunAs(action, owners, w);
     if (!who.account) return setDry({ why: who.why ?? "Nothing to simulate." });
     setDry({ running: true });
@@ -61,7 +70,7 @@ export function ActionCard({
     if (!engine) return;
     setBusy(true);
     try {
-      await engine.switchTo(action.chain as "base" | "lasna");
+      await engine.switchTo((action?.chain ?? "base") as "base" | "lasna");
     } catch {
       /* refused: nothing changed */
     } finally {
@@ -69,7 +78,7 @@ export function ActionCard({
     }
   }
 
-  const canSend = gate.state === "ok" && !unavailable;
+  const canSend = !!action && gate.state === "ok" && !unavailable;
   return (
     <div className={styles.card}>
       <div className={styles.cardHead}>
@@ -86,7 +95,7 @@ export function ActionCard({
         ) : gate.state === "connect" ? (
           <>
             <StatePill kind="info" quiet>
-              {action.who === "owner" ? "Connect the owner's wallet to do this." : action.who === "pendingOwner" ? "Connect the wallet that was offered ownership." : "Connect a wallet to do this."}
+              {action?.who === "owner" ? "Connect the owner's wallet to do this." : action?.who === "pendingOwner" ? "Connect the wallet that was offered ownership." : "Connect a wallet to do this."}
             </StatePill>
             <button type="button" className="btn btn-ghost" style={{ minHeight: 40 }} onClick={() => setConnect(true)}>
               Connect
@@ -97,7 +106,7 @@ export function ActionCard({
             <StatePill kind="warn">
               This action needs {chain.name}. Your wallet is on {w.chainId === CHAINS.base.id ? CHAINS.base.name : w.chainId === CHAINS.lasna.id ? CHAINS.lasna.name : w.chainId === CHAINS.unichain.id ? CHAINS.unichain.name : `chain ${w.chainId ?? "unknown"}`}.
             </StatePill>
-            {action.chain === "lasna" && <span className="small">If your wallet does not know Reactive Lasna, we will ask it to add the network.</span>}
+            {action?.chain === "lasna" && <span className="small">If your wallet does not know Reactive Lasna, we will ask it to add the network.</span>}
             <button type="button" className="btn btn-ghost" style={{ minHeight: 40 }} disabled={busy || !engine} onClick={() => void switchChain()}>
               Switch to {chain.name}
             </button>
@@ -112,9 +121,9 @@ export function ActionCard({
       </div>
       <div className={styles.btns}>
         <button type="button" className="btn btn-accent" disabled={!canSend} aria-disabled={!canSend} onClick={() => setConfirm(true)}>
-          {action.button}
+          {action?.button ?? "Review"}
         </button>
-        <button type="button" className="btn btn-ghost" onClick={() => void runDry()} disabled={"running" in (dry ?? {})}>
+        <button type="button" className="btn btn-ghost" onClick={() => void runDry()} disabled={!action || "running" in (dry ?? {})}>
           Dry run
         </button>
       </div>
@@ -128,7 +137,7 @@ export function ActionCard({
             <>
               <StatePill kind="info">Simulated {dry.label}. Nothing sent.</StatePill>
               {dry.res.ok ? (
-                <span>It would succeed right now{action.value ? "" : ""}. Gas about {dry.res.gas.toLocaleString("en-US")}. {action.effect}.</span>
+                <span>It would succeed right now. Gas about {dry.res.gas.toLocaleString("en-US")}. {action?.effect}.</span>
               ) : (
                 <>
                   <span>
@@ -147,7 +156,7 @@ export function ActionCard({
           )}
         </div>
       )}
-      {w.address && <ConfirmDialog action={action} account={w.address} open={confirm} onClose={() => setConfirm(false)} />}
+      {dialogAccount && action && <ConfirmDialog action={action} account={dialogAccount} open={confirm} onClose={() => setConfirm(false)} />}
       <ConnectDialog open={connect} onClose={() => setConnect(false)} />
     </div>
   );

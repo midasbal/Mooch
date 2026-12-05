@@ -29,8 +29,10 @@ export function ConfirmDialog({ action, account, open, onClose }: { action: Acti
   const [checked, setChecked] = useState(false);
   const [typed, setTyped] = useState("");
   const [sending, setSending] = useState(false);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<{ text: string; unauthorized: boolean } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
 
+  // the dialog opens and closes with `open`
   useEffect(() => {
     const d = ref.current;
     if (!d) return;
@@ -40,30 +42,48 @@ export function ConfirmDialog({ action, account, open, onClose }: { action: Acti
       setTyped("");
       setRefusal(null);
       setSending(false);
-      setSim({ state: "running" });
-      let live = true;
-      void (async () => {
-        const act = actionRef.current;
-        const r = await simulate(act, account);
-        if (!live) return;
-        if (!r.ok) return setSim({ state: "revert", error: r.error });
-        setSim({ state: "ok", gas: r.gas });
-        try {
-          const fee = await estimateFee(act, r.gas);
-          if (live) setSim({ state: "ok", gas: r.gas, fee });
-        } catch {
-          /* the fee line says it could not be estimated */
-        }
-      })();
-      return () => {
-        live = false;
-      };
     }
     if (!open && d.open) d.close();
+  }, [open]);
+
+  // the simulation runs when it opens, and again for another action or another account (a reconnect can change the account)
+  useEffect(() => {
+    if (!open) return;
+    setSim({ state: "running" });
+    let live = true;
+    void (async () => {
+      const act = actionRef.current;
+      const r = await simulate(act, account);
+      if (!live) return;
+      if (!r.ok) return setSim({ state: "revert", error: r.error });
+      setSim({ state: "ok", gas: r.gas });
+      try {
+        const fee = await estimateFee(act, r.gas);
+        if (live) setSim({ state: "ok", gas: r.gas, fee });
+      } catch {
+        /* the fee line says it could not be estimated */
+      }
+    })();
+    return () => {
+      live = false;
+    };
   }, [open, action.id, account]);
 
   const confirmed = action.danger === "plain" || (action.danger === "checkbox" && checked) || (action.danger === "typed" && typed.trim().toLowerCase() === action.typed);
   const canSend = sim.state === "ok" && confirmed && !sending;
+
+  async function reconnect() {
+    setReconnecting(true);
+    try {
+      const engine = await loadEngine();
+      await engine.reauthorize();
+      setRefusal({ text: "Your wallet is connected again. Nothing was sent yet: confirm to try again.", unauthorized: false });
+    } catch {
+      setRefusal({ text: "The wallet did not reconnect. Nothing was sent. You can try again, or close this and connect from the pill.", unauthorized: true });
+    } finally {
+      setReconnecting(false);
+    }
+  }
 
   async function send() {
     setSending(true);
@@ -73,9 +93,9 @@ export function ConfirmDialog({ action, account, open, onClose }: { action: Acti
       const gas = sim.state === "ok" ? (sim.gas * 12n) / 10n : undefined; // 20 percent headroom over the estimate
       const r = await submit(action, engine, account, gas);
       if (r.ok) onClose();
-      else setRefusal(r.message);
+      else setRefusal({ text: r.message, unauthorized: r.unauthorized });
     } catch {
-      setRefusal("The wallet could not be reached. Nothing was sent.");
+      setRefusal({ text: "The wallet could not be reached. Nothing was sent.", unauthorized: false });
     } finally {
       setSending(false);
     }
@@ -166,7 +186,14 @@ export function ConfirmDialog({ action, account, open, onClose }: { action: Acti
         )}
         {refusal && (
           <div className={styles.msg} data-kind="warn" role="alert">
-            {refusal}
+            {refusal.text}
+            {refusal.unauthorized && (
+              <div style={{ marginTop: 10 }}>
+                <button type="button" className="btn btn-ghost" style={{ minHeight: 44 }} disabled={reconnecting} onClick={() => void reconnect()}>
+                  {reconnecting ? "Waiting for your wallet…" : "Reconnect your wallet"}
+                </button>
+              </div>
+            )}
           </div>
         )}
         {sending && !refusal && <p role="status">Waiting for your wallet. Check it for a signature request.</p>}

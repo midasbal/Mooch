@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Banner } from "@/components/ui/Kit";
 import { acceptOwnershipAction } from "@/lib/app/actions";
 import type { ResolvedPair } from "@/lib/app/pairs";
@@ -11,6 +11,9 @@ import { ConfirmDialog } from "./ConfirmDialog";
 function Nomination({ pair, contract }: { pair: ResolvedPair; contract: "vault" | "watcher" }) {
   const w = useWallet();
   const [open, setOpen] = useState(false);
+  const last = useRef(w.address);
+  if (w.address) last.current = w.address;
+  const account = w.address ?? (open ? last.current : undefined);
   const action = acceptOwnershipAction(pair, contract);
   const right = w.chainId === (contract === "vault" ? 84532 : 5318007);
   const [switching, setSwitching] = useState(false);
@@ -44,7 +47,7 @@ function Nomination({ pair, contract }: { pair: ResolvedPair; contract: "vault" 
       >
         The current owner offered you the {contract}. Nothing changes until you accept: then you own it, and the previous owner no longer does.{right ? "" : ` Accepting is a transaction on ${chainName}, so your wallet has to be on it first.${contract === "watcher" ? " If your wallet does not know Reactive Lasna, it is asked to add the network." : ""}`}
       </Banner>
-      {w.address && <ConfirmDialog action={action} account={w.address} open={open} onClose={() => setOpen(false)} />}
+      {account && <ConfirmDialog action={action} account={account} open={open} onClose={() => setOpen(false)} />}
     </>
   );
 }

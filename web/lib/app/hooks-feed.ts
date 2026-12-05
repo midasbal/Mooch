@@ -21,3 +21,21 @@ export function useFeed(pair: ResolvedPair | undefined): { state: FeedState | nu
   return { state, store };
 }
 
+
+import { leaderStore, type LeaderState, type LeaderStore } from "./leader.ts";
+import type { Address } from "viem";
+
+/** The leader's transfers (Unichain), started while the page is mounted. `tokens` are the tokens the watcher follows. */
+export function useLeaderTxs(pair: ResolvedPair | undefined, tokens: Address[] | undefined): { state: LeaderState | null; store: LeaderStore | null } {
+  const store = pair && tokens?.length ? leaderStore(pair.leader, tokens) : null;
+  const state = useSyncExternalStore(
+    (cb) => (store ? store.subscribe(cb) : () => undefined),
+    () => (store ? store.getSnapshot() : null),
+    () => null,
+  );
+  useEffect(() => {
+    store?.start();
+    return () => store?.stop();
+  }, [store]);
+  return { state, store };
+}

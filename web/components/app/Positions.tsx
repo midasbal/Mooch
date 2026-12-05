@@ -7,6 +7,7 @@ import { LastRead, Live } from "@/components/ui/Live";
 import { StatePill } from "@/components/ui/StatePill";
 import { amount } from "@/lib/app/format";
 import { useConfigured, useLeaderSide, usePositions } from "@/lib/app/hooks-positions";
+import { ActionNotice } from "./OwnerSection";
 import type { ResolvedPair } from "@/lib/app/pairs";
 import { BASE_MS } from "@/lib/app/poll";
 import type { BasePosition, LeaderSide, TokenPosition } from "@/lib/app/positions";
@@ -186,6 +187,7 @@ function Body({ pair }: { pair: ResolvedPair }) {
         );
       })}
       {empty && <EmptyState title="The vault holds nothing yet">Fund it with the base asset to let it follow the leader. Funding is a plain transfer to the vault's address.</EmptyState>}
+      <ActionNotice pair={pair} bases={d.bases} remotes={d.bases.map((b) => b.remote)} />
       <Panel title="What to keep in mind">
         <ul className={styles.note} style={{ paddingLeft: 18, display: "grid", gap: 6 }}>
           <li>Holdings the leader had before the vault existed are not tracked, so a 1 percent sale by the leader can be a full exit for the vault.{untracked ? " The leader holds more than the vault tracks here, which is how that happens." : ""}</li>

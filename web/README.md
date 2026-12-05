@@ -3,7 +3,7 @@
 The Mooch frontend. A static export, no server. Two routes:
 
 - `/` the landing page: hero, Built on ticker, the short version (the manual way, and a process list that completes as you scroll), one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer. The header never hides: a full pill at the top, a compact pill (logo and Open App) after about 80 px of scroll.
-- `/app` the app (stages 1 to 3 of the app plan): Overview (`/app/`), Activity (`/app/feed/`), Positions (`/app/positions/`), Vault (`/app/vault/`), Watcher (`/app/watcher/`), Deployments (`/app/deployments/`) and the guide "Try it yourself" (`/app/start/`). Everything is read live from public RPCs; a browser wallet is optional and loaded on demand. The Leader page is in the pill, disabled, until it exists. `noindex`.
+- `/app` the app (stages 1 to 3 of the app plan): Overview (`/app/`), Activity (`/app/feed/`), Positions (`/app/positions/`), Vault (`/app/vault/`), Watcher (`/app/watcher/`), Leader (`/app/leader/`), Deployments (`/app/deployments/`) and the guide "Try it yourself" (`/app/start/`). Everything is read live from public RPCs; a browser wallet is optional and loaded on demand. `noindex`.
 - `/preview/app-states` every state of the app's shared components, from made-up data (`noindex`).
 - `/preview` the foundations preview, kept as a reference (palette, type, logo, motion, header, backdrops, state pills). It has its own layout, fonts, stylesheet and control panel, is `noindex` and is disallowed in `public/robots.txt`.
 
@@ -186,7 +186,21 @@ Static export, no server, no wallet yet. State is in the query string (`?vault=0
   app's RPC, retrying up to 10 s) and the fee from the sender's balance change. A mined revert is replayed at the block before to decode it. Actions
   in this release: freeze or resume, exit-only, cover a debt (either contract), accept ownership (either contract). **A dry run needs no wallet**: it is an
   `eth_call` as the account that would be allowed, labelled "Simulated as the owner (0x...). Nothing sent."
-- **Not built yet**: the Leader page, the remaining owner actions (limits, bands, bases, tokens, withdrawals, pause, retire, reserve marks), the setup wizard.
+- **Owner actions, complete (Stage 4)**, each one data in `lib/app/actions.ts` and `lib/app/actions-owner.ts`, each through the same pipeline, each with a dry run
+  that needs no wallet. Vault: freeze or resume, exit-only, limits (all twelve fields, every bound of `_setLimits` checked in the form in the contract's words,
+  `lib/app/validate.ts`), the two bands, resume buys, the ETH warning, add or remove a base, follow or stop following a token (the pool is read first, and a pool
+  that does not exist is caught before anything is signed), withdraw, reset the tracked leader position, fund by a plain ETH or token transfer to the fixed address,
+  offer, cancel and accept ownership. Watcher: pause, unpause, retire (permanent), the reserve marks, withdraw or top up the reserve (with a runway preview
+  beside the gauge), add or remove a watched token, bind to a vault (shown only on a watcher that has none), cover a debt, ownership. **The danger ranking:** plain
+  for the bands, marks, resuming buys, unpausing, a debt, cancelling an offer; a checkbox for the limits, exit-only, withdrawing, funding, adding a base, a token or a pool,
+  accepting ownership; a typed word for freezing, pausing, retiring, withdrawing the reserve, offering ownership, resetting the leader position, removing a base or a
+  token, and binding the watcher. A form refuses a bad value where it is typed; the simulation is still the last word, and a revert is decoded in the confirmation.
+- **Leader (Stage 5)**: the leader's own ERC-20 transfers of the followed tokens on Unichain (explorer history, plus a live tail of `eth_getLogs` in 900-block slices),
+  grouped by transaction and classified from the transfers themselves (one token out and a different one in, both against the PoolManager, is a swap the watcher
+  follows; anything else is shown as not followable, with the reason). Each swap is joined by hash to the watcher's and the vault's events and sits on a timeline: a
+  dashed ring while waiting for Reactive, "Reached Reactive", then a filled circle (followed) or a triangle (skipped, with the reason), or after 60 seconds a square, "No
+  vault event", with the reasons the README gives and the ones that apply to this pair right now (a pause, a debt on either side, a reserve under its critical mark). A swap
+  made before the pair existed says so instead of looking missed. The app never says "missed": a missed delivery and a swap that was never eligible look the same.
 
 ### Generating the ABIs
 
@@ -219,3 +233,14 @@ The write pipeline is tested against **local anvil forks** of Base Sepolia and R
 account signs, so no real chain and no key is involved. A Lasna fork needs one `anvil_mine 1` before it answers calls (the chain's blocks lack a field anvil
 wants). The live arrival of a trade is tested by editing the tail's `eth_getLogs` answers to carry made-up events, because the demo leader trades only when its
 script is run.
+
+### Corrections after the first live tests (2026-12-05)
+
+- **Error 4100.** When a wallet answers "The requested method and/or account has not been authorized by the user", the confirm dialog says the wallet has not authorized
+  this account for this site, sends nothing, and offers **Reconnect your wallet**, which disconnects and asks for the accounts again (`eth_requestAccounts`).
+- **Fee paid.** On Base Sepolia the fee was shown as 0 ETH on every action: the sender's balance read at the receipt's block and at the block before it came back equal,
+  a stale or not-yet-sealed read of a chain whose blocks are 0.2 s apart. The fee now comes from the receipt (`gasUsed x effectiveGasPrice + l1Fee`), which cannot go
+  stale; on two real Base Sepolia transactions it equals the sender's balance change to the wei. A balance change larger than that is preferred (it would hold a fee the
+  receipt does not list), a change of 0 beside a priced receipt is ignored, and on Lasna, whose receipts report a gas price of 0, the balance change is still the source.
+- **Highlight.** The accent highlight's ink copy was a second text node, hidden with `aria-hidden`, which still copied twice. It is now a CSS pseudo-element drawn from
+  `data-t`: not text, so it is never read, selected, copied, or found. The rendered pixels are byte-identical (checked on every highlight of the landing and the app).

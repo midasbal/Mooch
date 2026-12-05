@@ -44,13 +44,13 @@ export interface LogsPage {
   next_page_params: Record<string, string | number> | null;
 }
 
-export async function logsPage(chain: ChainKey, address: string, next: LogsPage["next_page_params"] = null): Promise<LogsPage> {
+async function explorerPage<T>(chain: ChainKey, path: string, next: Record<string, string | number> | null): Promise<T> {
   const base = BLOCKSCOUT_API[chain];
   if (!base) throw new Error(`no explorer API for ${chain}`);
-  const qs = next ? `?${new URLSearchParams(Object.entries(next).map(([k, v]) => [k, String(v)]))}` : "";
-  const url = `${base}/api/v2/addresses/${address}/logs${qs}`;
+  const qs = next ? `${path.includes("?") ? "&" : "?"}${new URLSearchParams(Object.entries(next).map(([k, v]) => [k, String(v)]))}` : "";
+  const url = `${base}/api/v2/addresses/${path}${qs}`;
   const hit = cache.get(url);
-  if (hit) return hit as Promise<LogsPage>;
+  if (hit) return hit as Promise<T>;
   if (Date.now() < blockedUntil) throw new RateLimited(blockedUntil - Date.now());
   if (used >= REQUEST_BUDGET) throw new BudgetUsed();
   used += 1;
@@ -65,7 +65,7 @@ export async function logsPage(chain: ChainKey, address: string, next: LogsPage[
         throw new RateLimited(wait);
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const page = (await res.json()) as LogsPage;
+      const page = (await res.json()) as T;
       recordOk("blockscout", host);
       return page;
     } catch (e) {
@@ -76,6 +76,29 @@ export async function logsPage(chain: ChainKey, address: string, next: LogsPage[
   })();
   cache.set(url, p);
   return p;
+}
+
+export function logsPage(chain: ChainKey, address: string, next: LogsPage["next_page_params"] = null): Promise<LogsPage> {
+  return explorerPage<LogsPage>(chain, `${address}/logs`, next);
+}
+
+/** One ERC-20 transfer as the explorer lists it (the leader's page of transfers). */
+export interface RawTransfer {
+  transaction_hash: string;
+  block_number: number;
+  timestamp: string;
+  log_index: number;
+  from: { hash: string };
+  to: { hash: string };
+  token: { address_hash: string; symbol?: string; decimals?: string };
+  total: { value: string; decimals?: string };
+}
+export interface TransfersPage {
+  items: RawTransfer[];
+  next_page_params: Record<string, string | number> | null;
+}
+export function tokenTransfersPage(chain: ChainKey, address: string, next: TransfersPage["next_page_params"] = null): Promise<TransfersPage> {
+  return explorerPage<TransfersPage>(chain, `${address}/token-transfers?type=ERC-20`, next);
 }
 
 export interface Decoded<A extends Abi> {
