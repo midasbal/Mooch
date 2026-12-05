@@ -5,29 +5,43 @@ import styles from "./Hero.module.css";
 // 370 x 10 viewBox. The path is hand-set so the line is not a perfect curve.
 const UNDERLINE = "M2 6.6 C 38 3.2, 72 8.4, 112 5.2 S 182 2.6, 224 6 S 300 8.1, 368 3.4";
 
+// One line of the headline: the sharp text plus an aria-hidden blurred copy that the reveal cross-fades from (see styles/motion.css).
+function Line({ i, className = "", ghost, children }: { i: number; className?: string; ghost: string; children: React.ReactNode }) {
+  return (
+    <span className={`${styles.line} ${className} reveal-line`} style={vars({ "--i": i })}>
+      <span className="rl-sharp">{children}</span>
+      <span className="rl-ghost" aria-hidden>
+        {ghost}
+      </span>
+    </span>
+  );
+}
+
 export function Hero() {
   return (
     <section id="top" className={styles.hero} aria-labelledby="hero-title">
       <div className="wrap">
         <h1 id="hero-title" className={styles.hl}>
-          <span className={`${styles.line} reveal`} style={vars({ "--i": 0 })}>
+          <Line i={0} ghost="A wallet you follow">
             A wallet you follow
-          </span>{" "}
-          <span className={`${styles.line} reveal`} style={vars({ "--i": 1 })}>
+          </Line>{" "}
+          <Line i={1} ghost="swaps on Unichain.">
             swaps on Unichain.
-          </span>{" "}
-          <span className={`${styles.line} ${styles.muted} reveal`} style={vars({ "--i": 2 })}>
+          </Line>{" "}
+          <Line i={2} className={styles.muted} ghost="Your vault follows on Base">
             Your vault follows on Base
-          </span>{" "}
-          <span className={`${styles.line} ${styles.last} reveal`} style={vars({ "--i": 3 })}>
+          </Line>{" "}
+          <Line i={3} className={styles.last} ghost="in about a second.">
             <span className={styles.phrase}>
               in about a second
               <svg className={styles.underline} viewBox="0 0 370 10" preserveAspectRatio="none" aria-hidden focusable="false">
-                <path className="draw" pathLength={1} d={UNDERLINE} style={vars({ "--d": "1000ms" })} />
+                <path d={UNDERLINE} />
               </svg>
+              {/* Uncovers the underline from left to right. A transform animation, so it runs on the compositor. */}
+              <span className={`${styles.cover} cover`} aria-hidden />
             </span>
             .
-          </span>
+          </Line>
         </h1>
 
         <p className={`${styles.sub} reveal-soft`} style={vars({ "--d": "700ms" })}>

@@ -29,6 +29,24 @@
   color: var(--accent);
 }
 .underline path { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; }
+/* The cover has the page's colour and shrinks away from the left, so the underline looks drawn in. */
+.cover {
+  position: absolute;
+  left: -2px;
+  width: calc(100% + 4px);
+  bottom: -0.2em;
+  aspect-ratio: 37 / 1;
+  background: var(--ink);
+  transform-origin: 100% 50%;
+  animation: uncover calc(900ms * var(--reveal-scale, 1)) var(--ease-out) forwards;
+  animation-delay: calc(1000ms * var(--reveal-scale, 1));
+}
+@keyframes uncover {
+  to { transform: scaleX(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cover { display: none; }
+}
 
 .sub {
   max-width: 56ch;

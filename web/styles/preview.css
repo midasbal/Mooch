@@ -372,6 +372,9 @@
 :root:has(.preview-root[data-motion="reduce"]) { scroll-behavior: auto; }
 .preview-root[data-motion="reduce"] .reveal,
 .preview-root[data-motion="reduce"] .reveal-soft { animation: none; opacity: 1; filter: none; transform: none; }
+.preview-root[data-motion="reduce"] .reveal-line,
+.preview-root[data-motion="reduce"] .rl-sharp { animation: none; opacity: 1; transform: none; }
+.preview-root[data-motion="reduce"] .rl-ghost { display: none; }
 .preview-root[data-motion="reduce"] .draw { animation: none; stroke-dashoffset: 0; }
 .preview-root[data-motion="reduce"] .marquee-inner { animation: none; width: auto; flex-wrap: wrap; }
 .preview-root[data-motion="reduce"] .marquee-inner > [aria-hidden="true"] { display: none; }

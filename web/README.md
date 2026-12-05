@@ -41,7 +41,7 @@ Response headers are set in `vercel.json` (no CSP yet).
 - `scripts/check-links.mjs` (on demand, not in the build): requests every external link in `out/` and checks the landing's
   anchors. Run `node scripts/check-links.mjs --skip=github.com` while the repository is private, and without `--skip` once it
   is public. `--list` prints the links without requests.
-- `scripts/measure-bundle.mjs` (after the build): first-load JavaScript per page, gzip, warns over 150 KB for `/`. Scripts
+- `scripts/measure-bundle.mjs` (after the build): first-load JavaScript per page, gzip, warns over 155 KB for `/` (see Bundle budget below). Scripts
   marked `noModule` (legacy browser polyfills) are not counted: a browser that supports modules never fetches them.
 
 ## The accent rule
@@ -50,6 +50,22 @@ Signal orange (`#FF6A2B`) appears only as: the primary action (Open App), the he
 (`components/Highlight.tsx`), the follower (the second o of the logo, and the follower rings in Enter), and the footer
 block, the page's one large brand area. Nothing else. On the footer block there is no orange-on-orange: text and the
 button are ink (button text bone), the focus ring is ink. Status colours are never the accent.
+
+## Bundle budget
+
+The landing's first-load JavaScript budget is 155 KB gzip (it was 150 KB). It was raised in December 2026 for the back-to-top button
+and the hero reveal rework (back-to-top and hero loading, December 2026): the button is about 0.5 KB and the hero now carries a
+blurred copy of each headline line so that its reveal can run on the compositor. Copy and features were not trimmed to stay under
+150 KB. The reveal's measured effect is in the hero performance notes below.
+
+## Hero reveal performance
+
+The headline's blur, fade and rise (1,200 ms a line, 160 ms between lines, `--reveal-scale`) runs on opacity and transform only.
+In a Chromium trace of a cold load at 4x CPU, any animation that included `filter` or `stroke-dashoffset` stayed on the main
+thread, which is busy hydrating the page for the first 1 to 1.5 s, and about 55 to 65 frames were dropped. Now each line is its own
+element with a static, blurred, aria-hidden copy that cross-fades to the sharp text, and the underline is uncovered by a
+transform, so the reveal keeps its frame rate while the page hydrates. Do not put `filter` or `stroke-dashoffset` back into a
+hero animation. The font was checked and is not the cause: it is preloaded and ready before the first paint.
 
 ## Where things are
 

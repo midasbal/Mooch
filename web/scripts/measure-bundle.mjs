@@ -10,7 +10,8 @@ import { gzipSync, brotliCompressSync } from "node:zlib";
 
 const web = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const out = join(web, "out");
-const BUDGET_KB = 150;
+// Raised from 150 to 155 KB in December 2026 for the back-to-top button and the hero reveal rework (web/README.md, Bundle budget).
+const BUDGET_KB = 155;
 
 if (!existsSync(out)) {
   console.error("measure-bundle: out/ not found. Run the build first.");

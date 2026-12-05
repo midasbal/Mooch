@@ -40,6 +40,7 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   themeColor: "#0B0C0E",
   colorScheme: "dark",
+  viewportFit: "cover", // lets the back-to-top button respect the safe-area insets on phones
 };
 
 const fontVars = [schibsted, geistMono, instrumentSerif].map((f) => f.variable).join(" ");

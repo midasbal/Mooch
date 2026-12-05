@@ -84,6 +84,8 @@
 }
 
 @media (max-width: 700px) {
+  /* keep the right-hand columns clear of the back-to-top button's column */
+  .cols > div:nth-child(even) { padding-right: 44px; }
   .footer { padding-top: 56px; }
   .divider { margin-top: 48px; }
 }

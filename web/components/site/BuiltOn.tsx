@@ -21,6 +21,7 @@ function Row({ hidden }: { hidden?: boolean }) {
             width={Math.round((b.logo.w / b.logo.h) * (b.height ?? HEIGHT))}
             style={b.height ? { height: b.height } : undefined}
             decoding="async"
+            loading="lazy"
           />
           {b.tag ? <span className={styles.tag}>{b.tag}</span> : null}
           <span className="sr">{b.name}</span>

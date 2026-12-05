@@ -124,7 +124,12 @@
 
 @media (max-width: 700px) {
   .section { padding-block: 64px; }
-  .answer { padding-right: 8px; }
+}
+/* The back-to-top button sits at the bottom right of the screen. Keep the plus icons and the source chips clear of its column,
+   so it never covers a tap target on a phone or a tablet. */
+@media (max-width: 1340px) {
+  .q { padding-right: 60px; }
+  .answer { padding-right: 60px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .item::before,

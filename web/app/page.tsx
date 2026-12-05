@@ -7,6 +7,7 @@ import { Footer } from "@/components/site/Footer";
 import { Header } from "@/components/site/Header";
 import { Hero } from "@/components/site/Hero";
 import { Limits } from "@/components/site/Limits";
+import { BackToTop } from "@/components/site/BackToTop";
 import { Reveals } from "@/components/site/Reveals";
 import { REPO_URL } from "@/lib/deployments";
 
@@ -27,6 +28,7 @@ export default function Landing() {
         <EnterSection />
       </main>
       <Footer />
+      <BackToTop />
       <Reveals />
     </>
   );

@@ -1,29 +1,34 @@
 /* Shared animation. The only blur() in the project is the reveal below, at most 8 px (scripts/lint-copy.mjs enforces it).
    Every duration and delay is multiplied by --reveal-scale (default 1, set in tokens.css). */
 
-@keyframes reveal {
+/* The reveal is two animations on the same element. Moving and fading (opacity and transform) run on the compositor, for the
+   full 1,200 ms. The blur is a separate, shorter animation: in the trace, any animation that includes filter is kept off the
+   compositor and costs the main thread a style and paint pass every frame, so it runs for as short a time as still reads as a
+   blur, and at 5 px at most. */
+@keyframes reveal-move {
   0% {
     opacity: 0;
-    filter: blur(8px);
     transform: translateY(0.35em);
     animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
   }
   70% {
     opacity: 1;
-    filter: blur(2px);
     transform: translateY(0.06em);
     animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
   }
   85% {
     opacity: 1;
-    filter: blur(0);
     transform: translateY(0.02em);
   }
   100% {
     opacity: 1;
-    filter: none;
     transform: translateY(0);
   }
+}
+
+@keyframes reveal-blur {
+  from { filter: blur(5px); }
+  to { filter: blur(0); }
 }
 
 @keyframes fade-rise {
@@ -55,8 +60,43 @@
 /* Hero lines and page headers: blur, fade and rise. 1,200 ms a line, 160 ms between lines. backwards: hold the first
    frame during the delay, then fall back to the plain style so no filter is left behind. */
 .reveal {
-  animation: reveal calc(1200ms * var(--reveal-scale, 1)) linear backwards;
+  animation:
+    reveal-move calc(1200ms * var(--reveal-scale, 1)) linear backwards,
+    reveal-blur calc(700ms * var(--reveal-scale, 1)) ease-out backwards;
   animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
+}
+
+/* The hero's headline lines. A cross-fade from a blurred copy to the sharp text, with the same rise. The blur is a STATIC filter on
+   the ghost copy and only opacity and transform ever animate, so the whole reveal runs on the compositor and keeps going while the
+   main thread is busy hydrating the page. (Animating filter or stroke-dashoffset instead drops about 55 to 65 frames at 4x CPU.)
+   The ghost is aria-hidden and not selectable. */
+.reveal-line {
+  position: relative;
+  animation: reveal-move calc(1200ms * var(--reveal-scale, 1)) linear backwards;
+  animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
+}
+.rl-sharp {
+  display: block;
+  animation: rl-in calc(700ms * var(--reveal-scale, 1)) ease-out backwards;
+  animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
+}
+.rl-ghost {
+  position: absolute;
+  inset: 0;
+  display: block;
+  filter: blur(5px);
+  pointer-events: none;
+  user-select: none;
+  animation: rl-out calc(700ms * var(--reveal-scale, 1)) ease-out forwards;
+  animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
+}
+@keyframes rl-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes rl-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
 /* Opacity and rise only, for text that is not a headline. */
@@ -88,7 +128,9 @@
 /* Section headings blur in once, like the hero. The animation replaces the transition. */
 [data-reveal="blur"][data-rv="pre"] { transform: none; }
 [data-reveal="blur"][data-rv="in"] {
-  animation: reveal calc(1000ms * var(--reveal-scale, 1)) linear backwards;
+  animation:
+    reveal-move calc(1000ms * var(--reveal-scale, 1)) linear backwards,
+    reveal-blur calc(600ms * var(--reveal-scale, 1)) ease-out backwards;
   transition: none;
 }
 
@@ -100,6 +142,9 @@
 
 /* Reduced motion: final states, no movement. */
 @media (prefers-reduced-motion: reduce) {
+  .reveal-line,
+  .rl-sharp { animation: none; opacity: 1; transform: none; }
+  .rl-ghost { display: none; }
   .reveal,
   .reveal-soft { animation: none; opacity: 1; filter: none; transform: none; }
   .draw { animation: none; stroke-dashoffset: 0; }

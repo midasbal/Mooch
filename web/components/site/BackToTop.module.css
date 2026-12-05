@@ -1,0 +1,110 @@
+/* Back to top. A small round button, fixed bottom right, inside a thin ring that fills in the accent as the page scrolls.
+   Hidden at the top; it fades and rises in after about one viewport. Mostly CSS: the ring is a scroll-driven animation where the
+   browser supports it (BackToTop.tsx writes --p from the scroll position otherwise). */
+
+.sentinel {
+  position: absolute;
+  top: 100vh;
+  top: 100svh;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.btt {
+  --c-bg: var(--surface);
+  --c-fg: var(--bone);
+  --c-ring: var(--accent);
+  --c-track: var(--line);
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 40;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--c-fg);
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(8px);
+  transition:
+    opacity 240ms var(--ease-out),
+    transform 240ms var(--ease-out),
+    visibility 0s linear 240ms;
+}
+.btt[data-show="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0);
+  transition-delay: 0s;
+}
+
+/* over the orange footer: ink on orange, so nothing vanishes */
+.btt[data-tone="ink"] {
+  --c-bg: var(--ink);
+  --c-fg: var(--bone);
+  --c-ring: var(--ink);
+  --c-track: rgb(11 12 14 / 0.25);
+}
+
+.disc {
+  position: absolute;
+  inset: 4px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--c-bg);
+  border: 1px solid var(--line-control);
+  transition: background-color 200ms var(--ease-out), border-color 200ms var(--ease-out);
+}
+.btt[data-tone="ink"] .disc { border-color: var(--ink); }
+
+.arrow { width: 16px; height: 16px; transition: transform 200ms var(--ease-out), color 200ms var(--ease-out); }
+.arrow path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+.ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none; }
+.ring circle { fill: none; stroke-width: 1.5; }
+.track { stroke: var(--c-track); }
+.fill {
+  stroke: var(--c-ring);
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: calc(1 - var(--p, 0));
+}
+/* The ring animation only exists while the button is shown. A scroll-driven animation on stroke-dashoffset is not composited, and
+   running it from the first frame cost about 30 dropped frames at 4x CPU while the page was still hydrating. */
+@supports (animation-timeline: scroll()) {
+  .fill { stroke-dashoffset: 1; }
+  .btt[data-show="true"] .fill {
+    animation: ring-fill linear both;
+    animation-timeline: scroll(root block);
+  }
+}
+@keyframes ring-fill { to { stroke-dashoffset: 0; } }
+
+.btt:focus-visible { outline: 2px solid var(--bone); outline-offset: 3px; }
+.btt[data-tone="ink"]:focus-visible { outline-color: var(--ink); }
+
+/* a mouse only: the disc fills with the accent, the arrow turns ink and nudges up 2 px */
+@media (hover: hover) and (pointer: fine) {
+  .btt:hover .disc { background: var(--accent); border-color: var(--accent); }
+  .btt:hover .arrow { color: var(--ink); transform: translateY(-2px); }
+  .btt[data-tone="ink"]:hover .disc { background: #1c1e23; }
+  .btt[data-tone="ink"]:hover .arrow { color: var(--bone); }
+}
+
+/* Reduced motion: it appears and disappears at once, nothing animates. The ring still shows how far the page has scrolled. */
+@media (prefers-reduced-motion: reduce) {
+  .btt,
+  .btt[data-show="true"] { transition: none; transform: none; }
+  .disc,
+  .arrow { transition: none; }
+  .btt:hover .arrow { transform: none; }
+}
