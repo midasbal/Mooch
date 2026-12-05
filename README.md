@@ -144,7 +144,7 @@ In the first receipt, the second topic of the vault's `Mirrored` log is the seco
 
 ### The source matches the deployed bytecode
 
-A clean build of `src/` reproduces both deployed contracts: each deployment transaction's input is byte for byte the local creation bytecode followed by the constructor arguments, and the code on chain equals the local runtime code with the immutable values filled in (checked on 2026-12-01). Build settings: solc 0.8.30, optimizer with 200 runs, via IR, EVM version cancun, `bytecode_hash = "none"`. **The contracts have not yet been submitted to a block explorer for verification.**
+A clean build of `src/` reproduces both deployed contracts: each deployment transaction's input is byte for byte the local creation bytecode followed by the constructor arguments, and the code on chain equals the local runtime code with the immutable values filled in (checked on 2026-12-01). Build settings: solc 0.8.30, optimizer with 200 runs, via IR, EVM version cancun, `bytecode_hash = "none"`. **Both contracts are verified on block explorers.** MoochVault: [Sourcify](https://sourcify.dev/#/lookup/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8) and [Blockscout on Base Sepolia](https://base-sepolia.blockscout.com/address/0xABa540C39e2F78eA4CA2c7dBa5A475099FDb4dc8?tab=contract). MoochWatcher: [Sourcify](https://sourcify.dev/#/lookup/0x688565A4B5ED88b1999305Bdd3B47a290767575c) and [Reactscan](https://lasna.reactscan.net/address/0x688565A4B5ED88b1999305Bdd3B47a290767575c), which shows "Contract Source Code Verified (Exact Match)". The Sourcify results are a partial match, not an exact one, because `bytecode_hash` is "none" (no metadata hash is embedded in the build).
 
 To check the creation bytecode yourself (needs `jq`; the first build is slow, about 13 minutes on our machine):
 
@@ -159,7 +159,7 @@ SENT=$(cast tx 0x201b2c862a877675555b048b2569e487bcfee9bbe3e2100f8efcbab0888474a
 [[ "$SENT" == "$LOCAL"* ]] && echo "watcher: match"
 ```
 
-**Stale gas comments in `src/`, left on purpose.** Comments in `MoochWatcher.sol` and `MoochVault.sol` still give old callback-gas figures (670,000 and 520,000 delivered, and the watcher's 650,000 minimum as if it were enough). **They are deliberately not edited:** `src/` stays byte-identical to the source of the deployed contracts, so that the source verified later is exactly that source. NatSpec is part of the compiler's metadata, so editing a comment changes the metadata. It would **not** change the bytecode, because no metadata hash is embedded in this build. So the chain cannot show that the comments are unchanged; only leaving the files alone keeps them so. The figures in this file are the correct ones.
+**Stale gas comments in `src/`, left on purpose.** Comments in `MoochWatcher.sol` and `MoochVault.sol` still give old callback-gas figures (670,000 and 520,000 delivered, and the watcher's 650,000 minimum as if it were enough). **They are deliberately not edited:** apart from line 1 of each file, `src/` stays byte-identical to the source of the deployed contracts. On 2026-12-05 the SPDX identifier on line 1 changed from `UNLICENSED` to `MIT`. The compiled bytecode is unchanged, and was re-proven byte for byte. NatSpec is part of the compiler's metadata, so editing a comment changes the metadata. It would **not** change the bytecode, because no metadata hash is embedded in this build. So the chain cannot show that the comments are unchanged; only leaving the files alone keeps them so. The figures in this file are the correct ones.
 
 ## Evidence
 
@@ -547,10 +547,12 @@ script/Mooch*Ops.s.sol        the single transactions used for the redeploy, the
 test/                         unit, integration, invariant and fork tests
 test/probe/                   the gas probe's measurements (run through tools/gas_probe.py)
 tools/                        gas_probe.py, leader_coverage.py, vault_tokens.py (used by check()), and their tests
-lib/                          vendored dependencies
+lib/                          dependencies, as git submodules pinned to exact commits
 ```
 
 ## Build and test
+
+The dependencies are git submodules, so after cloning run `git submodule update --init` (not `--recursive`) before `forge build`.
 
 ```bash
 forge build
@@ -564,7 +566,7 @@ To deploy your own pair, follow the order and variables in `.env.example`. The s
 
 ## Dependencies and license
 
-Vendored under `lib/`:
+Git submodules under `lib/`, each pinned to an exact commit (the forge-std tag `v1.17.0` is commit `f3dae6e6ee381f25eb6a246f7da9b85c91a68219`). After cloning, run `git submodule update --init`, **not** `--recursive`: the nested submodules are not needed.
 
 | Library | Repository | Version |
 |---|---|---|
@@ -573,4 +575,4 @@ Vendored under `lib/`:
 | forge-std | https://github.com/foundry-rs/forge-std | tag `v1.17.0` |
 | solmate (`src/auth/Owned.sol` only, used by the tests through v4-core) | https://github.com/transmissions11/solmate | commit `89365b880c4f3c786bdd453d4b8e8fe410344a69` |
 
-v4-core carries mixed licenses (BUSL-1.1 for core contracts, MIT for most interfaces and libraries); see `lib/v4-core/licenses/`. `src/` imports only interfaces and libraries from it. The project's own files carry `SPDX-License-Identifier: UNLICENSED` as a placeholder: **no license has been chosen yet.**
+v4-core carries mixed licenses (BUSL-1.1 for core contracts, MIT for most interfaces and libraries); see `lib/v4-core/licenses/`. `src/` imports only interfaces and libraries from it. The project's own code is licensed under MIT (see `LICENSE`); the dependencies keep their own licenses and are not covered by it.
