@@ -1,0 +1,92 @@
+Font sources and licences
+=========================
+
+Every font is released under the SIL Open Font License, Version 1.1. The licence text sits next to this file,
+one copy per family (*-OFL.txt), exactly as published in the font's own repository. Checked on 2026-12-05: each
+file's title and copyright header were read, the IBM Plex Mono text was read in full, and the other five bodies are
+identical to it after the copyright header (compared as whitespace-normalised text by SHA-256).
+
+The .woff2 files in web/fonts are the release files from each official repository, byte for byte. They were not
+subset, converted or edited. IBM Plex declares the Reserved Font Name "Plex", so it must stay unmodified.
+
+Each entry: file, bytes, SHA-256, official repository, commit, path in that repository.
+
+Geist-Variable.woff2
+  bytes   69760
+  sha256  2ffebe993e969069a9789d15164b7715d42491b5835516c5e3b935d5f81b05f1
+  source  https://github.com/vercel/geist-font
+  commit  ef2597cfc42f4797676df105517ccc0a1cfa6569
+  path    fonts/Geist/webfonts/Geist[wght].woff2
+  licence Geist-OFL.txt (Copyright 2026 The Geist Project Authors)
+
+GeistMono-Variable.woff2
+  bytes   71596
+  sha256  afaacc4c5fbba89d2ebf7a02dc4070208540874592a5504d57175782fe893101
+  source  https://github.com/vercel/geist-font
+  commit  ef2597cfc42f4797676df105517ccc0a1cfa6569
+  path    fonts/GeistMono/webfonts/GeistMono[wght].woff2
+  licence Geist-OFL.txt (Copyright 2026 The Geist Project Authors)
+
+InstrumentSans-Variable.woff2
+  bytes   88784
+  sha256  aa72922aafcc0dc18f36ec1d805b0212057dabe8b9d5b8b57f67035aea1b826d
+  source  https://github.com/Instrument/instrument-sans
+  commit  7fa22308a3d0c94ee2b3cd537a1196b65db34a3e
+  path    fonts/webfonts/InstrumentSans[wdth,wght].woff2
+  licence InstrumentSans-OFL.txt (Copyright 2022 The Instrument Sans Project Authors)
+
+InstrumentSerif-Regular.woff2
+  bytes   27440
+  sha256  ca21b99b0d6b88a0dc34cebfe48104611e5c7f8f92746bed26c37aa470174322
+  source  https://github.com/Instrument/instrument-serif
+  commit  65c0ef225f386a3c7e87570a4aa9cc0262c2fd81
+  path    fonts/webfonts/InstrumentSerif-Regular.woff2
+  licence InstrumentSerif-OFL.txt (Copyright 2022 The Instrument Serif Project Authors)
+
+InstrumentSerif-Italic.woff2
+  bytes   28096
+  sha256  4f7aacc18d491dea8778bbc591db87b9455625899ed5f913957e7fd82604c294
+  source  https://github.com/Instrument/instrument-serif
+  commit  65c0ef225f386a3c7e87570a4aa9cc0262c2fd81
+  path    fonts/webfonts/InstrumentSerif-Italic.woff2
+  licence InstrumentSerif-OFL.txt (Copyright 2022 The Instrument Serif Project Authors)
+
+HankenGrotesk-Variable.woff2
+  bytes   62244
+  sha256  170db667e22d3d138440de92431b2a4c7695ad06bef89354e59b25b4114dd7eb
+  source  https://github.com/marcologous/hanken-grotesk
+  commit  eff37d18946b018ad239cf5fd3992db5d19b82a0
+  path    fonts/webfonts/HankenGrotesk[wght].woff2
+  licence HankenGrotesk-OFL.txt (Copyright 2021 The Hanken Grotesk Project Authors)
+
+SchibstedGrotesk-Variable.woff2
+  bytes   70444
+  sha256  8b77a34cdd59455aa3434e949597e99346204d40357905fd918df20ed1139ac1
+  source  https://github.com/schibsted/schibsted-grotesk
+  commit  d485f61f105e1b3935f4d21dfb4d371359798603
+  path    fonts/variable/SchibstedGrotesk[wght].woff2
+  licence SchibstedGrotesk-OFL.txt (Copyright 2023 The Schibsted-Grotesk Project Authors)
+
+IBMPlexMono-Regular.woff2
+  bytes   49248
+  sha256  ba204497f16b6d334cee9d1e963a831b73e3a56e1d6300a8489d18df7214b350
+  source  https://github.com/IBM/plex
+  commit  ba3013d72a8419a22c758cc51c44e04ac7ea565b
+  path    packages/plex-mono/fonts/complete/woff2/IBMPlexMono-Regular.woff2
+  licence IBMPlexMono-OFL.txt (Copyright 2017 IBM Corp. with Reserved Font Name "Plex")
+
+IBMPlexMono-Medium.woff2
+  bytes   50400
+  sha256  33faf307fa6031fb4062276d7320a6d632de890cbb347576fd80cfa01077bc25
+  source  https://github.com/IBM/plex
+  commit  ba3013d72a8419a22c758cc51c44e04ac7ea565b
+  path    packages/plex-mono/fonts/complete/woff2/IBMPlexMono-Medium.woff2
+  licence IBMPlexMono-OFL.txt (Copyright 2017 IBM Corp. with Reserved Font Name "Plex")
+
+IBMPlexMono-SemiBold.woff2
+  bytes   50600
+  sha256  6a825b4824c01cbb401e829e5a066a1818411bcb3538b5a5792c5ca9b82343c3
+  source  https://github.com/IBM/plex
+  commit  ba3013d72a8419a22c758cc51c44e04ac7ea565b
+  path    packages/plex-mono/fonts/complete/woff2/IBMPlexMono-SemiBold.woff2
+  licence IBMPlexMono-OFL.txt (Copyright 2017 IBM Corp. with Reserved Font Name "Plex")

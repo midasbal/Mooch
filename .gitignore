@@ -3,6 +3,9 @@ cache/
 broadcast/
 .env
 __pycache__/
+node_modules/
+.next/
+.vercel/
 
 # Keys and credentials
 .env.*
