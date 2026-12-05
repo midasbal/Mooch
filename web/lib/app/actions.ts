@@ -20,8 +20,12 @@ export interface ReadBack {
 
 export interface ActionDef {
   id: string;
-  /** "value": a plain transfer of the chain's own currency to `address` (no function). Default: a contract call. */
-  kind?: "call" | "value";
+  
+  kind?: "call" | "value" | "create";
+  /** for a contract creation: the creation bytecode with its constructor arguments appended */
+  data?: `0x${string}`;
+  /** called with the receipt of a successful transaction, before the read-back (the setup wizard learns a new address from it) */
+  onReceipt?: (receipt: { contractAddress?: Address | null; blockNumber: bigint }) => void;
   contract: "vault" | "watcher";
   chain: ChainKey;
   address: Address;

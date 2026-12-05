@@ -156,6 +156,14 @@ ${Object.entries(small)
     .map(([k, v]) => `export const ${k} = [\n${v.map((e) => `  ${JSON.stringify(e)},`).join("\n")}\n] as const;\n`)
     .join("\n")}`,
 );
+// The creation bytecode, for the setup wizard only (a lazy chunk: nothing else imports lib/creation).
+mkdirSync(join(web, "lib", "creation"), { recursive: true });
+for (const [name, a] of [["vault", vault], ["watcher", watcher]]) {
+  writeFileSync(
+    join(web, "lib", "creation", `${name}.ts`),
+    `${banner(`The creation bytecode of ${name === "vault" ? "MoochVault" : "MoochWatcher"} (constructor arguments are appended by the caller). keccak256 ${info(a).creationKeccak256}.`)}\nexport const ${name}Creation = "${hex(a.bytecode.object)}" as const;\n`,
+  );
+}
 console.log(`gen-abi: solc ${solc}`);
 console.log(`  vault   ${vault.abi.length} ABI entries, creation ${info(vault).creationBytes} bytes, runtime ${info(vault).runtimeBytes} bytes`);
 console.log(`  watcher ${watcher.abi.length} ABI entries, creation ${info(watcher).creationBytes} bytes, runtime ${info(watcher).runtimeBytes} bytes`);

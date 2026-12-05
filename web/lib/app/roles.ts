@@ -54,7 +54,7 @@ export function dryRunAs(action: ActionDef, owners: Owners, wallet: Pick<WalletS
     return isSet(owners.pending) ? { account: owners.pending, label: `as the account offered ownership (${shortAddress(owners.pending)})` } : { label: "", why: "No ownership transfer is pending, so there is nothing to simulate." };
   }
   // a transfer of the visitor's own funds is simulated from their own account, or not at all
-  if (action.kind === "value" || action.id.startsWith("fundToken:")) {
+  if (action.kind === "value" || action.kind === "create" || action.id.startsWith("fundToken:")) {
     return wallet.address ? { account: wallet.address, label: `as your account (${shortAddress(wallet.address)})` } : { label: "", why: "A transfer is simulated from your own account, so connect a wallet to dry-run it." };
   }
   const who = wallet.address ?? ("0x000000000000000000000000000000000000dEaD" as Address);

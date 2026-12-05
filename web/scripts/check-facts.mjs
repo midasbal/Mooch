@@ -182,7 +182,7 @@ if (readme !== null) {
     const rel = relative(web, f);
     for (const m of text.matchAll(/functionName:\s*"(\w+)"/g)) if (!fns.has(m[1])) fail(`abi: ${rel} calls ${m[1]}(), which no ABI has`);
     for (const m of text.matchAll(/\b(?:d|ev)\.name === "(\w+)"/g)) if (!evs.has(m[1])) fail(`abi: ${rel} reads the event ${m[1]}, which no ABI has`);
-    for (const m of text.matchAll(/\bfn: "(\w+)"/g)) if (m[1] && !fns.has(m[1])) fail(`abi: ${rel} calls ${m[1]}(), which no ABI has`);
+    for (const m of text.matchAll(/\bfn: "(\w+)"/g)) if (m[1] && m[1] !== "constructor" && !fns.has(m[1])) fail(`abi: ${rel} calls ${m[1]}(), which no ABI has`);
     for (const m of text.matchAll(/, (?:V|W), "(\w+)"/g)) if (!fns.has(m[1])) fail(`abi: ${rel} reads ${m[1]}(), which no ABI has`);
     for (const m of text.matchAll(/const names = \[([^\]]+)\] as const/g)) {
       for (const n of m[1].match(/"(\w+)"/g) || []) if (!fns.has(n.slice(1, -1))) fail(`abi: ${rel} reads ${n.slice(1, -1)}(), which no ABI has`);

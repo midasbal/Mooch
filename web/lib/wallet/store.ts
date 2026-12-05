@@ -57,6 +57,8 @@ export interface Engine {
   write(req: WriteRequest): Promise<`0x${string}`>;
   /** sends the chain's own currency from the connected account to `to`; resolves with the transaction hash */
   sendValue(req: { chain: ChainKey; to: Address; value: bigint; gas?: bigint }): Promise<`0x${string}`>;
+  /** sends a transaction with data and, if `to` is missing, creates a contract; resolves with the hash */
+  sendData(req: { chain: ChainKey; to?: Address; data: `0x${string}`; value?: bigint; gas?: bigint }): Promise<`0x${string}`>;
   /** a read-only view of the wallet's own provider, for the first read-back */
   provider(): Promise<unknown | undefined>;
 }

@@ -18,6 +18,11 @@ export type SimResult = { ok: true; gas: bigint } | { ok: false; error: DecodedE
 export async function simulate(action: ActionDef, account: Address): Promise<SimResult> {
   try {
     const gas = await withRpc(action.chain, async (c) => {
+      if (action.kind === "create") {
+        // a deployment: the creation call is simulated from the account, and its gas estimated
+        await c.call({ account, data: action.data, value: action.value });
+        return c.estimateGas({ account, data: action.data, value: action.value });
+      }
       if (action.kind === "value") {
         // a plain transfer: there is no function to simulate, so the transfer itself is called and its gas estimated
         await c.call({ account, to: action.address, value: action.value });
@@ -59,7 +64,9 @@ export async function submit(action: ActionDef, engine: Engine, account: Address
   startTx(id, action.title, CHAINS[action.chain].name);
   try {
     const hash =
-      action.kind === "value"
+      action.kind === "create"
+        ? await engine.sendData({ chain: action.chain, data: action.data!, value: action.value, gas })
+        : action.kind === "value"
         ? await engine.sendValue({ chain: action.chain, to: action.address, value: action.value ?? 0n, gas })
         : await engine.write({ chain: action.chain, address: action.address, abi: action.abi as readonly unknown[], functionName: action.fn, args: action.args, value: action.value, gas });
     updateTx(id, (r) => {
@@ -115,8 +122,12 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
       updateTx(id, (r) => stageFail(r, "included", "No receipt after two minutes. It may still be pending in your wallet: check its status there."));
       return;
     }
+    // A wallet that uses a smart account (an EIP-7702 delegation) has its call carried by a relayer: the transaction on chain is from another
+    // address, to the wallet's delegation contract, and the wallet's own balance does not move. The hash is still the right one: it is the
+    // transaction that carried the call. (Found on the first live tests: the test wallet is such an account.)
+    const relayed = receipt.from.toLowerCase() !== account.toLowerCase();
     if (receipt.status === "reverted") {
-      const why = await replay(action, receipt.from, receipt.blockNumber);
+      const why = await replay(action, relayed ? account : receipt.from, receipt.blockNumber);
       updateTx(id, (r) => {
         r.block = Number(receipt!.blockNumber);
         stageFail(r, "included", `It was mined and reverted: ${why.text} Nothing changed except the fee.`);
@@ -127,6 +138,7 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
       r.block = Number(receipt!.blockNumber);
       stageDone(r, "included", `block ${receipt!.blockNumber.toLocaleString("en-US")}`);
     });
+    action.onReceipt?.({ contractAddress: receipt.contractAddress, blockNumber: receipt.blockNumber });
 
     // read back at the receipt's block: the wallet's provider first (it has the transaction), then the app's RPC, retrying up to 10 s
     const deadline = Date.now() + 10_000;
@@ -178,7 +190,10 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
         /* the balance is left out; the receipt may still price the fee */
       }
       const f = feeOf({ gasUsed: receipt.gasUsed, effectiveGasPrice: receipt.effectiveGasPrice, l1Fee: (receipt as unknown as { l1Fee?: bigint }).l1Fee }, change);
-      if (f) fee = `Fee paid: ${amount(f.wei, 18, 8).short} ${chain === "lasna" ? "lREACT" : "ETH"} (${feeSource(f, chain)}).`;
+      if (f) {
+        fee = `Fee paid: ${amount(f.wei, 18, 8).short} ${chain === "lasna" ? "lREACT" : "ETH"} (${feeSource(f, chain)}).`;
+        if (relayed) fee = `Fee: ${amount(f.wei, 18, 8).short} ${chain === "lasna" ? "lREACT" : "ETH"}, ${feeSource({ ...f, how: "receipt" }, chain)}. Your wallet sent this through a relayer (the transaction is from ${receipt.from.slice(0, 6)}...${receipt.from.slice(-4)}, not your account), so it was not taken from your balance.`;
+      }
     } catch {
       /* the fee line is left out */
     }
@@ -194,7 +209,8 @@ async function follow(action: ActionDef, engine: Engine, account: Address, id: s
 /** The reason a mined transaction reverted: the same call replayed at the block before it was included. */
 async function replay(action: ActionDef, account: Address, block: bigint): Promise<DecodedError> {
   try {
-    if (action.kind === "value") await withRpc(action.chain, (c) => c.call({ account, to: action.address, value: action.value, blockNumber: block - 1n }));
+    if (action.kind === "create") await withRpc(action.chain, (c) => c.call({ account, data: action.data, value: action.value, blockNumber: block - 1n }));
+    else if (action.kind === "value") await withRpc(action.chain, (c) => c.call({ account, to: action.address, value: action.value, blockNumber: block - 1n }));
     else await withRpc(action.chain, (c) => c.simulateContract({ address: action.address, abi: action.abi, functionName: action.fn, args: action.args, account, value: action.value, blockNumber: block - 1n } as never));
     return { text: "The same call succeeds when replayed, so the state changed between your signature and its inclusion." };
   } catch (e) {

@@ -108,6 +108,9 @@ export function createEngine(): Engine {
     async sendValue(req) {
       return sendTransaction(config, { chainId: CHAINS[req.chain].id as never, to: req.to, value: req.value, gas: req.gas } as never);
     },
+    async sendData(req) {
+      return sendTransaction(config, { chainId: CHAINS[req.chain].id as never, to: req.to, data: req.data, value: req.value, gas: req.gas } as never);
+    },
     async provider() {
       const a = getAccount(config);
       return a.connector?.getProvider?.();

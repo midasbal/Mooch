@@ -116,13 +116,13 @@ export function ConfirmDialog({ action, account, open, onClose }: { action: Acti
           <div>
             <dt>Contract</dt>
             <dd>
-              <AddressChip address={action.address} chain={action.chain} label={`${action.contract} on ${chain.name}`} />
+              {action.kind === "create" ? <span>A new {action.contract}, created by this transaction on {chain.name}</span> : <AddressChip address={action.address} chain={action.chain} label={`${action.contract} on ${chain.name}`} />}
             </dd>
           </div>
           <div>
             <dt>Call</dt>
             <dd>
-              <span className={styles.code}>{action.fn}({action.args.map(String).join(", ")})</span>
+              {action.kind === "create" ? <span className={styles.code}>constructor, then the creation code</span> : <span className={styles.code}>{action.fn}({action.args.map(String).join(", ")})</span>}
               <br />
               {action.argsText.map((t) => (
                 <span key={t} className="small">
