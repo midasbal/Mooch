@@ -33,7 +33,7 @@ In the two runs on the current deployment, the vault's event came **1 second aft
 | Reactive network and callback proxy | Lasna to Base | Runs the watcher when a subscribed log appears, and delivers the callback to Base through the callback proxy. |
 | `MoochVault` | Base Sepolia | Your funds and your limits. It accepts callbacks only from that proxy and only for that watcher, handles each leader transaction once, and trades on a Uniswap v4 pool. It pays callback fees from its own ETH. |
 
-**No off-chain infrastructure is in the operating path.** The scripts in this repository deploy, check and measure. None of them has to run for a trade to be mirrored. Three things are still your job, by hand: keeping the watcher and the vault funded, watching their warnings, and checking that your pool stays deep enough. What you must trust is the Reactive network (if it stops delivering, mirroring stops and you can still withdraw), the callback proxy, and the two contracts.
+**No off-chain infrastructure is in the operating path.** The scripts in this repository deploy, check and measure. None of them has to run for a trade to be mirrored. Three things are still your job, by hand: keeping the watcher and the vault funded, watching their warnings, and checking that your pool stays deep enough.
 
 ### What you must trust
 

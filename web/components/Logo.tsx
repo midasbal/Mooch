@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { cubicBezier, frames } from "@/lib/anim";
 import { vars } from "@/lib/css";
 import { useSystemReduced } from "@/lib/useReduced";
 import styles from "./Logo.module.css";
@@ -19,20 +18,8 @@ interface Props {
   id?: string;
 }
 
-const HOP = 0.16; // em, how far the leader jumps on hover
-const SLIDE = 0.12; // em, how far the follower slides away from the leader in motion at small sizes
 const LARGE = 64; // px; from here up the follower keeps its resting offset and the tether always shows
-const DROP = 0.12; // em, how far the follower sits below the leader at rest
-const LAG = 0.12; // seconds, the follower starts this much later
-const DURATION = 0.5; // seconds, one o's whole move
-const ease = cubicBezier(0.45, 0, 0.2, 1);
-
-/** 0 to 1 and back to 0 over one move */
-function bell(t: number): number {
-  if (t <= 0 || t >= DURATION) return 0;
-  const half = DURATION / 2;
-  return t < half ? ease(t / half) : 1 - ease((t - half) / half);
-}
+const DROP = 0.12; // em, how far the follower sits below the leader at rest at large sizes
 
 /**
  * The wordmark.
@@ -43,6 +30,7 @@ function bell(t: number): number {
 export function Logo({ variant, size, animated = false, decorative = false, id }: Props) {
   const root = useRef<HTMLSpanElement>(null);
   const stop = useRef<(() => void) | null>(null);
+  const loading = useRef(false);
   const system = useSystemReduced();
   const reduced = system;
 
@@ -51,32 +39,21 @@ export function Logo({ variant, size, animated = false, decorative = false, id }
   const large = typeof size === "string" || size >= LARGE;
   const rest = { ly: 0, fy: large ? DROP : 0, fx: 0, gap: large ? 0.3 : 0, tether: large ? 1 : 0 };
 
-  function hover() {
+  async function hover() {
     const el = root.current;
     // /preview can emulate reduced motion with data-motion="reduce" on its root; look for it in the DOM, not through its React context
     if (!animated || reduced || !el || el.closest('[data-motion="reduce"]')) return;
-    stop.current?.();
-    const set = (ly: number, fy: number, fx: number, tether: number) => {
-      el.style.setProperty("--ly", String(ly));
-      el.style.setProperty("--fy", String(fy));
-      el.style.setProperty("--fx", String(fx));
-      el.style.setProperty("--tether", String(tether));
-    };
-    stop.current = frames((elapsed) => {
-      if (elapsed > DURATION + LAG) {
-        set(rest.ly, rest.fy, rest.fx, rest.tether);
-        return false;
-      }
-      if (large) {
-        // both o's jump; the follower is 120 ms behind
-        set(-HOP * bell(elapsed), DROP - HOP * bell(elapsed - LAG), 0, 1);
-      } else {
-        // the leader rises, the follower drops and slides away 120 ms later, and the tether shows while they move
-        const lead = bell(elapsed);
-        const follow = bell(elapsed - LAG);
-        set(-HOP * lead, DROP * follow, SLIDE * follow, Math.min(1, 1.6 * Math.max(lead, follow)));
-      }
-    });
+    // The animation is its own chunk, fetched on the first hover. Its timeline starts when it is ready, so the lag is unchanged.
+    // Further hovers that arrive while it is loading are ignored, so the first one does not play twice.
+    if (loading.current) return;
+    loading.current = true;
+    try {
+      const motion = await import("@/lib/logoMotion");
+      stop.current?.();
+      stop.current = motion.playHover(el, large, rest);
+    } finally {
+      loading.current = false;
+    }
   }
 
   if (variant === "c") {

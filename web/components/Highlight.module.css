@@ -1,35 +1,61 @@
-/* An accent highlight: a solid accent block behind a word or short phrase, with ink text on top. No gradient, no glow, no blur.
-   It wipes in from the left, once, about 600 ms after the heading's own reveal.
+/* An accent highlight: a solid accent block with soft corners behind a word or short phrase, with ink text on top.
+   No gradient, no glow, no blur. It wipes in from the left, once, about 600 ms after the heading's own reveal.
+
+   The block is sized to the GLYPHS, not to the text box. With line-height 1 the box is 1em tall, and the heading fonts' glyphs sit
+   in it like this (measured in the browser, in em from the top of the box):
+     Schibsted Grotesk 600: tallest ascender at 0.08, deepest descender (j, y) at 1.05
+     Instrument Serif 400:  tallest ascender at 0.10, deepest descender (j, y) at 1.06
+   so the block runs from 0.04em to 1.09em: just above the tallest ascender to below the deepest descender, for both fonts.
+   Horizontal padding is 0.14em each side, which also covers the serif "R" and the last glyph's side bearing.
+
+   How it wipes. Two copies of the phrase sit on the block: a bone one (the real text, for assistive technology and selection)
+   and an ink one (aria-hidden). The ink copy is clipped to the SAME rounded shape as the block, and the clip grows with the
+   block, so ink text appears exactly where the block has reached and no glyph is ever cut by the shape's edge. When the wipe has
+   finished the bone copy turns transparent, so there is no bone fringe around the ink letters.
+
    - Shown in place by default: no script, reduced motion, and anything on screen at load.
-   - Reveals.tsx marks one that starts off screen as pre (hidden) and then in (wipes).
-   - Inside the pinned step of the recorded trade it waits for its step (data-active, then data-seen), so it wipes when the step shows.
-   The block (scaleX from the left) and the ink copy of the text (clipped from the right) share one timing, so ink text appears
-   exactly where the block has reached. The phrase never wraps: it is one unbreakable unit. */
+   - Reveals.tsx marks one that starts off screen as pre (bone text, no block) and then in (it wipes).
+   - Inside the pinned step of the recorded trade it waits for its step (data-active, then data-seen).
+   The phrase never wraps: it is one unbreakable unit. */
 
 .hl {
+  --hl-t: 0.04em; /* the block's top, from the top of the 1em box */
+  --hl-b: -0.09em; /* the block's bottom, below the box */
+  --hl-x: 0.14em; /* side padding */
+  --hl-r: 0.16em; /* corner radius, scales with the heading's size */
   position: relative;
   display: inline-block;
   white-space: nowrap;
-  padding: 0 0.1em;
-  margin: 0 -0.1em;
+  line-height: 1;
+  padding: 0 var(--hl-x);
+  /* the space before the phrase stays natural, and punctuation after it keeps a little air */
+  margin: 0 0.03em 0 -0.05em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .bg {
   position: absolute;
-  inset: 0.08em 0 0.03em;
+  inset: var(--hl-t) 0 var(--hl-b) 0;
+  border-radius: var(--hl-r);
   background: var(--accent);
   transform-origin: 0 50%;
 }
-.txt { position: relative; }
+.txt {
+  position: relative;
+  color: transparent; /* the ink copy shows; this one stays for screen readers and selection */
+}
 .ink {
   position: absolute;
   inset: 0;
-  padding: 0 0.1em;
+  padding: 0 var(--hl-x);
+  white-space: nowrap;
   color: var(--ink);
-  clip-path: inset(0 0 0 0);
+  clip-path: inset(var(--hl-t) 0 var(--hl-b) 0 round var(--hl-r));
 }
 
 .hl[data-hl="pre"] .bg { transform: scaleX(0); }
-.hl[data-hl="pre"] .ink { clip-path: inset(0 100% 0 0); }
+.hl[data-hl="pre"] .ink { clip-path: inset(var(--hl-t) 100% var(--hl-b) 0 round var(--hl-r)); }
+.hl[data-hl="pre"] .txt { color: inherit; }
 
 .hl[data-hl="in"] .bg,
 .hl[data-hl="in"] .ink {
@@ -38,6 +64,10 @@
   transition-timing-function: var(--ease-out);
   transition-delay: calc(700ms * var(--reveal-scale, 1));
 }
+/* once the wipe has finished, the bone copy gives way to the ink one */
+.hl[data-hl="in"] .txt {
+  transition: color 0s linear calc(1300ms * var(--reveal-scale, 1));
+}
 
 /* The pinned recorded-trade panel: wait for the step to be shown. */
 :global([data-pinned="true"]) :global([data-step]):not(:global([data-active])):not(:global([data-seen])) .hl .bg {
@@ -45,11 +75,16 @@
   transition: none;
 }
 :global([data-pinned="true"]) :global([data-step]):not(:global([data-active])):not(:global([data-seen])) .hl .ink {
-  clip-path: inset(0 100% 0 0);
+  clip-path: inset(var(--hl-t) 100% var(--hl-b) 0 round var(--hl-r));
+  transition: none;
+}
+:global([data-pinned="true"]) :global([data-step]):not(:global([data-active])):not(:global([data-seen])) .hl .txt {
+  color: inherit;
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .hl .bg { transform: none !important; transition: none !important; }
-  .hl .ink { clip-path: inset(0 0 0 0) !important; transition: none !important; }
+  .hl .ink { clip-path: inset(var(--hl-t) 0 var(--hl-b) 0 round var(--hl-r)) !important; transition: none !important; }
+  .hl .txt { color: transparent !important; transition: none !important; }
 }
