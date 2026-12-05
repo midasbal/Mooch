@@ -1,0 +1,13 @@
+.page { min-height: 100vh; display: grid; align-content: center; justify-items: start; gap: 18px; max-width: 860px; margin-inline: auto; padding: 48px 24px; }
+.fig { margin-bottom: 8px; max-width: 100%; }
+.fig svg { max-width: 100%; height: auto; overflow: visible; }
+.drift { animation: drift 7s ease-in-out infinite alternate; transform-box: fill-box; }
+@keyframes drift {
+  from { transform: translate(0, -6px); }
+  to { transform: translate(8px, 8px); }
+}
+@media (prefers-reduced-motion: reduce) { .drift { animation: none; } }
+.label { margin: 0; font-family: var(--mono); font-size: 13px; letter-spacing: 0.12em; color: var(--muted-small); }
+.title { margin: 0; font-size: clamp(34px, 6vw, 60px); line-height: 1.05; letter-spacing: -0.02em; font-weight: var(--w-heavy); text-wrap: balance; }
+.line { margin: 0; font-family: var(--serif); font-style: italic; font-size: 22px; line-height: 1.4; color: var(--muted-small); max-width: 34ch; }
+.links { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
