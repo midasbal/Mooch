@@ -249,23 +249,7 @@
 .marquee li + li::before { content: "/"; margin-right: 56px; color: var(--line-control); font-weight: 400; }
 .marquee-ctl { display: flex; align-items: center; gap: 14px; margin-top: 16px; }
 
-/* ---------- pills ---------- */
-.pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 12px 4px 10px;
-  border-radius: 999px;
-  border: 1px solid currentColor;
-  font-size: 13px;
-  font-weight: 500;
-  background: var(--ink);
-}
-.pill svg { width: 12px; height: 12px; flex: none; }
-.pill-ok { color: var(--ok); }
-.pill-warn { color: var(--warn); }
-.pill-bad { color: var(--bad); }
-.pill-info { color: var(--info); }
+/* ---------- pills: the pill itself is components/ui/StatePill ---------- */
 .pill-row { display: flex; flex-wrap: wrap; gap: 12px; }
 .feed { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 .feed-row { display: grid; grid-template-columns: 90px 1fr; gap: 6px 16px; align-items: baseline; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }

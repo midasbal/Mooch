@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Measures the JavaScript a first visit downloads for a page: every script the HTML loads (src and preload), gzipped,
-// plus the inline scripts (Next's hydration data). Reports; warns over the budget; does not fail the build.
-//   node scripts/measure-bundle.mjs [route ...]     default: / and /preview/
+// plus the inline scripts (Next's hydration data). Reports each route; a route over its budget fails the script.
+//   node scripts/measure-bundle.mjs [route ...]     default: /, /preview/ and /app/
+// A route over its budget fails the script (and so the build). Budgets are in BUDGETS_KB.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,15 +11,20 @@ import { gzipSync, brotliCompressSync } from "node:zlib";
 
 const web = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const out = join(web, "out");
-// Raised from 150 to 155 KB in December 2026 for the back-to-top button and the hero reveal rework (web/README.md, Bundle budget).
-const BUDGET_KB = 155;
+// Gzip first-load JavaScript, in KB, per route. Routes not listed here are reported without a budget.
+//  /     Raised from 150 to 155 KB in December 2026 for the back-to-top button and the hero reveal rework (web/README.md, Bundle budget).
+//  /app/ Set from the Stage 0 spike of 2026-12-05 (web/README.md, App budget): the framework alone measured 134.5 KB, a viem public
+//        client with TanStack Query and the vault ABI 245.1 KB, and the Overview itself adds the shell and its panels. The wallet stack
+//        (wagmi, the injected connector: +14.7 KB over the read client) and the setup wizard (the two creation bytecodes) are lazy
+//        chunks loaded on demand, and are not part of this figure.
+const BUDGETS_KB = { "/": 155, "/app/": 285 };
 
 if (!existsSync(out)) {
   console.error("measure-bundle: out/ not found. Run the build first.");
   process.exit(1);
 }
 
-const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/"];
+const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/", "/app/"];
 const kb = (n) => (n / 1024).toFixed(1);
 let over = false;
 
@@ -64,9 +70,15 @@ for (const route of routes) {
   }
   console.log(`  inline scripts: ${kb(inl)} KB raw, ${kb(inlGz)} KB gzip`);
   console.log(`  first-load JavaScript, gzip: ${kb(gz + inlGz)} KB (files plus inline)`);
-  if (route === "/" && gz + inlGz > BUDGET_KB * 1024) {
-    over = true;
-    console.warn(`  WARNING: over the ${BUDGET_KB} KB budget by ${kb(gz + inlGz - BUDGET_KB * 1024)} KB. Largest files above.`);
+  const budget = BUDGETS_KB[route];
+  if (budget) {
+    const total = gz + inlGz;
+    console.log(`  budget ${budget} KB: ${kb(budget * 1024 - total)} KB left`);
+    if (total > budget * 1024) {
+      over = true;
+      console.error(`  OVER the ${budget} KB budget by ${kb(total - budget * 1024)} KB. Largest files above.`);
+    }
   }
 }
-if (!over) console.log(`\nmeasure-bundle: the landing is within the ${BUDGET_KB} KB gzip budget`);
+if (over) process.exit(1);
+console.log(`\nmeasure-bundle: every route with a budget is within it`);

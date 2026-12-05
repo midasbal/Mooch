@@ -3,7 +3,8 @@
 The Mooch frontend. A static export, no server. Two routes:
 
 - `/` the landing page: hero, Built on ticker, the short version (the manual way, and a process list that completes as you scroll), one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer. The header never hides: a full pill at the top, a compact pill (logo and Open App) after about 80 px of scroll.
-- `/app` a placeholder in the in-app page-header style. The app is not built yet; every Open App button points here.
+- `/app` the app. Stage 1 of the app plan is built: the shell and the Overview, read live from public RPCs, with no wallet. Its other pages (Activity, Positions, Vault, Watcher, Leader) are in the pill, disabled, until they exist. `noindex`.
+- `/preview/app-states` every state of the app's shared components, from made-up data (`noindex`).
 - `/preview` the foundations preview, kept as a reference (palette, type, logo, motion, header, backdrops, state pills). It has its own layout, fonts, stylesheet and control panel, is `noindex` and is disallowed in `public/robots.txt`.
 
 Testnet only. The contracts are not audited, they were reviewed internally.
@@ -15,7 +16,7 @@ Node 22 (see `.nvmrc`). The dependencies are exact versions, pinned in `package.
 ```bash
 npm ci
 npm run dev      # development server
-npm run build    # lint-copy, next build (static export to out/), lint-output, check-facts, measure-bundle
+npm run build    # lint-copy, next build (static export to out/), lint-output, check-facts, guard-landing-deps, measure-bundle
 ```
 
 `out/` is the deployable site. Nothing in `web/` needs a key or an environment variable.
@@ -34,15 +35,25 @@ Response headers are set in `vercel.json` (no CSP yet).
   "set and forget", "fully automatic"); the accent highlight (`components/Highlight.tsx`) at most once per heading, only inside
   a heading, at most four words, and never in the hero (which keeps its underline).
 - `scripts/lint-output.mjs` (after the build): the same visual rules on the generated CSS and HTML in `out/`.
-- `scripts/check-facts.mjs` (after the build): every needle in `lib/facts.ts` and `lib/deployments.ts` must appear in the
-  repository file it cites (`../README.md`, `../docs/evidence/...`; skipped with a warning if those files are not on
+- `scripts/check-facts.mjs` (after the build): every needle in `lib/facts.ts`, `lib/deployments.ts`, `lib/registry.ts` and
+  `lib/appfacts.ts` must appear in the repository file it cites (`../README.md`, `../docs/evidence/...`; skipped with a warning if those files are not on
   disk), every README anchor used in a link must be a real heading, and every 0x address, hash, block number, decimal
-  amount, "N of M" figure and "N second(s)" phrase in the built HTML must come from those two files.
+  amount, "N of M" figure and "N second(s)" phrase in the built HTML must come from those files (the states gallery, which shows
+  made-up amounts on purpose, is exempt from the figure checks only). For the app it also checks: every file in `../src` has the
+  hash recorded in `lib/abi/header.ts` (a changed contract fails the build until `gen-abi` is run again); the generated
+  `SkipReason` lists equal the enums in `../src`; every reason has a plain-language entry in `lib/reasons.ts` and none is extra; the
+  creation sizes in the header equal the recorded ones (26,580 and 9,791 bytes); every function and event name the app code mentions
+  exists in a generated ABI; each constant copied from the contracts (`lib/appfacts.ts`) matches the number on its source line; viem's
+  chain ids and the first RPC of each chain agree with `lib/deployments.ts`.
 - `scripts/check-links.mjs` (on demand, not in the build): requests every external link in `out/` and checks the landing's
   anchors. Run `node scripts/check-links.mjs --skip=github.com` while the repository is private, and without `--skip` once it
   is public. `--list` prints the links without requests.
-- `scripts/measure-bundle.mjs` (after the build): first-load JavaScript per page, gzip, warns over 155 KB for `/` (see Bundle budget below). Scripts
-  marked `noModule` (legacy browser polyfills) are not counted: a browser that supports modules never fetches them.
+- `scripts/guard-landing-deps.mjs` (after the build): the landing's scripts must contain none of the markers of the wallet stack or of
+  a chain client (`wallet_switchEthereumChain`, `wallet_addEthereumChain`, `eip6963:announceProvider`, `eth_call`, `eth_getLogs`, ...), and the
+  `/app` first load must contain the read client (so the markers are known to work) and no wallet marker (the wallet stack is a lazy chunk).
+- `scripts/measure-bundle.mjs` (last): first-load JavaScript per page, gzip, with a budget per route: 155 KB for `/` and 285 KB for `/app/`
+  (see Bundle budget below). A route over its budget fails the build. Scripts marked `noModule` (legacy browser polyfills) are not
+  counted: a browser that supports modules never fetches them.
 
 ## The accent rule
 
@@ -58,6 +69,17 @@ and the hero reveal rework (back-to-top and hero loading, December 2026): the bu
 blurred copy of each headline line so that its reveal can run on the compositor. Copy and features were not trimmed to stay under
 150 KB. The reveal's measured effect is in the hero performance notes below.
 
+## App budget
+
+`/app/` first-load JavaScript is budgeted at 285 KB gzip (measured 276.5 KB). It was set from the Stage 0 spike of 2026-12-05, built with
+the pinned packages: the framework alone 134.5 KB; plus a viem public client, TanStack Query and the vault and watcher ABIs 245.1 KB;
+adding wagmi and the injected connector 255.3 KB (+14.7 KB over the read client, so the wallet stack stays a lazy chunk, loaded on
+"Connect"); a lazy chunk holding both creation bytecodes (for the setup wizard) 20.1 KB gzip. The Overview's own code, shell and
+components add about 31 KB to the 245 KB floor. The wallet chunk and the wizard chunk have their own budgets when they exist.
+The landing is unchanged: its code and shared modules were not touched (`components/site/Header.tsx` keeps its own copy of the
+compact-pill rule). It measures 151.2 KB, against 150.6 KB for the same sources built before the app existed; the 0.6 KB is the
+bundler splitting the modules the landing and the app share (Logo, Highlight, CopyButton) into their own chunks.
+
 ## Hero reveal performance
 
 The headline's blur, fade and rise (1,200 ms a line, 160 ms between lines, `--reveal-scale`) runs on opacity and transform only.
@@ -71,11 +93,15 @@ hero animation. The font was checked and is not the cause: it is preloaded and r
 
 ```
 app/            routes: layout.tsx (decided fonts, tokens, metadata), page.tsx (landing), preview/ (its own layout)
-components/     Logo, CopyButton, LanesFigure (shared); site/ (the landing); preview/ (the preview only)
+components/     Logo, CopyButton, LanesFigure (shared); site/ (the landing); preview/ (the preview only);
+                ui/ (the app's shared pieces: state pill, kit, chips, live numbers, popover); app/ (the shell, Overview, gallery)
 lib/            facts.ts and deployments.ts (every figure, hash, block number, address, with its source), copy.ts,
-                rings.ts (Enter geometry), anim.ts (small tween and spring helpers), preview/ (preview only)
+                rings.ts (Enter geometry), anim.ts (small tween and spring helpers), preview/ (preview only);
+                the app's: registry.ts and appfacts.ts (kept out of facts.ts and deployments.ts so the landing's bundle does not
+                carry them), measured.ts (what the public endpoints were measured to do), reasons.ts (plain wording for every
+                SkipReason), abi/ (generated), app/ (clients, reads, history, hooks; the only code that imports viem or TanStack)
 styles/         tokens.css, base.css, motion.css (shared); preview.css (preview only, scoped under .preview-root)
-scripts/        lint-copy, lint-output, check-facts, measure-bundle
+scripts/        lint-copy, lint-output, check-facts, guard-landing-deps, measure-bundle, gen-abi, check-links
 ```
 
 Every figure on the landing comes from `lib/facts.ts`. To change one: edit it there, with its source and check date, then
@@ -119,3 +145,47 @@ Self-hosted from `fonts/`, all SIL OFL 1.1. Licence texts and exact sources are 
 
 The repository root `.gitignore` ignores `out/`, `cache/`, `broadcast/`, `keystore/` and `__pycache__/` at any depth, and
 `.env.*`, `*.pem`, `*.key`, `*.p12`. Do not give a source folder one of those names.
+
+## The app
+
+Static export, no server, no wallet yet. State is in the query string (`?vault=0x...`), because a static export cannot render unknown paths.
+
+- **Reads** go straight from the browser to public RPCs (`lib/measured.ts` lists them, with the limits measured on 2026-12-05): Base Sepolia
+  and Unichain Sepolia have a second public endpoint as a fallback; Lasna has one. Base and Unichain reads batch into Multicall3, Lasna reads go
+  out as one batched JSON-RPC request (it has no Multicall3). History (the last trade, and the bases of a vault that is not the demo) comes from
+  Blockscout, never polled, with a budget of 10 requests per page view and a rate-limit path that reads `x-ratelimit-reset`.
+- **Polling** (`lib/app/poll.ts`): Base every 4 s, Lasna every 6 s, Unichain every 8 s, only while the tab is visible, at once when it becomes
+  visible again, doubling after a failure (4, 8, 16, capped at 30 s).
+- **Pairs** (`lib/app/pairs.ts`): the demo pair by default. `?vault=0x...` opens another vault, but only after the vault and the watcher it
+  names are read and each points at the other; otherwise the page says which check failed. Opened vaults are remembered in `localStorage`
+  (`mooch.pairs.v1`, addresses only).
+- **Every state is designed**, and the gallery at `/preview/app-states` shows them from the same components and the same attention function the
+  Overview uses: loading, one chain failing, one endpoint failing with the fallback answering, every RPC down, a failed explorer, a rate-limited
+  explorer, a changed number, stale reads, the vault frozen or exit-only, owners that differ, debts, a paused, retired or mis-bound watcher, a reserve
+  below the low or critical mark, ETH below the warning, an address that is not a vault, a vault whose watcher does not point back, an empty
+  vault, and a vault whose configuration cannot be read.
+- **Not built yet**: the wallet button (disabled, with a title that says so), the five other pages, the loop figure, writes of any kind.
+
+### Generating the ABIs
+
+`lib/abi/*` is generated and committed. Build the contracts in a clean scratch copy (`foundry.toml`, `src/` and `lib/` only, **no `.env`**, and
+no `git` on the path if the environment forbids it), then:
+
+```bash
+ABI_SRC=/path/to/scratch/out node scripts/gen-abi.mjs
+```
+
+It writes `vault.ts`, `watcher.ts`, `skipReasons.ts` (parsed from the Solidity enums, which an ABI only has as `uint8`), `small.ts` (ERC-20,
+`debt(address)`, `extsload`) and `header.ts` (solc version, sha256 of every file in `src/`, creation and runtime keccak256 and sizes).
+On 2026-12-05 the creation bytecode of this build was compared with the input of the two deployment transactions: each begins with it,
+byte for byte (26,580 + 640 and 9,791 + 320 bytes).
+
+### Packages the app added (exact versions, all MIT)
+
+`viem` 2.58.8, `wagmi` 3.7.11, `@wagmi/core` 3.6.9, `@wagmi/connectors` 8.2.4, `@tanstack/react-query` 5.108.4, each at least a week old. Their
+dependencies, from the lockfile: `ox` 0.14.67, `abitype` 1.2.3, `@noble/curves` 1.9.1, `@noble/hashes` 1.8.0, `@scure/bip32` 1.7.0,
+`@scure/bip39` 1.6.0, `isows` 1.0.7, `ws` 8.21.0, `mipd` 0.0.7, `zustand` 5.0.0, `eventemitter3` 5.0.1, `use-sync-external-store` 1.4.0,
+`@tanstack/query-core` 5.108.4, all MIT. None of the wallet SDKs that `@wagmi/connectors` lists as optional peers is installed. The whole
+tree is 82 packages: 63 MIT, 7 Apache-2.0, 3 MPL-2.0 (lightningcss, a build tool), 2 ISC, 2 LGPL-3.0-or-later (sharp's prebuilt libvips,
+an image tool that Next ships and this site does not use for images), 1 Apache-2.0 AND LGPL-3.0-or-later AND MIT (sharp's wasm build),
+1 each of BSD-3-Clause, 0BSD, CC-BY-4.0 (caniuse-lite, data) and BlueOak-1.0.0 (graceful-fs). Every package the app added, and every dependency of those, is MIT.

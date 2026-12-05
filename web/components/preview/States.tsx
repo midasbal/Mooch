@@ -1,46 +1,6 @@
 import { Section } from "@/components/preview/Section";
+import { StatePill } from "@/components/ui/StatePill";
 import { AMOUNTS, EXIT_AMOUNTS, padded18 } from "@/lib/facts";
-
-type Kind = "ok" | "warn" | "bad" | "info";
-
-// Four silhouettes, so state never depends on colour alone: circle, triangle, square, ring.
-function Shape({ kind }: { kind: Kind }) {
-  switch (kind) {
-    case "ok":
-      return (
-        <svg viewBox="0 0 12 12" aria-hidden focusable="false">
-          <circle cx="6" cy="6" r="5" fill="currentColor" />
-        </svg>
-      );
-    case "warn":
-      return (
-        <svg viewBox="0 0 12 12" aria-hidden focusable="false">
-          <path d="M6 0.8 L11.4 10.8 H0.6 Z" fill="currentColor" />
-        </svg>
-      );
-    case "bad":
-      return (
-        <svg viewBox="0 0 12 12" aria-hidden focusable="false">
-          <rect x="1" y="1" width="10" height="10" fill="currentColor" />
-        </svg>
-      );
-    case "info":
-      return (
-        <svg viewBox="0 0 12 12" aria-hidden focusable="false">
-          <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.8" />
-        </svg>
-      );
-  }
-}
-
-function Pill({ kind, children }: { kind: Kind; children: string }) {
-  return (
-    <span className={`pill pill-${kind}`}>
-      <Shape kind={kind} />
-      {children}
-    </span>
-  );
-}
 
 export function States() {
   return (
@@ -51,10 +11,10 @@ export function States() {
       lede="Four states, each with a word and a shape. Buy and sell have their own colours and are never used for status."
     >
       <div className="pill-row" style={{ marginBottom: 40 }}>
-        <Pill kind="ok">Enabled</Pill>
-        <Pill kind="warn">Reserve low</Pill>
-        <Pill kind="bad">Debt owed</Pill>
-        <Pill kind="info">Exit-only</Pill>
+        <StatePill outlined kind="ok">Enabled</StatePill>
+        <StatePill outlined kind="warn">Reserve low</StatePill>
+        <StatePill outlined kind="bad">Debt owed</StatePill>
+        <StatePill outlined kind="info">Exit-only</StatePill>
       </div>
 
       <div className="feed" role="table" aria-label="Example feed rows">
@@ -76,7 +36,7 @@ export function States() {
         </div>
         <div className="feed-row" role="row">
           <span role="cell">
-            <Pill kind="info">Skipped</Pill>
+            <StatePill outlined kind="info">Skipped</StatePill>
           </span>
           <span role="cell" className="mono tnum">
             Buy outside the price band. The leader's position is left unchanged.

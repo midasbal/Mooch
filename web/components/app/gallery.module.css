@@ -1,0 +1,21 @@
+.page { padding: 56px 0 96px; }
+.eyebrow { margin: 0; font-family: var(--serif); font-style: italic; font-size: 24px; color: var(--bone); }
+.h1 { margin: 12px 0 0; font-size: clamp(2rem, 5vw, 3.5rem); line-height: 1; letter-spacing: -0.04em; font-weight: 600; max-width: 18ch; }
+.lede { margin: 18px 0 0; max-width: 62ch; color: var(--muted-small); }
+.block { margin-top: 56px; }
+.h2 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.note { margin: 0 0 18px; max-width: 70ch; color: var(--muted-small); font-size: 14px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+.cell { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted-small); }
+.big { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cols { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 900px) { .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.stack { display: grid; gap: 12px; }
+.chips { display: grid; gap: 14px; justify-items: start; }
+.chips > * { max-width: 100%; }
+.reasons { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 760px) { .reasons { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 1100px) { .reasons { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.reason { display: grid; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.reason p { margin: 0; font-size: 14px; color: var(--muted-small); line-height: 1.5; }
+.reason small { font-family: var(--mono); font-size: 12px; color: var(--muted-small); }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fails the build when the built pages state something that lib/facts.ts and lib/deployments.ts do not.
 //
-// 1. Source check. Every needle in facts.ts and deployments.ts must appear in the repository file it cites
+// 1. Source check. Every needle in facts.ts, deployments.ts, registry.ts and appfacts.ts must appear in the repository file it cites
 //    (README.md, docs/evidence/...). Every README anchor used in a link must be a real heading. If the repository
 //    files are not on disk (a build rooted at web/ with no access to ../), this part is skipped with a warning.
 // 2. Page check. Every 0x address, transaction hash, block number, decimal amount, "N of M" figure and "N second(s)"
@@ -17,6 +17,9 @@ const out = join(web, "out");
 
 const facts = await import(pathToFileURL(join(web, "lib", "facts.ts")).href);
 const dep = await import(pathToFileURL(join(web, "lib", "deployments.ts")).href);
+// The app's registry and facts, kept out of facts.ts and deployments.ts so the landing's bundle does not carry them.
+const reg = await import(pathToFileURL(join(web, "lib", "registry.ts")).href);
+const appfacts = await import(pathToFileURL(join(web, "lib", "appfacts.ts")).href);
 
 const problems = [];
 const fail = (msg) => problems.push(msg);
@@ -48,6 +51,14 @@ add("LATENCY", facts.LATENCY.source);
 add("TRADE_GAP", facts.TRADE_GAP.source);
 add("EQUAL_PRICE", facts.EQUAL_PRICE.source);
 for (const [k, c] of Object.entries(facts.CLAIMS)) add(`CLAIMS.${k}`, c.source);
+add("DEPLOYER", reg.DEPLOYER.source);
+for (const [k, c] of Object.entries(reg.INFRA)) add(`INFRA.${k}`, c.source);
+for (const [k, c] of Object.entries(reg.TOKENS)) add(`TOKENS.${k}`, c.source);
+for (const [k, c] of Object.entries(reg.POOLS)) add(`POOLS.${k}`, c.source);
+add("RETIRED", reg.RETIRED.source);
+for (const [k, c] of Object.entries(appfacts.CONTRACT_CONSTANTS)) add(`CONTRACT_CONSTANTS.${k}`, c.source);
+add("DEPLOY_DEFAULTS", appfacts.DEPLOY_DEFAULTS.source);
+add("CREATION_BYTES", appfacts.CREATION_BYTES.source);
 
 const cache = new Map();
 const readSource = (file) => {
@@ -93,6 +104,98 @@ if (readme !== null) {
   }
 }
 
+// ---- the app's generated and copied data (APP-plan 8.1) ----
+
+{
+  const abiDir = join(web, "lib", "abi");
+  const header = (await import(pathToFileURL(join(abiDir, "header.ts")).href)).ABI_HEADER;
+  const reasons = await import(pathToFileURL(join(abiDir, "skipReasons.ts")).href);
+  const vaultAbi = (await import(pathToFileURL(join(abiDir, "vault.ts")).href)).vaultAbi;
+  const watcherAbi = (await import(pathToFileURL(join(abiDir, "watcher.ts")).href)).watcherAbi;
+  const small = await import(pathToFileURL(join(abiDir, "small.ts")).href);
+  const reasonMap = await import(pathToFileURL(join(web, "lib", "reasons.ts")).href);
+  const { createHash } = await import("node:crypto");
+
+  // the generated files describe the CURRENT src/: every source file's hash matches, so a changed contract fails until gen-abi runs again
+  const srcDir = join(repo, "src");
+  if (existsSync(srcDir)) {
+    const files = [];
+    (function walk(d, base) {
+      for (const n of readdirSync(d).sort()) {
+        const f = join(d, n);
+        if (statSync(f).isDirectory()) walk(f, base);
+        else if (n.endsWith(".sol")) files.push([relative(base, f).split("\\").join("/"), createHash("sha256").update(readFileSync(f)).digest("hex")]);
+      }
+    })(srcDir, srcDir);
+    for (const [name, hash] of files) {
+      if (header.sources[name] !== hash) fail(`abi: src/${name} changed since lib/abi was generated (run scripts/gen-abi.mjs from a clean scratch build)`);
+    }
+    for (const name of Object.keys(header.sources)) if (!files.some(([n]) => n === name)) fail(`abi: lib/abi header lists src/${name}, which no longer exists`);
+
+    // SkipReason enums: the generated lists equal the enums in the source, and every member has a plain-language entry
+    const enumOf = (file, name) => {
+      const m = readFileSync(join(srcDir, file), "utf8").match(new RegExp(`enum\\s+${name}\\s*\\{([\\s\\S]*?)\\}`));
+      return m[1].split("\n").map((l) => l.replace(/\/\/.*$/, "").trim()).join(" ").split(",").map((s) => s.trim()).filter(Boolean);
+    };
+    for (const [file, gen, map, label] of [
+      ["MoochVault.sol", reasons.VAULT_SKIP_REASONS, reasonMap.VAULT_REASONS, "vault"],
+      ["MoochWatcher.sol", reasons.WATCHER_SKIP_REASONS, reasonMap.WATCHER_REASONS, "watcher"],
+    ]) {
+      const fromSrc = enumOf(file, "SkipReason");
+      if (JSON.stringify(fromSrc) !== JSON.stringify(gen)) fail(`abi: ${label} SkipReason in src/${file} differs from lib/abi/skipReasons.ts`);
+      for (const r of fromSrc) if (!map[r] || !map[r].text || !map[r].label || !map[r].tone) fail(`reasons: ${label} reason ${r} has no plain-language entry in lib/reasons.ts`);
+      for (const r of Object.keys(map)) if (!fromSrc.includes(r)) fail(`reasons: lib/reasons.ts has an entry for ${r}, which is not a ${label} SkipReason`);
+    }
+  }
+
+  // creation sizes in the header equal the figures recorded in the repository (README / REPORT-scripts: 26,580 and 9,791 bytes)
+  if (header.vault.creationBytes !== appfacts.CREATION_BYTES.vault) fail(`abi: vault creation is ${header.vault.creationBytes} bytes, facts say ${appfacts.CREATION_BYTES.vault}`);
+  if (header.watcher.creationBytes !== appfacts.CREATION_BYTES.watcher) fail(`abi: watcher creation is ${header.watcher.creationBytes} bytes, facts say ${appfacts.CREATION_BYTES.watcher}`);
+  for (const k of ["vault", "watcher"]) {
+    for (const f of ["creationKeccak256", "runtimeKeccak256"]) if (!/^0x[0-9a-f]{64}$/.test(header[k][f])) fail(`abi: header.${k}.${f} is not a hash`);
+  }
+
+  // every function, event and error name the app code mentions exists in a generated ABI
+  const known = (type) => new Set([...vaultAbi, ...watcherAbi, ...small.erc20Abi, ...small.payableAbi, ...small.extsloadAbi].filter((e) => e.type === type).map((e) => e.name));
+  const fns = known("function");
+  const evs = known("event");
+  const appFiles = [];
+  for (const d of ["lib/app", "components/app"]) {
+    (function walk(dir) {
+      for (const n of readdirSync(dir)) {
+        const f = join(dir, n);
+        if (statSync(f).isDirectory()) walk(f);
+        else if (/\.(ts|tsx)$/.test(n)) appFiles.push(f);
+      }
+    })(join(web, d));
+  }
+  for (const f of appFiles) {
+    const text = readFileSync(f, "utf8");
+    const rel = relative(web, f);
+    for (const m of text.matchAll(/functionName:\s*"(\w+)"/g)) if (!fns.has(m[1])) fail(`abi: ${rel} calls ${m[1]}(), which no ABI has`);
+    for (const m of text.matchAll(/\b(?:d|ev)\.name === "(\w+)"/g)) if (!evs.has(m[1])) fail(`abi: ${rel} reads the event ${m[1]}, which no ABI has`);
+    for (const m of text.matchAll(/const names = \[([^\]]+)\] as const/g)) {
+      for (const n of m[1].match(/"(\w+)"/g) || []) if (!fns.has(n.slice(1, -1))) fail(`abi: ${rel} reads ${n.slice(1, -1)}(), which no ABI has`);
+    }
+  }
+
+  // the constants copied from the contracts: the needle (the source line) must carry the same number
+  for (const [k, c] of Object.entries(appfacts.CONTRACT_CONSTANTS)) {
+    const m = String(c.source.needle).match(/=\s*([\d_]+);/);
+    if (!m || Number(m[1].replace(/_/g, "")) !== c.value) fail(`constants: ${k} is ${c.value} but its source line says ${m ? m[1] : "no number"}`);
+  }
+
+  // chains: viem's ids and the endpoints in lib/measured.ts agree with lib/deployments.ts
+  const chains = await import(pathToFileURL(join(web, "lib", "app", "chains.ts")).href);
+  const measured = await import(pathToFileURL(join(web, "lib", "measured.ts")).href);
+  for (const k of Object.keys(dep.CHAINS)) {
+    if (chains.VIEM_CHAIN[k].id !== dep.CHAINS[k].id) fail(`chains: ${k} has id ${chains.VIEM_CHAIN[k].id} in viem and ${dep.CHAINS[k].id} in deployments.ts`);
+    if (measured.RPC[k][0].url !== dep.CHAINS[k].rpc) fail(`chains: the first measured RPC for ${k} is not the one in deployments.ts`);
+  }
+  for (const a of reg.REGISTRY_ADDRESSES) if (!/^0x[0-9a-fA-F]{40}$/.test(a)) fail(`shape: registry address ${a}`);
+  if (reg.DEMO_PAIR.vault !== dep.CONTRACTS.vault.address) fail("registry: the demo pair's vault is not CONTRACTS.vault");
+}
+
 // internal consistency
 for (const a of dep.ALL_ADDRESSES) if (!/^0x[0-9a-fA-F]{40}$/.test(a)) fail(`shape: address ${a}`);
 for (const h of facts.ALLOWED_HASHES) if (!/^0x[0-9a-f]{64}$/.test(h)) fail(`shape: hash ${h}`);
@@ -116,8 +219,8 @@ const htmlFiles = [];
   }
 })(out);
 
-const allowedAddr = new Set(dep.ALL_ADDRESSES);
-const allowedHash = new Set(facts.ALLOWED_HASHES);
+const allowedAddr = new Set([...dep.ALL_ADDRESSES, ...reg.REGISTRY_ADDRESSES]);
+const allowedHash = new Set([...facts.ALLOWED_HASHES, ...Object.values(reg.DEPLOYMENT_TXS).map((x) => x.hash), ...Object.values(reg.POOLS).map((p) => p.id)]);
 const allowedFull = [...allowedAddr, ...allowedHash];
 const allowedBlocks = new Set(facts.ALLOWED_BLOCKS);
 const allowedAmounts = new Set(facts.ALLOWED_AMOUNTS);
@@ -150,6 +253,9 @@ for (const file of htmlFiles) {
       if (!allowedHash.has(v)) fail(`page: ${rel}: hash ${v} is not in facts.ts`);
     } else fail(`page: ${rel}: unknown hex value ${v}`);
   }
+
+  // The states gallery shows made-up amounts on purpose (it reads no chain): addresses and hashes are still checked above, figures are not.
+  if (rel.split("\\").join("/").includes("preview/app-states/")) continue;
 
   // figures, in visible text only. Decimals first, then removed, so their digits are not read as block numbers.
   for (const m of text.matchAll(/\b\d+\.\d{3,}\b/g)) {

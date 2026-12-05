@@ -1,0 +1,245 @@
+/* Shared app UI: state pills, skeletons, banners, empty and error states, chips, tiles. Solid surfaces and 1 px lines, mono for data,
+   no gradients, no glow, no blur. Only opacity and transform ever animate here. */
+
+/* ---- state pill: a word and a shape; never colour alone ---- */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.3;
+  font-weight: 500;
+}
+.pill svg { width: 12px; height: 12px; flex: none; }
+.pill[data-kind="ok"] { color: var(--ok); }
+.pill[data-kind="warn"] { color: var(--warn); }
+.pill[data-kind="bad"] { color: var(--bad); }
+.pill[data-kind="info"] { color: var(--info); }
+.pill[data-kind="muted"] { color: var(--muted-small); }
+.pill > span { color: var(--bone); }
+.pill[data-outlined="true"] { padding: 4px 12px 4px 10px; border: 1px solid currentColor; border-radius: 999px; background: var(--ink); }
+.pill[data-outlined="true"] > span { color: inherit; }
+.pill[data-quiet="true"] > span { color: var(--muted-small); }
+/* a state swap crossfades (160 ms): the shape and word are replaced, and the new ones fade in */
+.pill[data-swap] { animation: pill-in calc(160ms * var(--reveal-scale, 1)) linear; }
+@keyframes pill-in { from { opacity: 0.2; } to { opacity: 1; } }
+
+/* ---- live dot: a pulse while polling is healthy, a ring when stale or paused, a square when failing ---- */
+.dot { display: inline-block; width: 8px; height: 8px; flex: none; vertical-align: middle; }
+.dot[data-state="live"] { border-radius: 50%; background: var(--accent); animation: dot-pulse 2.4s ease-in-out infinite; }
+.dot[data-state="stale"],
+.dot[data-state="idle"] { border-radius: 50%; border: 2px solid var(--muted-small); box-sizing: border-box; }
+.dot[data-state="fail"] { border-radius: 1px; background: var(--bad); }
+@keyframes dot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+/* ---- skeleton: a solid block whose opacity pulses (never a shimmer, never a gradient) ---- */
+.sk { display: block; background: var(--line); border-radius: 6px; opacity: 0.5; animation: sk-pulse 1.6s ease-in-out infinite; }
+@keyframes sk-pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 0.8; } }
+
+/* ---- panels ---- */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; min-width: 0; }
+.panelHead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; margin-bottom: 14px; }
+.panelTitle { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.panelNote { margin: 0; font-size: 13px; color: var(--muted-small); }
+
+/* ---- banner ---- */
+.banner {
+  display: grid;
+  grid-template-columns: 16px 1fr auto;
+  gap: 4px 12px;
+  align-items: start;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--tone, var(--info));
+  border-radius: 12px;
+}
+.banner[data-kind="ok"] { --tone: var(--ok); }
+.banner[data-kind="warn"] { --tone: var(--warn); }
+.banner[data-kind="bad"] { --tone: var(--bad); }
+.banner[data-kind="info"] { --tone: var(--info); }
+.banner svg { width: 14px; height: 14px; margin-top: 3px; color: var(--tone); }
+.banner h3 { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.4; }
+.banner p { margin: 2px 0 0; font-size: 14px; color: var(--muted-small); line-height: 1.5; grid-column: 2; }
+.banner .act { grid-column: 3; grid-row: 1 / span 2; align-self: center; }
+@media (max-width: 560px) {
+  .banner { grid-template-columns: 16px 1fr; }
+  .banner .act { grid-column: 2; grid-row: auto; justify-self: start; margin-top: 8px; }
+}
+
+/* ---- empty and error states ---- */
+.state { display: grid; gap: 8px; justify-items: start; padding: 28px 24px; background: var(--surface); border: 1px dashed var(--line-control); border-radius: 14px; }
+.state[data-kind="error"] { border-style: solid; border-color: var(--line-control); }
+.state h3 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+.state p { margin: 0; max-width: 62ch; color: var(--muted-small); font-size: 14px; line-height: 1.55; }
+.state .meta { font-family: var(--mono); font-size: 12px; color: var(--muted-small); overflow-wrap: anywhere; }
+.state .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+
+/* ---- small buttons ---- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line-control);
+  background: transparent;
+  color: var(--bone);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: transform 160ms var(--ease-out);
+}
+.btn:hover { transform: translateY(-1px); background: var(--bone); color: var(--ink); }
+.btn[aria-disabled="true"] { cursor: not-allowed; color: var(--muted); border-color: var(--line); }
+.btn[aria-disabled="true"]:hover { transform: none; background: transparent; color: var(--muted); }
+.btnSmall { min-height: 34px; padding: 0 12px; font-size: 13px; }
+
+/* ---- chips: an address or a hash, its explorer link, a copy button ---- */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid var(--line-control);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-width: 0;
+}
+.chip a { color: var(--bone); text-decoration: none; min-width: 0; white-space: nowrap; }
+.chip .full { white-space: normal; }
+.chip a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.chipChain { color: var(--muted-small); font-family: var(--ui); font-size: 12px; margin-right: 2px; }
+.chip .full { display: none; overflow-wrap: anywhere; }
+.chip:focus-within .full,
+.chip:hover .full { display: inline; }
+.chip:focus-within .short,
+.chip:hover .short { display: none; }
+@media (max-width: 699px) {
+  .chip:hover .full { display: none; }
+  .chip:hover .short { display: inline; }
+}
+.chipCopy {
+  position: relative;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-small);
+  cursor: pointer;
+}
+.chipCopy:hover { background: var(--bone); color: var(--ink); }
+/* the visible button is small; its tap area is 44 px */
+.chipCopy::after { content: ""; position: absolute; inset: -9px -6px; }
+
+/* ---- a token amount: the short form, the full precision on hover and focus ---- */
+.amt { font-family: var(--mono); font-variant-numeric: tabular-nums; position: relative; }
+.amt[data-trimmed="true"] { text-decoration: underline dotted var(--line-control); text-underline-offset: 4px; cursor: help; }
+.amt[data-trimmed="true"]::after {
+  content: attr(data-full);
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 20;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--bone);
+  color: var(--ink);
+  font-size: 12px;
+  width: max-content;
+  max-width: min(320px, 78vw);
+  display: none;
+  pointer-events: none;
+}
+.amt[data-trimmed="true"]:hover::after,
+.amt[data-trimmed="true"]:focus-visible::after { display: block; }
+.row dd .amt[data-trimmed="true"]::after { left: auto; right: 0; }
+
+/* ---- a changed number: the new value crossfades in and a 1 px accent underline marks it for a moment ---- */
+.live { position: relative; display: inline-block; }
+.live::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -3px;
+  height: 1px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity calc(1200ms * var(--reveal-scale, 1)) linear;
+}
+.live[data-flash="true"]::after { opacity: 1; transition: none; }
+.live[data-flash="true"] > span { animation: live-in calc(200ms * var(--reveal-scale, 1)) linear; }
+@keyframes live-in { from { opacity: 0.25; } to { opacity: 1; } }
+
+/* ---- stat tile ---- */
+.strip { display: grid; gap: 12px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1099px) { .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 559px) { .strip { grid-template-columns: minmax(0, 1fr); } }
+.tile { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 18px 18px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
+.tileLabel { font-family: var(--mono); font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted-small); margin: 0; }
+.tileValue { margin: 0; font-size: clamp(1.5rem, 2.4vw, 1.875rem); line-height: 1.15; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tileSub { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--muted-small); }
+.tileFoot { margin-top: auto; padding-top: 6px; font-size: 12px; color: var(--muted-small); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 18px; }
+
+/* ---- a data row: label left, value right; stacks below 480 px ---- */
+.rows { margin: 0; display: grid; }
+.row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 20px; align-items: baseline; padding: 10px 0; border-top: 1px solid var(--line); }
+.row:first-child { border-top: 0; padding-top: 0; }
+.row dt { color: var(--muted-small); font-size: 14px; min-width: 0; }
+.row dd { margin: 0; font-family: var(--mono); font-size: 14px; font-variant-numeric: tabular-nums; text-align: right; min-width: 0; overflow-wrap: anywhere; }
+.row dd small { display: block; color: var(--muted-small); font-family: var(--ui); font-size: 12px; }
+@media (max-width: 479px) {
+  .row { grid-template-columns: minmax(0, 1fr); }
+  .row dd { text-align: left; }
+}
+
+/* ---- a meter: a bar drawn by scaling a layer, so it is cheap to update ---- */
+.meter { position: relative; width: 100%; height: 8px; background: var(--line); border-radius: 999px; overflow: hidden; }
+.meterFill { position: absolute; inset: 0; background: var(--bone); border-radius: 999px; transform-origin: 0 50%; transition: transform calc(300ms * var(--reveal-scale, 1)) var(--ease-out); }
+.meter[data-tone="warn"] .meterFill { background: var(--warn); }
+.meter[data-tone="bad"] .meterFill { background: var(--bad); }
+
+/* ---- a popover: native, in the top layer, placed under its button by lib code ---- */
+.pop {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 14px;
+  max-width: min(420px, calc(100vw - 24px));
+  background: var(--surface);
+  color: var(--bone);
+  border: 1px solid var(--line-control);
+  border-radius: 14px;
+  opacity: 1;
+  transform: none;
+}
+.pop:popover-open { animation: pop-in calc(160ms * var(--reveal-scale, 1)) var(--ease-out); }
+@keyframes pop-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .sk { animation: none; opacity: 0.65; }
+  .dot[data-state="live"] { animation: none; }
+  .pill[data-swap],
+  .live[data-flash="true"] > span,
+  .pop:popover-open { animation: none; }
+  .meterFill,
+  .live::after { transition: none; }
+  .btn:hover { transform: none; }
+}
+
+/* ---- a gauge: a meter with tick marks for the thresholds ---- */
+.gauge { position: relative; padding-top: 2px; }
+.tick { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--bone); border-radius: 1px; }
+
+/* "last read 4 s ago": the dot and the words never separate */
+.lr { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
