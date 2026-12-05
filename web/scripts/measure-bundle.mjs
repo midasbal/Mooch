@@ -4,7 +4,7 @@
 //   node scripts/measure-bundle.mjs [route ...]     default: /, /preview/ and /app/
 // A route over its budget fails the script (and so the build). Budgets are in BUDGETS_KB.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync, brotliCompressSync } from "node:zlib";
@@ -17,14 +17,17 @@ const out = join(web, "out");
 //        client with TanStack Query and the vault ABI 245.1 KB, and the Overview itself adds the shell and its panels. The wallet stack
 //        (wagmi, the injected connector: +14.7 KB over the read client) and the setup wizard (the two creation bytecodes) are lazy
 //        chunks loaded on demand, and are not part of this figure.
-const BUDGETS_KB = { "/": 155, "/app/": 285 };
+//  The other app pages are budgeted as what a visitor who lands on them directly downloads: the shell plus the page.
+//  Lazy chunks (the wallet engine, the guide's add-network code) are reported after the routes, and the wallet engine has its own budget.
+const BUDGETS_KB = { "/": 155, "/app/": 285, "/app/feed/": 290, "/app/positions/": 295, "/app/deployments/": 300, "/app/vault/": 300, "/app/watcher/": 300, "/app/start/": 285 };
+const LAZY_WALLET_BUDGET_KB = 90;
 
 if (!existsSync(out)) {
   console.error("measure-bundle: out/ not found. Run the build first.");
   process.exit(1);
 }
 
-const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/", "/app/"];
+const routes = process.argv.slice(2).length ? process.argv.slice(2) : ["/", "/preview/", "/app/", "/app/feed/", "/app/positions/", "/app/deployments/", "/app/vault/", "/app/watcher/", "/app/start/"];
 const kb = (n) => (n / 1024).toFixed(1);
 let over = false;
 
@@ -77,6 +80,26 @@ for (const route of routes) {
     if (total > budget * 1024) {
       over = true;
       console.error(`  OVER the ${budget} KB budget by ${kb(total - budget * 1024)} KB. Largest files above.`);
+    }
+  }
+}
+// lazy chunks: the wallet engine is the chunk that holds the wallet library; it is fetched on Connect, never on first load
+{
+  const dir = join(out, "_next", "static", "chunks");
+  if (existsSync(dir)) {
+    const markers = [["wallet engine (@wagmi/core, EIP-6963 discovery)", "multiInjectedProviderDiscovery", LAZY_WALLET_BUDGET_KB]];
+    const files = readdirSync(dir).filter((f) => f.endsWith(".js"));
+    for (const [label, marker, budget] of markers) {
+      for (const f of files) {
+        const buf = readFileSync(join(dir, f));
+        if (!buf.includes(marker)) continue;
+        const g = gzipSync(buf, { level: 9 }).length;
+        console.log(`\nmeasure-bundle: lazy chunk, ${label}: ${f} ${kb(buf.length)} KB raw, ${kb(g)} KB gzip${budget ? ` (budget ${budget} KB)` : ""}`);
+        if (budget && g > budget * 1024) {
+          over = true;
+          console.error(`  OVER the ${budget} KB budget by ${kb(g - budget * 1024)} KB.`);
+        }
+      }
     }
   }
 }

@@ -86,6 +86,7 @@ export const FAQ: FaqItem[] = [
     sources: [
       { label: "README, Measured figures", href: README_LINKS.measured },
       { label: "README, Funding and debt", href: README_LINKS.funding },
+      { label: "Try it yourself", href: "/app/start/" },
     ],
   },
   {

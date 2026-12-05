@@ -1,0 +1,15 @@
+.body { display: grid; gap: 16px; margin-top: 44px; }
+.cols { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1024px) { .cols { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; justify-content: flex-end; }
+.cmd { font-variant-ligatures: none; margin: 0; padding: 14px 16px; background: var(--ink); border: 1px solid var(--line); border-radius: 10px; font-family: var(--mono); font-size: 12.5px; line-height: 1.6; color: var(--bone); overflow-x: auto; white-space: pre; }
+.cmdRow { display: grid; gap: 8px; }
+.cmdHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; font-weight: 600; }
+.checks { list-style: none; margin: 0; padding: 0; display: grid; }
+.check { display: grid; gap: 4px 20px; grid-template-columns: minmax(0, 1fr); padding: 14px 0; border-top: 1px solid var(--line); }
+.check:first-child { border-top: 0; padding-top: 0; }
+@media (min-width: 800px) { .check { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); } }
+.value { font-variant-ligatures: none; font-family: var(--mono); font-size: 13px; color: var(--bone); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.rule { margin: 2px 0 0; font-size: 13px; color: var(--muted-small); line-height: 1.5; }
+.note { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--muted-small); max-width: 84ch; }
+.notes { display: grid; gap: 6px; margin: 0; padding-left: 18px; font-size: 13.5px; line-height: 1.55; color: var(--muted-small); max-width: 84ch; }

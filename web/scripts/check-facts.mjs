@@ -59,6 +59,14 @@ add("RETIRED", reg.RETIRED.source);
 for (const [k, c] of Object.entries(appfacts.CONTRACT_CONSTANTS)) add(`CONTRACT_CONSTANTS.${k}`, c.source);
 add("DEPLOY_DEFAULTS", appfacts.DEPLOY_DEFAULTS.source);
 add("CREATION_BYTES", appfacts.CREATION_BYTES.source);
+for (const [i, s] of appfacts.START_COSTS.sources.entries()) add(`START_COSTS.${i}`, s);
+add("START_FUNDING", appfacts.START_FUNDING.source);
+add("REACTIVE_FAUCET", appfacts.REACTIVE_FAUCET.source);
+add("BASE_FAUCETS", appfacts.BASE_FAUCETS.source);
+add("OPEN_MINT", appfacts.OPEN_MINT.source);
+add("TEST_WALLET", reg.TEST_WALLET.source);
+for (const [i, s] of reg.TEST_PAIR.sources.entries()) add(`TEST_PAIR.${i}`, s);
+for (const [k, c] of Object.entries(reg.FAUCETS)) add(`FAUCETS.${k}`, c.source);
 
 const cache = new Map();
 const readSource = (file) => {
@@ -179,6 +187,14 @@ if (readme !== null) {
     }
   }
 
+  // every custom error either contract can revert with has a plain sentence (an unknown one is shown raw, but these two must be covered)
+  {
+    const sentences = (await import(pathToFileURL(join(web, "lib", "app", "errors.ts")).href)).ERROR_SENTENCES;
+    const names = new Set([...vaultAbi, ...watcherAbi].filter((e) => e.type === "error").map((e) => e.name));
+    for (const n of names) if (!sentences[n]) fail(`errors: ${n} is a custom error in the ABI and has no sentence in lib/app/errors.ts`);
+    for (const n of Object.keys(sentences)) if (!names.has(n)) fail(`errors: lib/app/errors.ts has a sentence for ${n}, which no ABI has`);
+  }
+
   // the constants copied from the contracts: the needle (the source line) must carry the same number
   for (const [k, c] of Object.entries(appfacts.CONTRACT_CONSTANTS)) {
     const m = String(c.source.needle).match(/=\s*([\d_]+);/);
@@ -220,10 +236,10 @@ const htmlFiles = [];
 })(out);
 
 const allowedAddr = new Set([...dep.ALL_ADDRESSES, ...reg.REGISTRY_ADDRESSES]);
-const allowedHash = new Set([...facts.ALLOWED_HASHES, ...Object.values(reg.DEPLOYMENT_TXS).map((x) => x.hash), ...Object.values(reg.POOLS).map((p) => p.id)]);
+const allowedHash = new Set([...facts.ALLOWED_HASHES, ...reg.REGISTRY_HASHES]);
 const allowedFull = [...allowedAddr, ...allowedHash];
-const allowedBlocks = new Set(facts.ALLOWED_BLOCKS);
-const allowedAmounts = new Set(facts.ALLOWED_AMOUNTS);
+const allowedBlocks = new Set([...facts.ALLOWED_BLOCKS, ...Object.values(dep.CHAINS).map((c) => String(c.id))]); // a chain id is a figure the guide may print
+const allowedAmounts = new Set([...facts.ALLOWED_AMOUNTS, ...appfacts.ALLOWED_APP_AMOUNTS]);
 const allowedPhrases = new Set(facts.ALLOWED_PHRASES);
 
 for (const file of htmlFiles) {

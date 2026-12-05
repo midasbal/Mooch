@@ -9,10 +9,10 @@ export interface AppPage {
 
 export const PAGES: AppPage[] = [
   { key: "overview", name: "Overview", path: "/app/", ready: true },
-  { key: "feed", name: "Activity", path: "/app/feed/", ready: false },
-  { key: "positions", name: "Positions", path: "/app/positions/", ready: false },
-  { key: "vault", name: "Vault", path: "/app/vault/", ready: false },
-  { key: "watcher", name: "Watcher", path: "/app/watcher/", ready: false },
+  { key: "feed", name: "Activity", path: "/app/feed/", ready: true },
+  { key: "positions", name: "Positions", path: "/app/positions/", ready: true },
+  { key: "vault", name: "Vault", path: "/app/vault/", ready: true },
+  { key: "watcher", name: "Watcher", path: "/app/watcher/", ready: true },
   { key: "leader", name: "Leader", path: "/app/leader/", ready: false },
 ];
 

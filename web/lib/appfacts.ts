@@ -61,3 +61,70 @@ export const CREATION_BYTES = {
   source: src("docs/evidence/REPORT-scripts.md", "The current src/ reproduces both deployed contracts", ["26,580 + 640 bytes", "9,791 + 320 bytes"]),
 };
 
+
+// ---- the "Try it yourself" guide (docs/evidence/START-guide-sources.md) ----
+
+const GUIDE = "docs/evidence/START-guide-sources.md";
+const DEPLOYREC = "docs/evidence/DEPLOY-record.md";
+
+/** Gas of the redeploy of 2026-12-01, as measured (DEPLOY-record.md, the steps table). µETH on Base Sepolia, lREACT on Lasna. */
+export const START_COSTS = {
+  vaultDeployMicroEth: "49.618",
+  configureTokenMicroEth: "0.831",
+  ethWarningMicroEth: "0.400",
+  watcherDeployLreact: "0.204192",
+  bindLreact: "0.004742",
+  reserveWarningsLreact: "0.004836",
+  sources: [
+    src(DEPLOYREC, "Steps table, D2", ["5,618,119 | 49.618 µETH", "113,234 | 0.831 µETH"]),
+    src(DEPLOYREC, "Steps table, E1", "49,128 | 0.400"),
+    src(DEPLOYREC, "Steps table, D1, D4 and E2", ["2,041,920 | 0.204192 lREACT", "47,423 | 0.004742", "48,356 | 0.004836"]),
+  ],
+};
+
+/** What the demo pair was started with, and what the test pair used for its reserve. */
+export const START_FUNDING = {
+  demoVaultEth: "0.003",
+  demoVaultBase: "1",
+  demoWatcherReserveLreact: "4",
+  testWatcherReserveLreact: "1",
+  source: src(GUIDE, "Cost of deploying and starting a pair", ["1 SBB and 0.003 ETH in the vault, 4 lREACT as the watcher's reserve", "used a 1 lREACT reserve"]),
+};
+
+/** Reactive's faucet, quoted from its documentation on 2026-12-05. */
+export const REACTIVE_FAUCET = {
+  rate: "1 ETH = 100 lREACT",
+  lreactPerEth: 100,
+  maxEthPerTx: 5,
+  maxLreactPerTx: 500,
+  docsUrl: "https://dev.reactive.network/kopli-testnet",
+  source: src(GUIDE, "Reactive faucet", ["Exchange rate: 1 ETH → 100 lREACT", "Maximum sent: 5 ETH. Maximum received: 500 lREACT", "request(address)"]),
+};
+
+export const BASE_FAUCETS = {
+  cdpFaucetUrl: "https://portal.cdp.coinbase.com/onchain-tools/faucet",
+  cdpLimit: "0.1",
+  docsUrl: "https://docs.base.org/chain/network-faucets",
+  bridgeDocsUrl: "https://docs.base.org/chain/bridges-mainnet",
+  source: src(GUIDE, "Base Sepolia ETH", ["up to 0.1 ETH per 24 hours", "https://docs.base.org/chain/bridges-mainnet"]),
+};
+
+/** The demo tokens have an open mint (checked 2026-12-05 on all four). */
+export const OPEN_MINT = {
+  open: true,
+  source: src(GUIDE, "The demo test tokens can be minted by anyone", ["mint(address,uint256)", "There is no cap"]),
+};
+
+/** Decimal figures the guide may print (check-facts allows these, with the ones in facts.ts). */
+export const ALLOWED_APP_AMOUNTS: string[] = [
+  START_COSTS.vaultDeployMicroEth,
+  START_COSTS.configureTokenMicroEth,
+  START_COSTS.ethWarningMicroEth,
+  START_COSTS.watcherDeployLreact,
+  START_COSTS.bindLreact,
+  START_COSTS.reserveWarningsLreact,
+  START_FUNDING.demoVaultEth,
+  "0.213770",
+  "0.0389",
+  "0.003",
+];

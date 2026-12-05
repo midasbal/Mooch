@@ -5,24 +5,11 @@ import { usePathname } from "next/navigation";
 import { useRef } from "react";
 import { Logo } from "@/components/Logo";
 import { Popover } from "@/components/ui/Popover";
+import { WalletButton } from "@/components/wallet/WalletButton";
 import { appHref, useVaultParam } from "@/lib/app/hooks";
 import { PAGES, pageFor } from "@/lib/app/nav";
 import { useCompactPill } from "@/lib/useCompactPill";
 import styles from "./shell.module.css";
-
-/** The wallet button. The wallet stack is a later release: until then this says so instead of pretending to work. */
-function WalletSlot() {
-  return (
-    <>
-      <button type="button" className={`btn btn-ghost ${styles.wallet}`} aria-disabled="true" aria-describedby="wallet-note" title="Connecting a wallet arrives with the owner controls. Reading needs no wallet.">
-        Connect
-      </button>
-      <span id="wallet-note" className="sr">
-        Connecting a wallet arrives with the owner controls. Everything on this page is read without one.
-      </span>
-    </>
-  );
-}
 
 export function AppHeader() {
   const ref = useRef<HTMLElement>(null);
@@ -50,7 +37,9 @@ export function AppHeader() {
         )}
       </nav>
       <span className={styles.here}>{here.name}</span>
-      <WalletSlot />
+      <span className={styles.wallet}>
+        <WalletButton />
+      </span>
       <Popover
         panelLabel="App pages"
         buttonLabel="Menu: app pages"

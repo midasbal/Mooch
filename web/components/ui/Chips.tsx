@@ -22,10 +22,11 @@ export function AddressChip({ address, chain, label }: { address: string; chain:
 }
 
 /** A transaction hash, with the explorer link. The `cast receipt` command is on the larger Receipt component. */
-export function HashChip({ hash, chain }: { hash: string; chain: ChainKey }) {
+export function HashChip({ hash, chain, label }: { hash: string; chain: ChainKey; label?: string }) {
   const c = CHAINS[chain];
   return (
     <span className={styles.chip}>
+      {label && <span className={styles.chipChain}>{label}</span>}
       <a href={txUrl(chain, hash)} target="_blank" rel="noopener noreferrer">
         <span className={styles.short}>{shortHash(hash, 6, 4)}</span>
         <span className={styles.full}>{hash}</span>

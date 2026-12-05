@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo } from "react";
+import { lazy, Suspense, useMemo } from "react";
+import { useWallet } from "@/lib/wallet/store";
 import type { Address } from "viem";
 import { Banner, EmptyState, ErrorState, Panel, Skeleton, StatStrip, TileSkeleton } from "@/components/ui/Kit";
 import { StatePill } from "@/components/ui/StatePill";
@@ -8,51 +9,15 @@ import { endpoints } from "@/lib/app/clients";
 import { useSourceHealth } from "@/lib/app/health";
 import { appHref, useBases, useLatestOutcomes, useLeaderChain, usePair, useTokens, useVault, useVaultParam, useWatcher } from "@/lib/app/hooks";
 import { BASE_MS } from "@/lib/app/poll";
-import type { Resolution } from "@/lib/app/pairs";
-import { shortAddr } from "@/lib/css";
 import { PageHeader, type HeaderLine } from "./PageHeader";
+import { DemoLink, Refusal } from "./PairGate";
 import { BasePanel, Blind, Chains, NeedsAttention, Tiles, Unanswered, type Data } from "./OverviewParts";
 import styles from "./overview.module.css";
 
+// The owner-action code (confirm dialog, write pipeline) is only fetched once a wallet is connected.
+const RoleBanners = lazy(() => import("@/components/wallet/RoleBanners").then((m) => ({ default: m.RoleBanners })));
+
 const LINES: HeaderLine[] = [{ before: "Following ", mark: "one wallet", after: "," }, "on Base."];
-
-function DemoLink({ children = "Open the demo pair" }: { children?: string }) {
-  return (
-    <a className="btn btn-ghost" href="/app/">
-      {children}
-    </a>
-  );
-}
-
-/** A vault address that cannot be followed: each case says what was checked and what to do. */
-function Refusal({ r }: { r: Exclude<Resolution, { state: "ok" }> }) {
-  switch (r.state) {
-    case "invalid":
-      return (
-        <ErrorState title="That is not an address" meta={r.input} actions={<DemoLink />}>
-          A vault address is 42 characters: 0x followed by 40 letters and digits. Nothing was read.
-        </ErrorState>
-      );
-    case "not-vault":
-      return (
-        <ErrorState title="This address is not a Mooch vault on Base Sepolia" meta={r.vault} actions={<DemoLink />}>
-          Base Sepolia answered, and nothing at this address reports a watcher or a leader. It may be a different kind of contract, an address on another chain, or a vault that was never deployed. Nothing was read beyond that.
-        </ErrorState>
-      );
-    case "no-watcher":
-      return (
-        <ErrorState title="The watcher this vault names does not answer like a watcher" meta={`vault ${r.vault}, watcher ${r.watcher}`} actions={<DemoLink />}>
-          The vault points at a watcher on Reactive Lasna, but that address has no vault() to read. The pair is not shown, because it cannot be checked both ways.
-        </ErrorState>
-      );
-    case "not-bound":
-      return (
-        <ErrorState title="The vault and its watcher do not point at each other" meta={`the watcher is bound to ${r.boundTo}`} actions={<DemoLink />}>
-          The vault accepts callbacks from {shortAddr(r.watcher)}, but that watcher reports a different vault. A pair is only shown when both sides agree.
-        </ErrorState>
-      );
-  }
-}
 
 function AllDown({ d }: { d: Pick<Data, "vault" | "watcher" | "leader"> }) {
   const names = [
@@ -124,6 +89,7 @@ export function Overview() {
   const failing = vaultQ.isError || watcherQ.isError || leaderQ.isError;
   const baseHealth = useSourceHealth("base");
 
+  const wallet = useWallet();
   const allDown = !!pair && [vaultQ, watcherQ, leaderQ].every((q) => q.isError && !q.data);
 
   return (
@@ -155,6 +121,11 @@ export function Overview() {
         </div>
       ) : (
         <div className={styles.body}>
+          {pair && wallet.status === "connected" && (
+            <Suspense fallback={null}>
+              <RoleBanners pair={pair} vault={{ owner: vaultQ.data?.owner, pending: vaultQ.data?.pendingOwner }} watcher={{ owner: watcherQ.data?.owner, pending: watcherQ.data?.pendingOwner }} />
+            </Suspense>
+          )}
           {allDown && <AllDown d={{ vault: vaultQ, watcher: watcherQ, leader: leaderQ }} />}
           {basesQ.discovery && !basesQ.discovery.complete && (
             <Banner kind="info" title="Only the newest part of this vault's history was read">

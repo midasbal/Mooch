@@ -3,11 +3,15 @@
 import { getAddress, isAddress, type Address } from "viem";
 import { vaultAbi } from "../abi/vault.ts";
 import { watcherAbi } from "../abi/watcher.ts";
-import { DEMO_PAIR } from "../registry.ts";
-import { withRpc } from "./clients.ts";
+import { DEMO_PAIR, TEST_PAIR, type Pair } from "../registry.ts";
+import { multicallSettled, withRpc } from "./clients.ts";
 
 export interface ResolvedPair {
   isDemo: boolean;
+  /** 'demo' and 'test' are in the registry (lib/registry.ts); 'other' is any vault opened by address */
+  key: "demo" | "test" | "other";
+  /** the registry's entry, with the tokens and pool facts the app cannot read from the vault */
+  registry?: Pair;
   label: string;
   vault: Address;
   watcher: Address;
@@ -18,15 +22,21 @@ export interface ResolvedPair {
   bases: { remote: Address }[] | null;
 }
 
-export const DEMO: ResolvedPair = {
-  isDemo: true,
-  label: DEMO_PAIR.label,
-  vault: DEMO_PAIR.vault as Address,
-  watcher: DEMO_PAIR.watcher as Address,
-  leader: DEMO_PAIR.leader as Address,
-  owner: DEMO_PAIR.owner as Address,
-  bases: [{ remote: DEMO_PAIR.base.remote.address as Address }],
-};
+function fromRegistry(p: Pair, key: "demo" | "test"): ResolvedPair {
+  return {
+    isDemo: key === "demo",
+    key,
+    registry: p,
+    label: p.label,
+    vault: p.vault as Address,
+    watcher: p.watcher as Address,
+    leader: p.leader as Address,
+    owner: p.owner as Address,
+    bases: [{ remote: p.base.remote.address as Address }],
+  };
+}
+export const DEMO: ResolvedPair = fromRegistry(DEMO_PAIR, "demo");
+export const TEST: ResolvedPair = fromRegistry(TEST_PAIR, "test");
 
 export type Resolution =
   | { state: "ok"; pair: ResolvedPair }
@@ -47,17 +57,15 @@ export async function resolvePair(param: string | null): Promise<Resolution> {
   if (!isAddress(param, { strict: false })) return { state: "invalid", input: param.slice(0, 80) };
   const vault = getAddress(param.toLowerCase());
   if (sameAddr(vault, DEMO.vault)) return { state: "ok", pair: DEMO };
+  if (sameAddr(vault, TEST.vault)) return { state: "ok", pair: TEST };
 
   const v = { address: vault, abi: vaultAbi } as const;
   const [sender, leader, owner] = await withRpc("base", (c) =>
-    c.multicall({
-      contracts: [
-        { ...v, functionName: "_CALLBACK_SENDER" },
-        { ...v, functionName: "LEADER" },
-        { ...v, functionName: "owner" },
-      ],
-      allowFailure: true,
-    }),
+    multicallSettled(c, [
+      { ...v, functionName: "_CALLBACK_SENDER" },
+      { ...v, functionName: "LEADER" },
+      { ...v, functionName: "owner" },
+    ]),
   );
   if (sender.status !== "success" || leader.status !== "success") return { state: "not-vault", vault };
   const watcher = sender.result as Address;
@@ -79,6 +87,7 @@ export async function resolvePair(param: string | null): Promise<Resolution> {
     state: "ok",
     pair: {
       isDemo: false,
+      key: "other",
       label: `Vault ${vault.slice(0, 6)}...${vault.slice(-4)}`,
       vault,
       watcher,

@@ -70,13 +70,30 @@ const watcherReasons = enumMembers(join(srcDir, "MoochWatcher.sol"), "SkipReason
 
 const hex = (s) => (s.startsWith("0x") ? s : `0x${s}`);
 const bytes = (s) => (hex(s).length - 2) / 2;
-const info = (a) => ({
-  creationBytes: bytes(a.bytecode.object),
-  runtimeBytes: bytes(a.deployedBytecode.object),
-  creationKeccak256: keccak256(hex(a.bytecode.object)),
-  runtimeKeccak256: keccak256(hex(a.deployedBytecode.object)),
-  immutableReferences: Object.keys(a.deployedBytecode.immutableReferences || {}).length,
-});
+// The runtime code with every immutable's bytes set to zero: the same on every deployment of this source, whatever the constructor
+// arguments were. `immutableRanges` are the [start, length] pairs that were zeroed, so the browser can mask a deployed contract's
+// code the same way and compare (the Deployments page's code proof).
+function masked(a) {
+  const code = Buffer.from(a.deployedBytecode.object.replace(/^0x/, ""), "hex");
+  const ranges = Object.values(a.deployedBytecode.immutableReferences || {})
+    .flat()
+    .map((r) => [r.start, r.length])
+    .sort((x, y) => x[0] - y[0]);
+  for (const [start, length] of ranges) code.fill(0, start, start + length);
+  return { ranges, hash: keccak256(`0x${code.toString("hex")}`) };
+}
+const info = (a) => {
+  const m = masked(a);
+  return {
+    creationBytes: bytes(a.bytecode.object),
+    runtimeBytes: bytes(a.deployedBytecode.object),
+    creationKeccak256: keccak256(hex(a.bytecode.object)),
+    runtimeKeccak256: keccak256(hex(a.deployedBytecode.object)),
+    immutableReferences: Object.keys(a.deployedBytecode.immutableReferences || {}).length,
+    immutableRanges: m.ranges,
+    maskedRuntimeKeccak256: m.hash,
+  };
+};
 
 const solc = vault.metadata?.compiler?.version || "unknown";
 const today = new Date().toISOString().slice(0, 10);

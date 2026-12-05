@@ -3,7 +3,7 @@
 The Mooch frontend. A static export, no server. Two routes:
 
 - `/` the landing page: hero, Built on ticker, the short version (the manual way, and a process list that completes as you scroll), one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer. The header never hides: a full pill at the top, a compact pill (logo and Open App) after about 80 px of scroll.
-- `/app` the app. Stage 1 of the app plan is built: the shell and the Overview, read live from public RPCs, with no wallet. Its other pages (Activity, Positions, Vault, Watcher, Leader) are in the pill, disabled, until they exist. `noindex`.
+- `/app` the app (stages 1 to 3 of the app plan): Overview (`/app/`), Activity (`/app/feed/`), Positions (`/app/positions/`), Vault (`/app/vault/`), Watcher (`/app/watcher/`), Deployments (`/app/deployments/`) and the guide "Try it yourself" (`/app/start/`). Everything is read live from public RPCs; a browser wallet is optional and loaded on demand. The Leader page is in the pill, disabled, until it exists. `noindex`.
 - `/preview/app-states` every state of the app's shared components, from made-up data (`noindex`).
 - `/preview` the foundations preview, kept as a reference (palette, type, logo, motion, header, backdrops, state pills). It has its own layout, fonts, stylesheet and control panel, is `noindex` and is disallowed in `public/robots.txt`.
 
@@ -44,15 +44,17 @@ Response headers are set in `vercel.json` (no CSP yet).
   `SkipReason` lists equal the enums in `../src`; every reason has a plain-language entry in `lib/reasons.ts` and none is extra; the
   creation sizes in the header equal the recorded ones (26,580 and 9,791 bytes); every function and event name the app code mentions
   exists in a generated ABI; each constant copied from the contracts (`lib/appfacts.ts`) matches the number on its source line; viem's
-  chain ids and the first RPC of each chain agree with `lib/deployments.ts`.
+  chain ids and the first RPC of each chain agree with `lib/deployments.ts`; every custom error in either ABI has a plain sentence in
+  `lib/app/errors.ts` and none is extra; the guide's figures, the faucet addresses and the test pair's addresses and hashes are found in
+  `docs/evidence/` (`START-guide-sources.md`, `TEST-PAIR-record.md`, `DEPLOY-record.md`).
 - `scripts/check-links.mjs` (on demand, not in the build): requests every external link in `out/` and checks the landing's
   anchors. Run `node scripts/check-links.mjs --skip=github.com` while the repository is private, and without `--skip` once it
   is public. `--list` prints the links without requests.
 - `scripts/guard-landing-deps.mjs` (after the build): the landing's scripts must contain none of the markers of the wallet stack or of
   a chain client (`wallet_switchEthereumChain`, `wallet_addEthereumChain`, `eip6963:announceProvider`, `eth_call`, `eth_getLogs`, ...), and the
   `/app` first load must contain the read client (so the markers are known to work) and no wallet marker (the wallet stack is a lazy chunk).
-- `scripts/measure-bundle.mjs` (last): first-load JavaScript per page, gzip, with a budget per route: 155 KB for `/` and 285 KB for `/app/`
-  (see Bundle budget below). A route over its budget fails the build. Scripts marked `noModule` (legacy browser polyfills) are not
+- `scripts/measure-bundle.mjs` (last): first-load JavaScript per page, gzip, with a budget per route: 155 KB for `/`, 285 KB for `/app/` and
+  290 to 300 KB for the other app pages (see Bundle budget below). It also reports the lazy wallet chunk against its own 90 KB budget. A route over its budget fails the build. Scripts marked `noModule` (legacy browser polyfills) are not
   counted: a browser that supports modules never fetches them.
 
 ## The accent rule
@@ -71,14 +73,18 @@ blurred copy of each headline line so that its reveal can run on the compositor.
 
 ## App budget
 
-`/app/` first-load JavaScript is budgeted at 285 KB gzip (measured 276.5 KB). It was set from the Stage 0 spike of 2026-12-05, built with
-the pinned packages: the framework alone 134.5 KB; plus a viem public client, TanStack Query and the vault and watcher ABIs 245.1 KB;
-adding wagmi and the injected connector 255.3 KB (+14.7 KB over the read client, so the wallet stack stays a lazy chunk, loaded on
-"Connect"); a lazy chunk holding both creation bytecodes (for the setup wizard) 20.1 KB gzip. The Overview's own code, shell and
-components add about 31 KB to the 245 KB floor. The wallet chunk and the wizard chunk have their own budgets when they exist.
+`/app/` first-load JavaScript is budgeted at 285 KB gzip (measured 281.8 KB). It was set from the Stage 0 spike of 2026-12-05, built with
+the pinned packages: the framework alone 134.5 KB; plus a viem public client, TanStack Query and the vault and watcher ABIs 245.1 KB. The
+shell and the Overview add the rest. The other app pages are budgeted as what a visitor who lands on them directly downloads (the shell plus
+the page): Activity 280.1 KB (budget 290), Positions 284.8 (295), Deployments 290.3 and Vault 289.8 and Watcher 289.9 (300 each), the guide
+272.2 (285). **Lazy chunks, not in those figures:** the wallet engine (`@wagmi/core` with EIP-6963 discovery) is 11.2 KB gzip, fetched when
+someone presses Connect or, after the page is idle, when a wallet was connected before (budget 90 KB); the connect dialog, the account
+menu, the confirm dialog, the toast and the nomination banners are their own chunks too. The Stage 0 spike measured the whole `wagmi` stack at
++14.7 KB; the app uses `@wagmi/core` alone, so `wagmi` and `@wagmi/connectors` were removed from `package.json`.
 The landing is unchanged: its code and shared modules were not touched (`components/site/Header.tsx` keeps its own copy of the
-compact-pill rule). It measures 151.2 KB, against 150.6 KB for the same sources built before the app existed; the 0.6 KB is the
-bundler splitting the modules the landing and the app share (Logo, Highlight, CopyButton) into their own chunks.
+compact-pill rule, and the app's registry and facts are in `lib/registry.ts` and `lib/appfacts.ts`, not in the files the landing imports). It
+measures 151.2 KB, against 150.6 KB for the same sources built before the app existed; the 0.6 KB is the bundler splitting the modules the
+landing and the app share (Logo, Highlight, CopyButton) into their own chunks. The only landing change since is one link chip in the FAQ.
 
 ## Hero reveal performance
 
@@ -164,7 +170,23 @@ Static export, no server, no wallet yet. State is in the query string (`?vault=0
   explorer, a changed number, stale reads, the vault frozen or exit-only, owners that differ, debts, a paused, retired or mis-bound watcher, a reserve
   below the low or critical mark, ETH below the warning, an address that is not a vault, a vault whose watcher does not point back, an empty
   vault, and a vault whose configuration cannot be read.
-- **Not built yet**: the wallet button (disabled, with a title that says so), the five other pages, the loop figure, writes of any kind.
+- **Activity** (`lib/app/events.ts`): the vault's events from Blockscout history (never polled, a budget of 10 requests a visit) and a live tail of
+  `eth_getLogs` in slices the endpoints accept (Base 150 blocks every 3 s, Lasna 25,000 every 5 s, only while visible); the watcher's events read
+  back to its creation block in windows; the leader's own transaction on Unichain for its block time. Events are joined by the leader's transaction
+  hash into one row per trade. Tabs: Trades, Warnings and health, Changes by the owner. A trade that arrives while the tab is visible plays the loop
+  figure over 2.4 s (order, not timing); more than three at once are counted ("4 trades arrived"). A swap with no vault event after 60 s says so.
+- **Positions**: the vault's own accounting against its real balances and the leader's, and each pool's price from the PoolManager's storage.
+- **Deployments**: every address and creation transaction, the code proof (the deployed code with its immutables zeroed, hashed and compared with
+  `lib/abi/header.ts`), the README's bytecode commands, and a read-only port of the parts of `check()` a browser can read.
+- **Wallet and the first writes**: `lib/wallet/store.ts` (in the first load, knows nothing of wallets), `lib/wallet/engine.ts` (lazy). Injected wallets
+  only, found by EIP-6963; reconnect without a prompt; switching chains asks the wallet to add Lasna if it does not know it. Roles: owner, nominated
+  owner, anyone. Each owner action is data (`lib/app/actions.ts`) and goes through one pipeline (`lib/app/write.ts`): gate (connected, right chain, right
+  role), simulate with `eth_call`, show the decoded outcome, confirm in a native dialog (a checkbox or a typed word for the dangerous ones), sign, five
+  stages in a toast (signed, sent, included, read back, confirmed), then the value read back at the receipt's block (the wallet's provider first, then the
+  app's RPC, retrying up to 10 s) and the fee from the sender's balance change. A mined revert is replayed at the block before to decode it. Actions
+  in this release: freeze or resume, exit-only, cover a debt (either contract), accept ownership (either contract). **A dry run needs no wallet**: it is an
+  `eth_call` as the account that would be allowed, labelled "Simulated as the owner (0x...). Nothing sent."
+- **Not built yet**: the Leader page, the remaining owner actions (limits, bands, bases, tokens, withdrawals, pause, retire, reserve marks), the setup wizard.
 
 ### Generating the ABIs
 
@@ -182,10 +204,18 @@ byte for byte (26,580 + 640 and 9,791 + 320 bytes).
 
 ### Packages the app added (exact versions, all MIT)
 
-`viem` 2.58.8, `wagmi` 3.7.11, `@wagmi/core` 3.6.9, `@wagmi/connectors` 8.2.4, `@tanstack/react-query` 5.108.4, each at least a week old. Their
+`viem` 2.58.8, `wagmi` 3.7.11, `@wagmi/core` 3.6.9, `@tanstack/react-query` 5.108.4, each at least a week old. (`wagmi` 3.7.11 and `@wagmi/connectors` 8.2.4 were pinned for the Stage 0 spike and removed: only `@wagmi/core` is used.) Their
 dependencies, from the lockfile: `ox` 0.14.67, `abitype` 1.2.3, `@noble/curves` 1.9.1, `@noble/hashes` 1.8.0, `@scure/bip32` 1.7.0,
 `@scure/bip39` 1.6.0, `isows` 1.0.7, `ws` 8.21.0, `mipd` 0.0.7, `zustand` 5.0.0, `eventemitter3` 5.0.1, `use-sync-external-store` 1.4.0,
-`@tanstack/query-core` 5.108.4, all MIT. None of the wallet SDKs that `@wagmi/connectors` lists as optional peers is installed. The whole
+`@tanstack/query-core` 5.108.4, all MIT. No wallet SDK is installed: wallets come from the browser (EIP-6963). The whole
 tree is 82 packages: 63 MIT, 7 Apache-2.0, 3 MPL-2.0 (lightningcss, a build tool), 2 ISC, 2 LGPL-3.0-or-later (sharp's prebuilt libvips,
 an image tool that Next ships and this site does not use for images), 1 Apache-2.0 AND LGPL-3.0-or-later AND MIT (sharp's wasm build),
 1 each of BSD-3-Clause, 0BSD, CC-BY-4.0 (caniuse-lite, data) and BlueOak-1.0.0 (graceful-fs). Every package the app added, and every dependency of those, is MIT.
+
+### How the app was tested without touching a real chain
+
+Browser tests (headless Chromium, in the notes under `script/app-tests/`) run against the real public RPCs, read-only, with route mocks for failures.
+The write pipeline is tested against **local anvil forks** of Base Sepolia and Reactive Lasna with a mock EIP-6963 wallet whose transactions an impersonated
+account signs, so no real chain and no key is involved. A Lasna fork needs one `anvil_mine 1` before it answers calls (the chain's blocks lack a field anvil
+wants). The live arrival of a trade is tested by editing the tail's `eth_getLogs` answers to carry made-up events, because the demo leader trades only when its
+script is run.

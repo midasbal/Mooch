@@ -103,11 +103,49 @@ export const DEMO_PAIR: Pair = {
   creationBlocks: { vault: DEPLOYMENT_TXS.vaultCreation.block, watcher: DEPLOYMENT_TXS.watcherCreation.block },
 };
 
+/** The test pair of 2026-12-05 (docs/evidence/TEST-PAIR-record.md): a second pair on the same leader and pools, whose owner actions are rehearsed. */
+const TEST_REC: Pick<Source, "file" | "section" | "checkedOn"> = { file: "docs/evidence/TEST-PAIR-record.md", section: "Addresses", checkedOn: CHECKED_ON };
+export const TEST_WALLET = {
+  address: "0x19064dfBC8f0290fe57a8617BE1c6473f1eab1AC",
+  source: { ...TEST_REC, needle: "0x19064dfBC8f0290fe57a8617BE1c6473f1eab1AC" } as Source,
+};
+export const TEST_PAIR: Pair & { sources: Source[]; txs: { watcher: { hash: string; block: number }; vault: { hash: string; block: number } } } = {
+  key: "test",
+  label: "Test pair",
+  vault: "0xd6f14515d5c541B1fedC43bd5D3d8C50a3Ece776",
+  watcher: "0x58F49448A24376874CaBEE18Aa76e99b91a6881d",
+  leader: CONTRACTS.leader.address,
+  owner: DEPLOYER.address,
+  base: { remote: TOKENS.SUB, local: TOKENS.SBB },
+  tokens: [{ remote: TOKENS.SUA, local: TOKENS.SBA }],
+  creationBlocks: { vault: 67781167, watcher: 10016841 },
+  txs: {
+    watcher: { hash: "0x7b5d48e1d9c55b09cf521b97021045cd7c8e121f0462e88eab9fb68a51a255a8", block: 10016841 },
+    vault: { hash: "0x35e973340f565a1c73dd7fe56d74fd8b5e94da9013e5e62787b985886140e747", block: 67781167 },
+  },
+  sources: [
+    { ...TEST_REC, needle: "0xd6f14515d5c541B1fedC43bd5D3d8C50a3Ece776" },
+    { ...TEST_REC, needle: "0x58F49448A24376874CaBEE18Aa76e99b91a6881d" },
+    { ...TEST_REC, needle: "0x7b5d48e1d9c55b09cf521b97021045cd7c8e121f0462e88eab9fb68a51a255a8" },
+    { ...TEST_REC, needle: "0x35e973340f565a1c73dd7fe56d74fd8b5e94da9013e5e62787b985886140e747" },
+  ],
+};
+
+/** Pairs whose bases and tokens the app knows without reading history. */
+export const KNOWN_PAIRS: Pair[] = [DEMO_PAIR, TEST_PAIR];
+
 /** The retired first pair (emptied and retired on 2026-12-01). Shown on the Deployments page, never read as live. */
 export const RETIRED = {
   watcher: "0x223ab1deF23D14f4AF30A56D5fD808d069A38c03",
   vault: "0xF46Ff6F5C74F37aE7FD10f2E739F9d4dD61395eD",
   source: { ...DEPLOY, needle: "0x223ab1deF23D14f4AF30A56D5fD808d069A38c03" } as Source,
+};
+
+/** Reactive's faucet contracts, which turn Sepolia ETH into lREACT (docs/evidence/START-guide-sources.md). */
+const START: Pick<Source, "file" | "section" | "checkedOn"> = { file: "docs/evidence/START-guide-sources.md", section: "Reactive faucet", checkedOn: CHECKED_ON };
+export const FAUCETS = {
+  ethereumSepolia: { chain: "Ethereum Sepolia", address: "0x9b9BB25f1A81078C544C829c5EB7822d747Cf434", source: { ...START, needle: "0x9b9BB25f1A81078C544C829c5EB7822d747Cf434" } as Source },
+  baseSepolia: { chain: "Base Sepolia", address: "0x2afaFD298b23b62760711756088F75B7409f5967", source: { ...START, needle: "0x2afaFD298b23b62760711756088F75B7409f5967" } as Source },
 };
 
 /** Blockscout, for history only (it is rate limited). Lasna has none: Reactscan is a page, not an API the app uses. */
@@ -124,4 +162,16 @@ export const REGISTRY_ADDRESSES: string[] = [
   MULTICALL3,
   RETIRED.watcher,
   RETIRED.vault,
+  TEST_WALLET.address,
+  TEST_PAIR.vault,
+  TEST_PAIR.watcher,
+  ...Object.values(FAUCETS).map((f) => f.address),
+];
+
+/** every hash this registry holds, for check-facts */
+export const REGISTRY_HASHES: string[] = [
+  ...Object.values(DEPLOYMENT_TXS).map((x) => x.hash),
+  ...Object.values(POOLS).map((p) => p.id),
+  TEST_PAIR.txs.watcher.hash,
+  TEST_PAIR.txs.vault.hash,
 ];

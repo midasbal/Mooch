@@ -14,6 +14,12 @@ export function AppFooter() {
               <a href="/">Landing page</a>
             </li>
             <li>
+              <a href="/app/deployments/">Deployments</a>
+            </li>
+            <li>
+              <a href="/app/start/">Try it yourself</a>
+            </li>
+            <li>
               <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
                 Docs<span className="sr"> (opens GitHub)</span>
               </a>

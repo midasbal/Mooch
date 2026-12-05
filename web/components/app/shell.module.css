@@ -35,7 +35,8 @@
 .nav a[aria-current="page"] { color: var(--ink); background: var(--bone); font-weight: 600; }
 .nav [aria-disabled="true"] { color: var(--muted); cursor: not-allowed; }
 .here { color: var(--bone); font-size: 14px; font-weight: 600; white-space: nowrap; padding: 0 2px; }
-.wallet { white-space: nowrap; }
+.wallet { display: inline-flex; }
+.wallet :global(.btn) { white-space: nowrap; }
 .menuBtn {
   display: inline-flex;
   align-items: center;
@@ -62,7 +63,7 @@
 }
 @media (max-width: 560px) {
   .hdr { gap: 8px; padding: 5px 5px 5px 14px; }
-  .wallet { min-height: 34px !important; padding: 0 12px !important; font-size: 13px !important; }
+  .wallet :global(.btn) { min-height: 34px !important; padding: 0 12px !important; font-size: 13px !important; }
   .menuBtn { width: 34px; height: 34px; }
 }
 @media (max-width: 440px) {

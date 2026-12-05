@@ -6,7 +6,7 @@ import { vaultAbi } from "../abi/vault.ts";
 import { watcherAbi } from "../abi/watcher.ts";
 import { erc20Abi, payableAbi } from "../abi/small.ts";
 import { INFRA } from "../registry.ts";
-import { withRpc } from "./clients.ts";
+import { multicallSettled, withRpc } from "./clients.ts";
 
 type Settled<T> = { status: "success"; result: T } | { status: "failure"; error: unknown };
 const ok = <T>(r: Settled<T>): T | undefined => (r.status === "success" ? r.result : undefined);
@@ -115,7 +115,7 @@ export async function readVault(vault: Address, bases: BaseKey[]): Promise<Vault
     const [block, balance, res] = await Promise.all([
       c.getBlockNumber(),
       c.getBalance({ address: vault }),
-      c.multicall({ contracts: calls as never, allowFailure: true }) as Promise<Settled<unknown>[]>,
+      multicallSettled(c, calls) as Promise<Settled<unknown>[]>,
     ]);
     // a read that failed as a whole (every call) is a source failure, not a partial one
     if (res.length && res.every((r) => r.status === "failure")) throw new Error("every vault read failed");
@@ -195,13 +195,13 @@ export async function readTokens(tokens: Address[]): Promise<Record<string, Toke
   const need = [...new Set(tokens.map((t) => t.toLowerCase()))].filter((t) => !tokenCache.has(t));
   if (need.length) {
     const res = (await withRpc("base", (c) =>
-      c.multicall({
-        contracts: need.flatMap((t) => [
+      multicallSettled(
+        c,
+        need.flatMap((t) => [
           { address: t as Address, abi: erc20Abi, functionName: "symbol" },
           { address: t as Address, abi: erc20Abi, functionName: "decimals" },
-        ]) as never,
-        allowFailure: true,
-      }),
+        ]),
+      ),
     )) as Settled<unknown>[];
     need.forEach((t, i) => {
       const s = res[i * 2];

@@ -10,7 +10,7 @@ import { useSourceHealth, type SourceId } from "@/lib/app/health";
 import { forget, appHref, usePair, useRemembered, useVaultParam, useNow } from "@/lib/app/hooks";
 import { endpoints } from "@/lib/app/clients";
 import { ago } from "@/lib/app/format";
-import { DEMO } from "@/lib/app/pairs";
+import { DEMO, TEST } from "@/lib/app/pairs";
 import { BASE_MS } from "@/lib/app/poll";
 import { CHAINS, type ChainKey } from "@/lib/deployments";
 import { BLOCKSCOUT_API } from "@/lib/registry";
@@ -53,6 +53,13 @@ function PairSelector() {
           <a href={pathname} aria-current={!vault ? "true" : undefined}>
             {DEMO.label}
             <small>{shortAddr(DEMO.vault)} on Base, the one the project runs</small>
+          </a>
+          <span />
+        </li>
+        <li>
+          <a href={appHref(pathname, TEST.vault)} aria-current={vault?.toLowerCase() === TEST.vault.toLowerCase() ? "true" : undefined}>
+            {TEST.label}
+            <small>{shortAddr(TEST.vault)} on Base, for trying owner actions</small>
           </a>
           <span />
         </li>

@@ -58,6 +58,8 @@ export async function latestOutcomes(vault: Address): Promise<LatestOutcomes> {
 
 export interface Discovered {
   remotes: Address[];
+  /** the tokens configured and not removed, on the leader's chain */
+  tokens: Address[];
   /** false when the vault has more history than was read */
   complete: boolean;
   scanned: number;
@@ -76,7 +78,7 @@ export async function discoverBases(vault: Address): Promise<Discovered> {
     scanned += res.items.length;
     for (const log of res.items) {
       const d = decodeLog(abi, log);
-      if (d && (d.name === "BaseConfigured" || d.name === "BaseRemoved")) events.push(d);
+      if (d && (d.name === "BaseConfigured" || d.name === "BaseRemoved" || d.name === "TokenConfigured" || d.name === "TokenRemoved")) events.push(d);
     }
     next = res.next_page_params;
     if (!next) {
@@ -87,11 +89,15 @@ export async function discoverBases(vault: Address): Promise<Discovered> {
   }
   events.sort((a, b) => a.block - b.block || a.index - b.index);
   const set = new Map<string, Address>();
+  const toks = new Map<string, Address>();
   for (const ev of events) {
     const remote = ev.args.remote as Address | undefined;
     if (!remote) continue;
-    if (ev.name === "BaseConfigured") set.set(remote.toLowerCase(), remote);
-    else set.delete(remote.toLowerCase());
+    const key = remote.toLowerCase();
+    if (ev.name === "BaseConfigured") set.set(key, remote);
+    else if (ev.name === "BaseRemoved") set.delete(key);
+    else if (ev.name === "TokenConfigured") toks.set(key, remote);
+    else toks.delete(key);
   }
-  return { remotes: [...set.values()], complete, scanned };
+  return { remotes: [...set.values()], tokens: [...toks.values()], complete, scanned };
 }
