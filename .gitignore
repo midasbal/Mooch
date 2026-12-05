@@ -3,3 +3,11 @@ cache/
 broadcast/
 .env
 __pycache__/
+
+# Keys and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+keystore/

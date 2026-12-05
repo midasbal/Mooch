@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: UNLICENSED
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
 /// @notice ERC20 transfer that tolerates tokens which return nothing (for example USDT) and rejects calls to non-contracts.

@@ -51,7 +51,7 @@ Why: the vault measures a sale against the position it tracks, and a sale at lea
 
 ## How the copies were made
 
-- Each copy is the original record with **a note added under its title.** The only other changes are the removal of local file paths (which included a session identifier) and of one wallet address belonging to a third party. A script checked that nothing else differs from the originals.
+- Each copy is the original record with **a note added under its title.** The only other changes are the removal of local file paths (which included a session identifier) and of one wallet address belonging to a third party, and, in `REPORT-fix-review.md` and `REPORT-final-review.md`, one reworded line each: the reviewer is now described as "a separate internal review pass" where the original said "a fresh agent". A script checked that nothing else differs from the originals.
 - Before copying, checked offline: **none of the 102 distinct 32-byte values in these records is the private key** of any of 20 addresses (every address that appears in them, including the deployer and the leader, and the earlier spike's and rehearsal's accounts). Each of those values is a transaction or block hash from the project's run records, a pool id computed from its pool key, or, in one case, a transaction confirmed inside the block the record names. No email address, credential pattern, keyed RPC URL or IP address was found.
 - Some records describe how the project's `.env` file was handled. They contain no private key.
 

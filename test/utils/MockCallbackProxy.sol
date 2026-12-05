@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: UNLICENSED
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
 /// @dev The part of the callback proxy `coverDebt` and `health` touch: a debt per contract, reduced when that contract

@@ -29,7 +29,7 @@
 
 ## Method
 
-- **Reviewer:** a fresh agent with its own copy of the current code and the code before the fix pass. It had none of my notes, reports, plan or conclusions. I also withheld `MoochRegression.t.sol` (named after earlier findings) and the fork tests.
+- **Reviewer:** a separate internal review pass with its own copy of the current code and the code before the fix pass. It had none of my notes, reports, plan or conclusions. I also withheld `MoochRegression.t.sol` (named after earlier findings) and the fork tests.
 - **Limits on independence:** the code comments and remaining tests carry my claims; it was told to treat them as claims. Its copy held no `.env`. Staying inside its folder was an instruction, not a technical barrier; by its own account, the only outside files it read were its own command outputs.
 - **Integrity:** afterwards, the real tree and notes matched their earlier hashes, and its copy of `src/` matched the real one.
 - **Confirmation:** its **16 tests passed on my own clean copy** of the real source, normally and with `--isolate`. I read each one. I reran F1 and F3 on the **real Base Sepolia PoolManager** (fork), and added my own checks.

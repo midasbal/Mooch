@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: UNLICENSED
+// SPDX-License-Identifier: MIT
 // PoolManager pins solc 0.8.26 exactly, so it compiles as its own unit. Tests deploy it from the artifact with deployCode.
 pragma solidity 0.8.26;
 

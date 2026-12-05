@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: UNLICENSED
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
 // Provenance: how a swap was recognised, carried in the callback so a vault can later treat weaker evidence more strictly.

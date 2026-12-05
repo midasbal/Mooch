@@ -129,7 +129,7 @@ You asked me to say the drop "only arises when a holding is too large for one sa
 
 ## Part 2: method
 
-- **Reviewer:** a fresh agent with its own copy of the final code and the code the fix-pass reviewer saw. It had no notes, reports or plan. I also withheld the two test files named after earlier findings, and the fork tests could only be read.
+- **Reviewer:** a separate internal review pass with its own copy of the final code and the code the fix-pass reviewer saw. It had no notes, reports or plan. I also withheld the two test files named after earlier findings, and the fork tests could only be read.
 - **Independence limits:** code comments and the remaining tests carry my claims. Staying inside its folder was an instruction, not a technical barrier.
 - **Integrity:** afterwards the real repo and notes matched their hashes, and its source and script matched the real ones.
 - **Confirmation:** its **14 tests passed on my own clean copy.** I read each one, then ran the checks below.
