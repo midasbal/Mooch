@@ -1,73 +1,57 @@
 import { Logo } from "@/components/Logo";
-import { shortAddr } from "@/lib/css";
-import { BUILDATHON, NOT_AUDITED } from "@/lib/copy";
-import { CONTRACTS, REPO_EVIDENCE_URL, REPO_URL, VERIFICATION } from "@/lib/deployments";
+import { WordmarkLoader } from "@/components/site/WordmarkLoader";
+import { FOOTER_COLUMNS, LICENSE_URL } from "@/lib/deployments";
+import { NOT_AUDITED } from "@/lib/copy";
 import styles from "./Footer.module.css";
+
+// The wordmark wrapper's class list. Add styles.outline to compare the ink-outline follower with the bone one.
+const WORDMARK = styles.word;
 
 export function Footer() {
   return (
     <footer className={styles.footer}>
       <div className="wrap">
-        <div className={styles.grid}>
-          <div className={styles.brand}>
-            <Logo variant="c" size={28} animated />
-            <p>Cross-chain copy trading, on testnet.</p>
+        <div className={styles.top}>
+          <div>
+            <p className={styles.statement}>Follow a wallet. Keep your keys.</p>
+            <p className={styles.desc}>
+              A vault on Base that follows a wallet on Unichain, driven by a Reactive contract. {NOT_AUDITED}
+            </p>
+            <a href="/app/" className={styles.button}>
+              Open App
+            </a>
           </div>
 
-          <div>
-            <p className={styles.tag}>Read</p>
-            <ul className={styles.list}>
-              <li>
-                <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
-                  GitHub<span className="sr"> (opens in a new tab)</span>
-                </a>
-              </li>
-              <li>
-                <a href={REPO_EVIDENCE_URL} target="_blank" rel="noopener noreferrer">
-                  docs/evidence<span className="sr"> (opens in a new tab)</span>
-                </a>
-              </li>
-            </ul>
-          </div>
-
-          <div>
-            <p className={styles.tag}>Verified contracts</p>
-            <ul className={styles.contracts}>
-              <li>
-                <span className={styles.name}>{CONTRACTS.vault.name}, Base Sepolia</span>
-                <span className={styles.addr} title={CONTRACTS.vault.address}>
-                  {shortAddr(CONTRACTS.vault.address)}
-                </span>
-                <span className={styles.links}>
-                  <a href={VERIFICATION.vault.sourcify} target="_blank" rel="noopener noreferrer">
-                    Sourcify (partial match)
-                  </a>
-                  <a href={VERIFICATION.vault.explorer} target="_blank" rel="noopener noreferrer">
-                    {VERIFICATION.vault.explorerName}
-                  </a>
-                </span>
-              </li>
-              <li>
-                <span className={styles.name}>{CONTRACTS.watcher.name}, Reactive Lasna</span>
-                <span className={styles.addr} title={CONTRACTS.watcher.address}>
-                  {shortAddr(CONTRACTS.watcher.address)}
-                </span>
-                <span className={styles.links}>
-                  <a href={VERIFICATION.watcher.sourcify} target="_blank" rel="noopener noreferrer">
-                    Sourcify (partial match)
-                  </a>
-                  <a href={VERIFICATION.watcher.explorer} target="_blank" rel="noopener noreferrer">
-                    {VERIFICATION.watcher.explorerName}
-                  </a>
-                </span>
-              </li>
-            </ul>
-          </div>
+          <nav className={styles.cols} aria-label="Footer">
+            {FOOTER_COLUMNS.map((c) => (
+              <div key={c.label}>
+                <h2 className={styles.label}>{c.label}</h2>
+                <ul className={`${styles.list} ${c.dots ? styles.dots : ""}`}>
+                  {c.links.map((l) => (
+                    <li key={l.label}>
+                      <a href={l.href}>{l.label}</a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </nav>
         </div>
-        <p className={styles.small}>
-          <span>{BUILDATHON}</span>
-          <span>{NOT_AUDITED}</span>
+
+        <hr className={styles.divider} />
+        <p className={styles.bottom}>
+          <span>&copy; 2026 Mooch</span> &middot; <span>Testnet prototype built for the Reactive Omni Buildathon</span> &middot;{" "}
+          <span>
+            <a href={LICENSE_URL}>MIT licensed</a>
+          </span>{" "}
+          &middot; <span>Not financial advice</span>
         </p>
+
+        <div className={WORDMARK} aria-hidden>
+          <WordmarkLoader>
+            <Logo variant="c" size="1em" decorative id="footer-wordmark" />
+          </WordmarkLoader>
+        </div>
       </div>
     </footer>
   );

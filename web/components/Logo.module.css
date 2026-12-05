@@ -9,7 +9,7 @@
   letter-spacing: -0.04em;
   line-height: 1;
   white-space: nowrap;
-  color: var(--bone);
+  color: var(--logo-color, var(--bone));
 }
 .o2a { color: var(--accent); }
 .o2b { color: transparent; -webkit-text-stroke: 0.06em var(--accent); }
@@ -30,7 +30,9 @@
 .fo { display: inline-block; }
 .lo { transform: translateY(calc(var(--ly) * 1em)); }
 .fo {
-  color: var(--accent);
+  /* a surface can recolour the follower (the orange footer uses bone, or an ink outline) */
+  color: var(--fo-color, var(--accent));
+  -webkit-text-stroke: var(--fo-stroke, 0);
   transform: translate(calc(var(--fx) * 1em), calc(var(--fy) * 1em));
 }
 .gap {
@@ -48,7 +50,7 @@
   width: hypot(var(--dx), var(--dy));
   height: max(1px, 0.035em);
   border-radius: 999px;
-  background: var(--muted-small);
+  background: var(--tether-color, var(--muted-small));
   opacity: var(--tether);
   transform-origin: 0 50%;
   transform: translateY(calc(var(--ly) * 1em)) rotate(atan2(var(--dy), var(--dx)));

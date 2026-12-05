@@ -38,8 +38,18 @@ Response headers are set in `vercel.json` (no CSP yet).
   repository file it cites (`../README.md`, `../docs/evidence/...`; skipped with a warning if those files are not on
   disk), every README anchor used in a link must be a real heading, and every 0x address, hash, block number, decimal
   amount, "N of M" figure and "N second(s)" phrase in the built HTML must come from those two files.
+- `scripts/check-links.mjs` (on demand, not in the build): requests every external link in `out/` and checks the landing's
+  anchors. Run `node scripts/check-links.mjs --skip=github.com` while the repository is private, and without `--skip` once it
+  is public. `--list` prints the links without requests.
 - `scripts/measure-bundle.mjs` (after the build): first-load JavaScript per page, gzip, warns over 150 KB for `/`. Scripts
   marked `noModule` (legacy browser polyfills) are not counted: a browser that supports modules never fetches them.
+
+## The accent rule
+
+Signal orange (`#FF6A2B`) appears only as: the primary action (Open App), the hero underline, one highlight per heading
+(`components/Highlight.tsx`), the follower (the second o of the logo, and the follower rings in Enter), and the footer
+block, the page's one large brand area. Nothing else. On the footer block there is no orange-on-orange: text and the
+button are ink (button text bone), the focus ring is ink. Status colours are never the accent.
 
 ## Where things are
 
@@ -61,6 +71,12 @@ build. The build fails if the page and the repository disagree.
   multiplied by `--reveal-scale` (default 1, in `styles/tokens.css`). Set it to 1.5 to slow everything down by half.
 - Beat 2 ("One recorded trade") is pinned only where the window is at least 900 x 700 px and motion is allowed
   (`Beat2Scroll.tsx`). Otherwise, with no script, or under reduced motion, it is an ordinary stacked section.
+- The FAQ is native `<details name="faq">`: no script for opening and closing, one row open at a time, the first open. The
+  height animates where the browser supports `::details-content` and `interpolate-size`. `FaqEnhance.tsx` adds deep links
+  (`#faq-<slug>`) and the arrow, Home and End keys.
+- The footer wordmark (logo c, ink, follower bone) settles as the footer scrolls in and reverses on the way back. Its motion is
+  a separate chunk (`WordmarkMotion.tsx`), loaded near the viewport and never under reduced motion. To compare the ink-outline
+  follower, add the `outline` class to the wordmark wrapper in `Footer.tsx`.
 - The Enter rings are a separate chunk that loads when the section is within 800 px of the screen and never under reduced
   motion, where the server-rendered still frame stays.
 - No animation library is loaded on the landing. `motion` is used by `/preview` only.

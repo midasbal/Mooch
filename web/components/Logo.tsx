@@ -10,10 +10,13 @@ export type LogoVariant = "a" | "b" | "c";
 
 interface Props {
   variant: LogoVariant;
-  /** font size in px; the wordmark scales with it */
-  size: number;
+  /** font size in px, or a CSS length such as "min(26vw, 22rem)" for a fluid size; the wordmark scales with it */
+  size: number | string;
   /** variant c only: the second o lags the first on hover */
   animated?: boolean;
+  /** decorative copies (the giant footer wordmark) are hidden from assistive technology */
+  decorative?: boolean;
+  id?: string;
 }
 
 const HOP = 0.16; // em, how far the leader jumps on hover
@@ -37,7 +40,7 @@ function bell(t: number): number {
  *  b: second o as a hollow outline echo
  *  c: second o offset, joined to the first by a thin tether; on hover it lags the first by about 120 ms (the brand mark)
  */
-export function Logo({ variant, size, animated = false }: Props) {
+export function Logo({ variant, size, animated = false, decorative = false, id }: Props) {
   const root = useRef<HTMLSpanElement>(null);
   const stop = useRef<(() => void) | null>(null);
   const system = useSystemReduced();
@@ -45,7 +48,7 @@ export function Logo({ variant, size, animated = false }: Props) {
 
   useEffect(() => () => stop.current?.(), []);
 
-  const large = size >= LARGE;
+  const large = typeof size === "string" || size >= LARGE;
   const rest = { ly: 0, fy: large ? DROP : 0, fx: 0, gap: large ? 0.3 : 0, tether: large ? 1 : 0 };
 
   function hover() {
@@ -80,10 +83,10 @@ export function Logo({ variant, size, animated = false }: Props) {
     return (
       <span
         ref={root}
+        id={id}
         className={`${styles.logo} ${styles.c}`}
         style={{ fontSize: size, ...vars({ "--fy": rest.fy, "--gapw": rest.gap, "--tether": rest.tether }) }}
-        role="img"
-        aria-label="Mooch"
+        {...(decorative ? { "aria-hidden": true } : { role: "img", "aria-label": "Mooch" })}
         onPointerEnter={hover}
       >
         <span aria-hidden>M</span>

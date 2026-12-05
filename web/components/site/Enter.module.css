@@ -1,4 +1,4 @@
-.section { border-top: 1px solid var(--line); padding-block: 96px 112px; overflow-x: clip; }
+.section { border-top: 1px solid var(--line); padding-block: 96px 176px; overflow-x: clip; }
 .copy { display: grid; justify-items: center; gap: 28px; text-align: center; }
 .statement {
   margin: 0;
@@ -24,6 +24,6 @@
 @keyframes turn { to { transform: rotate(360deg); } }
 
 @media (max-width: 700px) {
-  .section { padding-block: 72px 88px; }
+  .section { padding-block: 72px 128px; }
   .rings { height: 380px; }
 }

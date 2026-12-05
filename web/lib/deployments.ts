@@ -105,20 +105,81 @@ const VERIFY_SOURCE: Source = {
   checkedOn: CHECKED_ON,
 };
 
+const VERIFICATION_EXPLORERS = {
+  vault: `https://base-sepolia.blockscout.com/address/${CONTRACTS.vault.address}?tab=contract`,
+  watcher: `https://lasna.reactscan.net/address/${CONTRACTS.watcher.address}`,
+};
+
 export const VERIFICATION = {
   vault: {
     sourcify: `https://sourcify.dev/#/lookup/${CONTRACTS.vault.address}`,
-    explorer: `https://base-sepolia.blockscout.com/address/${CONTRACTS.vault.address}?tab=contract`,
+    explorer: VERIFICATION_EXPLORERS.vault,
     explorerName: "Blockscout",
     source: VERIFY_SOURCE,
   },
   watcher: {
     sourcify: `https://sourcify.dev/#/lookup/${CONTRACTS.watcher.address}`,
-    explorer: `https://lasna.reactscan.net/address/${CONTRACTS.watcher.address}`,
+    explorer: VERIFICATION_EXPLORERS.watcher,
     explorerName: "Reactscan",
     source: VERIFY_SOURCE,
   },
 };
+
+export const LICENSE_URL = repoFile("LICENSE");
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The footer's links, in one list. Internal targets are root-relative so the same footer works from any page.
+// scripts/check-facts.mjs checks that each external target starts with a known base and each anchor exists on the landing.
+
+export interface FooterLink {
+  label: string;
+  href: string;
+  external?: boolean;
+}
+export interface FooterColumn {
+  label: string;
+  /** small dot bullets, for the networks column */
+  dots?: boolean;
+  links: FooterLink[];
+}
+
+export const FOOTER_COLUMNS: FooterColumn[] = [
+  {
+    label: "Product",
+    links: [
+      { label: "Open App", href: "/app/" },
+      { label: "How it works", href: "/#how-it-works" },
+      { label: "What it does not do", href: "/#limits" },
+      { label: "A recorded trade", href: "/#recorded-trade" },
+    ],
+  },
+  {
+    label: "Learn",
+    links: [
+      { label: "Docs", href: REPO_URL, external: true },
+      { label: "What you\u2019re trusting", href: "/#faq-who-can-move-funds" },
+      { label: "Evidence", href: REPO_EVIDENCE_URL, external: true },
+    ],
+  },
+  {
+    label: "Build",
+    links: [
+      { label: "GitHub", href: REPO_URL, external: true },
+      { label: "MoochVault on Blockscout", href: VERIFICATION_EXPLORERS.vault, external: true },
+      { label: "MoochWatcher on Reactscan", href: VERIFICATION_EXPLORERS.watcher, external: true },
+      { label: "Verify it yourself", href: repoFile("README.md", "verify-it-yourself"), external: true },
+    ],
+  },
+  {
+    label: "Networks",
+    dots: true,
+    links: [
+      { label: CHAINS.unichain.name, href: CHAINS.unichain.explorer, external: true },
+      { label: CHAINS.lasna.name, href: CHAINS.lasna.explorer, external: true },
+      { label: CHAINS.base.name, href: CHAINS.base.explorer, external: true },
+    ],
+  },
+];
 
 /** every address this site may print */
 export const ALL_ADDRESSES: string[] = Object.values(CONTRACTS).map((c) => c.address);

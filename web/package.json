@@ -13,6 +13,7 @@
     "build": "node scripts/lint-copy.mjs && next build && node scripts/lint-output.mjs && node --no-warnings scripts/check-facts.mjs && node scripts/measure-bundle.mjs",
     "check:facts": "node --no-warnings scripts/check-facts.mjs",
     "measure": "node scripts/measure-bundle.mjs",
+    "check:links": "node scripts/check-links.mjs",
     "typecheck": "tsc --noEmit",
     "lint:output": "node scripts/lint-output.mjs"
   },

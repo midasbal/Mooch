@@ -41,6 +41,9 @@ for (const [k, v] of Object.entries(dep.VERIFICATION)) add(`VERIFICATION.${k}`, 
 for (const s of facts.RECORDED_BUY) add(`RECORDED_BUY step ${s.n}`, s.source);
 add("AMOUNTS", facts.AMOUNTS.source);
 add("EXIT_AMOUNTS", facts.EXIT_AMOUNTS.source);
+add("UNDELIVERED", facts.UNDELIVERED.source);
+add("SAMPLE", facts.SAMPLE.source);
+add("COST", facts.COST.source);
 add("LATENCY", facts.LATENCY.source);
 add("TRADE_GAP", facts.TRADE_GAP.source);
 add("EQUAL_PRICE", facts.EQUAL_PRICE.source);
@@ -161,6 +164,32 @@ for (const file of htmlFiles) {
   }
   for (const m of text.matchAll(/\b\d+ seconds?\b/g)) {
     if (!allowedPhrases.has(m[0])) fail(`page: ${rel}: figure "${m[0]}" is not listed in facts.ts`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3. Links on the landing page (offline; scripts/check-links.mjs makes the network requests, on demand)
+
+{
+  const bases = [dep.REPO_URL, ...Object.values(dep.CHAINS).map((c) => c.explorer)];
+  for (const col of dep.FOOTER_COLUMNS) {
+    for (const l of col.links) {
+      if (l.external) {
+        if (!bases.some((b) => l.href.startsWith(b))) fail(`footer: "${l.label}" -> ${l.href} does not start with a known base`);
+      } else if (!l.href.startsWith("/")) fail(`footer: "${l.label}" -> ${l.href} is neither external nor root-relative`);
+    }
+  }
+  const indexFile = join(out, "index.html");
+  if (existsSync(indexFile)) {
+    const raw = readFileSync(indexFile, "utf8");
+    const noScripts = raw.replace(/<script[\s\S]*?<\/script>/g, " ");
+    const ids = new Set([...noScripts.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+    for (const m of noScripts.matchAll(/href="\/?#([^"]+)"/g)) {
+      if (!ids.has(m[1])) fail(`anchor: the landing links to #${m[1]}, which is not an id on the page`);
+    }
+    const plain = noScripts.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+    const bottom = "\u00A9 2026 Mooch \u00B7 Testnet prototype built for the Reactive Omni Buildathon \u00B7 MIT licensed \u00B7 Not financial advice";
+    if (!plain.includes(bottom)) fail("footer: the bottom line is not exactly the agreed text");
   }
 }
 

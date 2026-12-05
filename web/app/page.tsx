@@ -1,6 +1,7 @@
 import { Beat1 } from "@/components/site/Beat1";
 import { Beat2 } from "@/components/site/Beat2";
 import { BuiltOn } from "@/components/site/BuiltOn";
+import { Faq } from "@/components/site/Faq";
 import { EnterSection } from "@/components/site/EnterSection";
 import { Footer } from "@/components/site/Footer";
 import { Header } from "@/components/site/Header";
@@ -22,6 +23,7 @@ export default function Landing() {
         <Beat1 />
         <Beat2 />
         <Limits />
+        <Faq />
         <EnterSection />
       </main>
       <Footer />

@@ -187,12 +187,105 @@ export const CLAIMS = {
     "Ordinary pools are refused",
     "No standard tier (spacing 1, 10, 60 or 200) can be used.",
   ),
+  watcherOwnerPowers: claim(
+    "the watcher's owner can pause it, retire it, drain its reserve or change the followed tokens",
+    "README.md",
+    "Your switches and recoveries",
+    "whoever owns the watcher can pause or retire it, drain its reserve or change the followed tokens",
+  ),
+  stopsDelivering: claim(
+    "if the Reactive network stops delivering, mirroring stops and you can still withdraw",
+    "README.md",
+    "What you must trust",
+    "if it stops delivering, mirroring stops and you can still withdraw",
+  ),
+  noStrangers: claim(
+    "nothing a stranger does outside the leader's own transactions can cause a mirror",
+    "README.md",
+    "Detection",
+    "Nothing a stranger does outside the leader's own transactions can cause a mirror",
+  ),
+  strangerCostsNothing: claim(
+    "someone else's swap on the leader's pool cost the watcher nothing in four live tries",
+    "README.md",
+    "Detection",
+    "Someone else's swap on the leader's pool costs the watcher nothing: in four live tries its balance did not change by one wei",
+  ),
+  liquidityLookalike: claim(
+    "a leader's own liquidity operation can look like a swap",
+    "README.md",
+    "Detection",
+    "A leader's own liquidity operation that nets to exactly one token out and another in looks the same",
+  ),
+  hostileHook: claim(
+    "a hostile hook on the leader's pool can mis-join the two transfers",
+    "README.md",
+    "Detection",
+    "A hostile hook on the leader's pool can mis-join the two transfers",
+  ),
+  noDeliveryPromise: claim(
+    "Reactive documents no promise of delivery or order",
+    "README.md",
+    "Finality, delivery and reorgs",
+    "Reactive documents no delivery or ordering",
+  ),
+  missedSale: claim("a missed sale leaves the tracked position too high", "README.md", "Swaps missed during debt are not queued", "A missed **sale** leaves the tracked position too high"),
+  compareAfterOutage: claim("after any outage, compare your holdings with the leader's", "README.md", "What you get", "compare your holdings with the leader's"),
+  withdrawAnyState: claim("withdraw works in any state", "README.md", "Your switches and recoveries", "Always available to the owner, in any state"),
+  followsOwnPrices: claim("the vault follows the leader's direction and proportions at your chain's prices and does not copy fills", "README.md", "What you get", "It does not copy the leader's fills"),
+  buyFillRatio: claim(
+    "a buy goes through only if it returns at least the leader's own fill ratio less a tolerance",
+    "README.md",
+    "What you get",
+    "A buy goes through only if it returns at least the leader's own fill ratio less a tolerance",
+  ),
+  boundForLife: claim("one leader, one vault, one watcher, bound for life", "README.md", "Status and scope", "One leader, one vault, one watcher. The pair is bound for life."),
+  keepFunded: claim("keeping the watcher and the vault funded, watching their warnings, are your job by hand", "README.md", "The pieces", "Three things are still your job, by hand"),
+  vaultPaysFees: claim("the vault pays callback fees from its own ETH", "README.md", "The pieces", "It pays callback fees from its own ETH"),
+  internalReviewOnly: claim("the code was reviewed internally", "README.md", "Status and scope", "It was reviewed internally"),
+  detectionOnlyLeaderTransfers: claim(
+    "the watcher reads only the leader's own two transfers with the PoolManager",
+    "README.md",
+    "Detection",
+    "The watcher reads only the leader's own two transfers with the Uniswap v4 PoolManager",
+  ),
+  mainnetPlanned: claim("a mainnet version is planned", "README.md", "Roadmap", "A mainnet version is planned."),
   partialMatch: claim(
     "the Sourcify results are a partial match",
     "README.md",
     "The source matches the deployed bytecode",
     "The Sourcify results are a partial match, not an exact one",
   ),
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Figures the FAQ uses.
+
+/** Leader swaps in the live runs that were never delivered, out of all those made. The total is DERIVED: the 36 delivered
+ *  callbacks (LATENCY) plus the 3 swaps the README says were never delivered. */
+export const UNDELIVERED = {
+  count: 3,
+  total: LATENCY.delivered + 3,
+  ratio: `3 of ${LATENCY.delivered + 3}`,
+  derivation: "3 never delivered (README, Swaps missed during debt) plus the 36 delivered callbacks in LATENCY",
+  source: src("README.md", "Swaps missed during debt are not queued", "three buys were never delivered,"),
+};
+
+/** The 7-day November 2026 sample of 23 leader-like wallets on Unichain mainnet (README, Uniswap v2 and v3 are not covered). */
+export const SAMPLE = {
+  wallets: 23,
+  mirrorable: 154,
+  swaps: 518,
+  ratio: "154 of 518",
+  source: src("README.md", "Uniswap v2 and v3 are not covered", ["23 leader-like wallets on Unichain mainnet, 518 swaps", "29.7 percent (154 of 518)"]),
+};
+
+/** What the watcher and the vault cost on testnet (README, Measured figures and Funding and debt). Mainnet costs were not measured. */
+export const COST = {
+  watcherLreactPerSwap: "0.0389",
+  fundLreact: 4,
+  fundSwaps: "about 100",
+  source: src("README.md", "Measured figures", ["0.0389 lREACT", "4 lREACT lasts about 100 leader swaps", "Mainnet costs were not measured"]),
 };
 
 /** README anchors (GitHub heading slugs) for the "read more" links. */
@@ -205,6 +298,18 @@ export const README_LINKS = {
   caveats: repoFile("README.md", "operating-caveats"),
   measured: repoFile("README.md", "measured-figures"),
   fullLoop: repoFile(FULL_LOOP),
+  status: repoFile("README.md", "status-and-scope"),
+  pieces: repoFile("README.md", "the-pieces"),
+  mustTrust: repoFile("README.md", "what-you-must-trust"),
+  detection: repoFile("README.md", "detection-what-the-watcher-claims-and-no-more"),
+  missedDebt: repoFile("README.md", "swaps-missed-during-debt-are-not-queued"),
+  switches: repoFile("README.md", "your-switches-and-recoveries"),
+  safety: repoFile("README.md", "safety-model"),
+  funding: repoFile("README.md", "funding-and-debt"),
+  testing: repoFile("README.md", "testing-and-review"),
+  bands: repoFile("README.md", "the-two-bands-and-the-buy-floors"),
+  v2v3: repoFile("README.md", "uniswap-v2-and-v3-are-not-covered"),
+  roadmap: repoFile("README.md", "roadmap"),
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -230,6 +335,7 @@ export const ALLOWED_AMOUNTS: string[] = [
   AMOUNTS.vaultReceives,
   AMOUNTS.vaultReceivesShort,
   padded18(AMOUNTS.vaultSpends),
+  COST.watcherLreactPerSwap,
   EXIT_AMOUNTS.sells,
   EXIT_AMOUNTS.receives,
   ...SPECIMEN_COLUMN,
@@ -239,6 +345,8 @@ export const ALLOWED_AMOUNTS: string[] = [
 /** "N of M" figures and "N second(s)" phrases that may appear in text */
 export const ALLOWED_PHRASES: string[] = [
   LATENCY.ratio,
+  UNDELIVERED.ratio,
+  SAMPLE.ratio,
   `${LATENCY.fastSeconds} second`,
   `${LATENCY.slowSeconds} seconds`,
 ];

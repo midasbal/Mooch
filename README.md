@@ -35,6 +35,10 @@ In the two runs on the current deployment, the vault's event came **1 second aft
 
 **No off-chain infrastructure is in the operating path.** The scripts in this repository deploy, check and measure. None of them has to run for a trade to be mirrored. Three things are still your job, by hand: keeping the watcher and the vault funded, watching their warnings, and checking that your pool stays deep enough. What you must trust is the Reactive network (if it stops delivering, mirroring stops and you can still withdraw), the callback proxy, and the two contracts.
 
+### What you must trust
+
+What you must trust is the Reactive network (if it stops delivering, mirroring stops and you can still withdraw), the callback proxy, and the two contracts.
+
 ### Detection: what the watcher claims, and no more
 
 The watcher reads only the leader's own two transfers with the Uniswap v4 PoolManager. For every token it follows it makes two subscriptions: transfers **from the leader to the PoolManager**, and **from the PoolManager to the leader**. It does not subscribe to any pool's `Swap` log.
@@ -527,6 +531,7 @@ The deploy-script work after the deployment and the tools were not mutation test
 
 **None of this is built.**
 
+- **Mainnet.** A mainnet version is planned.
 - **Bounded tick crossing, first,** because it would lift the v1 pool restriction. Bound how many initialized ticks one sale may cross, inside the swap, so that an exit always sells something and its gas is bounded on any pool. It does not fit the current vault: prototypes added 1,801 to 2,310 bytes, and the vault is 460 bytes under the contract size limit. It needs a separate linked contract or a restructured vault, and its own review.
 - **Fan-out.** One watcher per leader, vaults that register themselves through an event on their own chain, on several destination chains. It rewrites how a vault trusts a watcher. The open question is who pays the shared watcher's lREACT; leader sponsorship is the candidate. Today's one-to-one pair is the building block.
 - **Leader-goes-dark switch, using Reactive's Cron events.** After a long silence, move the vault to exit-only. Off by default, because a leader who is holding is not gone. First needs a measurement that cron subscriptions work and what they cost. Selling automatically would come later, if at all.
