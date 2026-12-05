@@ -1,5 +1,5 @@
-import { Lanes } from "@/components/Lanes";
-import { Replayable } from "@/components/Replayable";
+import { PreviewLanes } from "@/components/preview/PreviewLanes";
+import { Replayable } from "@/components/preview/Replayable";
 import { vars } from "@/lib/css";
 
 // 370 x 10 viewBox, scaled uniformly by aspect-ratio 37:1 in CSS, so the stroke keeps its proportions at any text size.
@@ -44,7 +44,7 @@ export function Hero() {
             </a>
           </div>
 
-          <Lanes />
+          <PreviewLanes />
         </div>
       </div>
     </section>

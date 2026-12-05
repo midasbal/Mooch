@@ -1,16 +1,14 @@
-import { BuiltOn } from "@/components/BuiltOn";
-import { ControlPanel } from "@/components/ControlPanel";
-import { Enter } from "@/components/Enter";
-import { Footer } from "@/components/Footer";
-import { Header } from "@/components/Header";
-import { Hero } from "@/components/Hero";
-import { LogoSection } from "@/components/LogoSection";
-import { Palette } from "@/components/Palette";
-import { PageHeaderDemo } from "@/components/PageHeaderDemo";
-import { States } from "@/components/States";
-import { TypeSection } from "@/components/TypeSection";
+import { Beat1 } from "@/components/site/Beat1";
+import { Beat2 } from "@/components/site/Beat2";
+import { BuiltOn } from "@/components/site/BuiltOn";
+import { EnterSection } from "@/components/site/EnterSection";
+import { Footer } from "@/components/site/Footer";
+import { Header } from "@/components/site/Header";
+import { Hero } from "@/components/site/Hero";
+import { Limits } from "@/components/site/Limits";
+import { Reveals } from "@/components/site/Reveals";
 
-export default function FoundationsPreview() {
+export default function Landing() {
   return (
     <>
       <a href="#main" className="skip">
@@ -19,16 +17,14 @@ export default function FoundationsPreview() {
       <Header />
       <main id="main">
         <Hero />
-        <Palette />
-        <TypeSection />
-        <PageHeaderDemo />
-        <LogoSection />
         <BuiltOn />
-        <States />
-        <Enter />
+        <Beat1 />
+        <Beat2 />
+        <Limits />
+        <EnterSection />
       </main>
       <Footer />
-      <ControlPanel />
+      <Reveals />
     </>
   );
 }

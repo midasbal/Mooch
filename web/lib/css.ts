@@ -10,6 +10,10 @@ export function fmtInt(n: number): string {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-export function shortHash(h: string, head = 10, tail = 6): string {
+export function shortHash(h: string, head = 8, tail = 6): string {
   return h.length <= head + tail + 1 ? h : `${h.slice(0, head)}…${h.slice(-tail)}`;
+}
+
+export function shortAddr(a: string): string {
+  return shortHash(a, 6, 4);
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Section } from "@/components/Section";
+import { Section } from "@/components/preview/Section";
 
 const NAMES = ["Reactive Network", "Uniswap v4", "Unichain", "Base", "Foundry"];
 

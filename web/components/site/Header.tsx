@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Logo } from "@/components/Logo";
+import { REPO_URL } from "@/lib/deployments";
+import styles from "./Header.module.css";
 
 const START_HIDING_AT = 80; // px scrolled before the header may hide
 const DIRECTION_THRESHOLD = 12; // px of travel in one direction before it reacts
@@ -51,19 +53,21 @@ export function Header() {
   }, []);
 
   return (
-    <header ref={ref} className="hdr" data-hidden={hidden ? "true" : "false"}>
-      <a href="#top" aria-label="Mooch, back to the top" style={{ textDecoration: "none" }}>
-        <Logo variant="a" size={24} />
+    <header ref={ref} className={styles.hdr} data-hidden={hidden ? "true" : "false"}>
+      <a href="#top" className={styles.home} aria-label="Mooch, back to the top">
+        <Logo variant="c" size={24} animated />
       </a>
-      <nav aria-label="Preview sections">
-        <a href="#palette">Palette</a>
-        <a href="#type">Type</a>
-        <a href="#logo">Logo</a>
-        <a href="#enter">Enter</a>
+      <nav className={styles.nav} aria-label="Sections">
+        <a href="#how-it-works">How it works</a>
+        <a href="#limits">Limits</a>
+        <a href={REPO_URL} target="_blank" rel="noopener noreferrer">
+          Docs<span className="sr"> (opens GitHub)</span>
+        </a>
       </nav>
       <NetworkPill />
-      <a href="#enter" className="btn btn-accent">
-        Open App
+      <a href="#recorded-trade" className="btn btn-accent">
+        <span className={styles.long}>See a recorded trade</span>
+        <span className={styles.short}>Recorded trade</span>
       </a>
     </header>
   );
@@ -71,14 +75,14 @@ export function Header() {
 
 function NetworkPill() {
   return (
-    <div className="net" role="group" aria-label="Network">
-      <span className="net-opt net-on" aria-current="true">
+    <div className={styles.net} role="group" aria-label="Network">
+      <span className={`${styles.opt} ${styles.on}`} aria-current="true">
         <i aria-hidden />
         Testnet
       </span>
       <button
         type="button"
-        className="net-opt net-off"
+        className={`${styles.opt} ${styles.off}`}
         aria-disabled="true"
         aria-describedby="net-tip"
         title="Mainnet is planned"
@@ -86,7 +90,7 @@ function NetworkPill() {
       >
         Mainnet
       </button>
-      <span id="net-tip" role="tooltip" className="net-tip">
+      <span id="net-tip" role="tooltip" className={styles.tip}>
         Mainnet is planned
       </span>
     </div>

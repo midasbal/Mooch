@@ -1,0 +1,15 @@
+.row { border-block: 1px solid var(--line); padding-block: 22px 18px; }
+.inner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 36px; }
+.label {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-small);
+}
+.list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; margin: 0; padding: 0; list-style: none; }
+.item { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 500; letter-spacing: -0.01em; color: var(--bone); }
+/* A logo goes here, beside the name, at most 18 px tall. Empty for now. */
+.mark { display: inline-flex; align-items: center; height: 18px; }
+.note { margin: 14px 0 0; font-size: 13px; color: var(--muted-small); max-width: 70ch; }

@@ -1,0 +1,114 @@
+/* Beat 2. By default (no script, a narrow or short window, or reduced motion) this is an ordinary stacked section.
+   Beat2Scroll.tsx adds data-pinned on wide, tall windows that allow motion. Then the section is 320 svh tall, a sticky
+   stage stays on screen, and the custom properties it sets drive everything below:
+   --p   how far through the section the reader is, 0 to 1
+   --q   the same, as progress of the trade
+   --qs  --q smoothed by a spring (used by the lanes) */
+
+.root {
+  position: relative;
+  border-top: 1px solid var(--line);
+  padding-block: 96px 88px;
+  scroll-margin-top: 0;
+}
+.stage { width: 100%; }
+.grid { display: grid; gap: 40px; }
+
+.kicker {
+  margin: 0 0 14px;
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 28px;
+  line-height: 1;
+  text-transform: lowercase;
+  color: var(--bone);
+}
+.title {
+  margin: 0 0 32px;
+  max-width: 16ch;
+  font-size: clamp(2rem, 4.2vw, 3.25rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.035em;
+}
+.lanes { margin-top: 8px; }
+.caption { margin: 16px 0 0; font-size: 13px; line-height: 1.55; color: var(--muted-small); max-width: 62ch; }
+
+.steps { display: grid; gap: 40px; margin: 0; padding: 0; list-style: none; }
+.step { display: grid; gap: 12px; align-content: start; }
+.stepLabel {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted-small);
+}
+.number {
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 28px;
+  line-height: 1;
+  letter-spacing: 0;
+  text-transform: lowercase;
+  color: var(--bone);
+}
+.stepTitle { margin: 0; font-size: clamp(1.375rem, 2.2vw, 1.75rem); font-weight: 600; line-height: 1.12; letter-spacing: -0.02em; }
+.stepBody { margin: 0; max-width: 52ch; color: var(--muted); }
+.receipts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+
+.total { margin: 36px 0 0; font-size: 15px; color: var(--bone); }
+.total .receipt { display: block; margin-top: 8px; }
+
+.control { margin-top: 36px; padding-top: 24px; border-top: 1px solid var(--line); }
+.control p { margin: 0; max-width: 56ch; }
+.controlText { color: var(--bone); font-size: 17px; line-height: 1.45; }
+.closing { margin-top: 14px !important; font-family: var(--mono); font-size: 13px; color: var(--muted-small); }
+.closing a { color: var(--bone); text-underline-offset: 3px; white-space: nowrap; }
+
+/* ------------------------------------------------------------------ pinned */
+.root[data-pinned="true"] {
+  height: 320vh;
+  height: 320svh;
+  padding-block: 0;
+}
+.root[data-pinned="true"] .stage {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100svh;
+  display: flex;
+  align-items: center;
+}
+.root[data-pinned="true"] .grid {
+  grid-template-columns: 1.1fr 1fr;
+  gap: 56px;
+  align-items: center;
+  padding-top: 48px;
+}
+.root[data-pinned="true"] .title { margin-bottom: 20px; }
+.root[data-pinned="true"] .steps { gap: 0; }
+.root[data-pinned="true"] .step {
+  grid-area: 1 / 1;
+  opacity: min(var(--in, 1), var(--out, 1));
+  transform: translateY(calc((1 - var(--in, 1)) * 12px - (1 - var(--out, 1)) * 8px));
+  pointer-events: none;
+}
+.root[data-pinned="true"] .step[data-active] { pointer-events: auto; }
+/* Step windows, in p. A step fades in over 0.04 after its start and out over 0.03 before the next one starts. */
+.root[data-pinned="true"] .step[data-step="0"] { --out: clamp(0, (0.3467 - var(--p, 0)) / 0.03, 1); }
+.root[data-pinned="true"] .step[data-step="1"] {
+  --in: clamp(0, (var(--p, 0) - 0.3467) / 0.04, 1);
+  --out: clamp(0, (0.6333 - var(--p, 0)) / 0.03, 1);
+}
+.root[data-pinned="true"] .step[data-step="2"] { --in: clamp(0, (var(--p, 0) - 0.6333) / 0.04, 1); }
+.root[data-pinned="true"] .total { margin-top: 28px; }
+.root[data-pinned="true"] .control {
+  margin-top: 24px;
+  opacity: clamp(0, (var(--p, 0) - 0.88) / 0.08, 1);
+  pointer-events: none;
+}
+.root[data-pinned="true"] .control[data-active] { pointer-events: auto; }

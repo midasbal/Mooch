@@ -1,6 +1,6 @@
-import { ACCENTS, BASE_TOKENS, INK, STATE_TOKENS, SURFACE, TRADE_TOKENS, type Token } from "@/lib/tokens";
-import { contrast, fmt, hue } from "@/lib/contrast";
-import { Section } from "@/components/Section";
+import { ACCENTS, BASE_TOKENS, INK, STATE_TOKENS, SURFACE, TRADE_TOKENS, type Token } from "@/lib/preview/tokens";
+import { contrast, fmt, hue } from "@/lib/preview/contrast";
+import { Section } from "@/components/preview/Section";
 
 function verdict(t: Token, onInk: number): { text: string; cls: string } {
   if (t.role === "surface") return { text: "surface", cls: "na" };

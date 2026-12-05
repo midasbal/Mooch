@@ -7,6 +7,8 @@
 //   no glass: no backdrop filters
 //   blur() only inside styles/motion.css, at most 8 px (the reveal)
 //   banned words: audited (unless "not audited"), trustless, guaranteed, secure, instant, partner
+//   banned phrases: "same price as", "never miss", "set and forget", "fully automatic"
+//   no <linearGradient> or <radialGradient> elements in any SVG, inline or in a file
 //
 // Scans app, components, lib, styles, content and public (except public/fonts). Scripts and config files are not copy.
 
@@ -24,6 +26,8 @@ const MOTION_FILE = join("styles", "motion.css");
 
 // The one sentence that must name the word "partnered", because it denies a partnership.
 const ALLOWED_SENTENCES = ["It is not affiliated with, endorsed by or partnered with any of them."];
+
+const BANNED_PHRASES = [/same\s+price\s+as/i, /never\s+miss/i, /set\s+and\s+forget/i, /fully\s+automatic/i];
 
 const EM_DASH = String.fromCharCode(0x2014);
 const violations = [];
@@ -87,6 +91,11 @@ for (const dir of SCAN_DIRS) {
       if (/\bsecure(?:ly)?\b/i.test(line)) report(rel, n, "banned-word:secure", line);
       if (/\binstant(?:ly)?\b/i.test(line)) report(rel, n, "banned-word:instant", line);
       if (/\bpartner(?:s|ed|ship|ships)?\b/i.test(line)) report(rel, n, "banned-word:partner", line);
+
+      for (const phrase of BANNED_PHRASES) {
+        if (phrase.test(line)) report(rel, n, `banned-phrase:${phrase.source}`, line);
+      }
+      if (/<\s*(?:linear|radial)Gradient\b/i.test(line)) report(rel, n, "svg-gradient-element", line);
     });
   }
 }

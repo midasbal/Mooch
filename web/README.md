@@ -1,7 +1,9 @@
 # Mooch web
 
-The Mooch frontend. A static export, no server. Today it holds one page: the foundations preview (palette, type, logo,
-motion, header behaviour, network pill, backdrops, state pills, the Enter toy).
+The Mooch frontend. A static export, no server. Two routes:
+
+- `/` the landing page: hero, Built on row, the short version, one recorded trade (pinned, scroll-driven), what it does not do, Enter, footer.
+- `/preview` the foundations preview, kept as a reference (palette, type, logo, motion, header, backdrops, state pills). It has its own layout, fonts, stylesheet and control panel, is `noindex` and is disallowed in `public/robots.txt`.
 
 Testnet only. The contracts are not audited, they were reviewed internally.
 
@@ -12,7 +14,7 @@ Node 22 (see `.nvmrc`). The dependencies are exact versions, pinned in `package.
 ```bash
 npm ci
 npm run dev      # development server
-npm run build    # lint-copy, next build (static export to out/), lint-output
+npm run build    # lint-copy, next build (static export to out/), lint-output, check-facts, measure-bundle
 ```
 
 `out/` is the deployable site. Nothing in `web/` needs a key or an environment variable.
@@ -20,19 +22,58 @@ npm run build    # lint-copy, next build (static export to out/), lint-output
 ## Vercel
 
 Root Directory: `web`. Framework preset: Next.js. Output is the static export, so no serverless functions are created.
-Response headers are set in `vercel.json`.
+Response headers are set in `vercel.json` (no CSP yet).
 
 ## Guards that run in the build
 
-- `scripts/lint-copy.mjs` (before the build): no em dashes; no gradients in any form; no glow (box-shadow only with zero
-  blur, no drop-shadow or text-shadow); no backdrop filters; `blur()` only in `styles/motion.css` and at most 8 px;
-  banned words (audited unless "not audited", trustless, guaranteed, secure, instant, partner).
-- `scripts/lint-output.mjs` (after the build): the same visual rules, checked on the generated CSS and HTML in `out/`.
+- `scripts/lint-copy.mjs` (before the build): no em dashes; no gradients in any form (functions, utilities, colour stops,
+  `<linearGradient>` and `<radialGradient>` elements); no glow (box-shadow only with zero blur, no drop-shadow or
+  text-shadow); no backdrop filters; `blur()` only in `styles/motion.css` and at most 8 px; banned words (audited unless
+  "not audited", trustless, guaranteed, secure, instant, partner) and phrases ("same price as", "never miss",
+  "set and forget", "fully automatic").
+- `scripts/lint-output.mjs` (after the build): the same visual rules on the generated CSS and HTML in `out/`.
+- `scripts/check-facts.mjs` (after the build): every needle in `lib/facts.ts` and `lib/deployments.ts` must appear in the
+  repository file it cites (`../README.md`, `../docs/evidence/...`; skipped with a warning if those files are not on
+  disk), every README anchor used in a link must be a real heading, and every 0x address, hash, block number, decimal
+  amount, "N of M" figure and "N second(s)" phrase in the built HTML must come from those two files.
+- `scripts/measure-bundle.mjs` (after the build): first-load JavaScript per page, gzip, warns over 150 KB for `/`. Scripts
+  marked `noModule` (legacy browser polyfills) are not counted: a browser that supports modules never fetches them.
+
+## Where things are
+
+```
+app/            routes: layout.tsx (decided fonts, tokens, metadata), page.tsx (landing), preview/ (its own layout)
+components/     Logo, CopyButton, LanesFigure (shared); site/ (the landing); preview/ (the preview only)
+lib/            facts.ts and deployments.ts (every figure, hash, block number, address, with its source), copy.ts,
+                rings.ts (Enter geometry), anim.ts (small tween and spring helpers), preview/ (preview only)
+styles/         tokens.css, base.css, motion.css (shared); preview.css (preview only, scoped under .preview-root)
+scripts/        lint-copy, lint-output, check-facts, measure-bundle
+```
+
+Every figure on the landing comes from `lib/facts.ts`. To change one: edit it there, with its source and check date, then
+build. The build fails if the page and the repository disagree.
+
+## Motion
+
+- Hero and page headers reveal over 1,200 ms a line, 160 ms between lines (`styles/motion.css`). Every duration and delay is
+  multiplied by `--reveal-scale` (default 1, in `styles/tokens.css`). Set it to 1.5 to slow everything down by half.
+- Beat 2 ("One recorded trade") is pinned only where the window is at least 900 x 700 px and motion is allowed
+  (`Beat2Scroll.tsx`). Otherwise, with no script, or under reduced motion, it is an ordinary stacked section.
+- The Enter rings are a separate chunk that loads when the section is within 800 px of the screen and never under reduced
+  motion, where the server-rendered still frame stays.
+- No animation library is loaded on the landing. `motion` is used by `/preview` only.
+
+## Adding logos to the Built on row
+
+`components/site/BuiltOn.tsx` renders a `.mark` slot beside each name. Put the official white file for each brand there,
+at most 18 px tall, and keep the name as visible text. Check each brand's usage rules first (the landing plan review,
+section 3, lists them). `lint-copy` rejects gradient elements in SVGs.
 
 ## Fonts
 
 Self-hosted from `fonts/`, all SIL OFL 1.1. Licence texts and exact sources are in `public/fonts/`
-(`SOURCES.txt`, `*-OFL.txt`).
+(`SOURCES.txt`, `*-OFL.txt`). The landing loads Schibsted Grotesk, Geist Mono and Instrument Serif. The rest load only on
+`/preview`.
 
 ## Folder names
 

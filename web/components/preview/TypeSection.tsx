@@ -1,13 +1,17 @@
-import { Section } from "@/components/Section";
+import { Section } from "@/components/preview/Section";
 import { CopyButton } from "@/components/CopyButton";
-import { CurrentFonts } from "@/components/CurrentFonts";
-import { FONT_FACTS } from "@/lib/fontFacts";
-import { SAMPLE_AMOUNT, SAMPLE_HASH, VAULT_ADDRESS } from "@/lib/recordedTrade";
+import { CurrentFonts } from "@/components/preview/CurrentFonts";
+import { FONT_FACTS } from "@/lib/preview/fontFacts";
+import { CONTRACTS } from "@/lib/deployments";
+import { AMOUNTS, RECORDED_BUY, SPECIMEN_COLUMN } from "@/lib/facts";
 import { shortHash } from "@/lib/css";
 
 const SIZES = [12, 14, 16];
 
-const COLUMN = ["0.003909289343933394", "0.001563715737573356", "1111.1111", "8888.8888", "0.000000000000000001"];
+const COLUMN = SPECIMEN_COLUMN;
+const VAULT_ADDRESS = CONTRACTS.vault.address;
+const SAMPLE_HASH = RECORDED_BUY[0].hash;
+const SAMPLE_AMOUNT = AMOUNTS.vaultReceives;
 
 export function TypeSection() {
   return (

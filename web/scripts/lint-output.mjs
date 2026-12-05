@@ -39,6 +39,7 @@ for (const f of walk(out)) {
   // so only the markup and styles we author are checked for visual rules.
   if (f.endsWith(".js")) continue;
   if (/gradient\s*\(/i.test(text)) bad("gradient-function");
+  if (/<\s*(?:linear|radial)Gradient\b/i.test(text)) bad("svg-gradient-element");
   if (/--tw-gradient/.test(text)) bad("gradient-variable");
   if (/drop-shadow|text-shadow/.test(text)) bad("glow-shadow");
   if (/backdrop-filter|backdrop-blur/.test(text)) bad("backdrop-filter");

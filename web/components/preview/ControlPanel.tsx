@@ -9,7 +9,7 @@ import {
   type MonoKey,
   type MotionKey,
   type PreviewState,
-} from "@/lib/preview";
+} from "@/lib/preview/preview";
 
 interface Option<T extends string> {
   value: T;

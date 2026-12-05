@@ -1,4 +1,5 @@
-import { Section } from "@/components/Section";
+import { Section } from "@/components/preview/Section";
+import { AMOUNTS, EXIT_AMOUNTS, padded18 } from "@/lib/facts";
 
 type Kind = "ok" | "warn" | "bad" | "info";
 
@@ -62,7 +63,7 @@ export function States() {
             <span aria-hidden>+</span> Buy
           </span>
           <span role="cell" className="mono tnum">
-            0.004000000000000000 SBB for 0.003909289343933394 SBA
+            {padded18(AMOUNTS.vaultSpends)} {AMOUNTS.vaultSpendsToken} for {AMOUNTS.vaultReceives} {AMOUNTS.vaultReceivesToken}
           </span>
         </div>
         <div className="feed-row" role="row">
@@ -70,7 +71,7 @@ export function States() {
             <span aria-hidden>-</span> Sell
           </span>
           <span role="cell" className="mono tnum">
-            0.001563715737573356 SBA for 0.001591358328493572 SBB
+            {EXIT_AMOUNTS.sells} {EXIT_AMOUNTS.sellsToken} for {EXIT_AMOUNTS.receives} {EXIT_AMOUNTS.receivesToken}
           </span>
         </div>
         <div className="feed-row" role="row">

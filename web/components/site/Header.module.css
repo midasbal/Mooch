@@ -1,0 +1,92 @@
+/* Solid floating pill. No blur, no glass, no shadow. */
+.hdr {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 8px 8px 8px 20px;
+  background: var(--surface);
+  border: 1px solid var(--line-control);
+  border-radius: 999px;
+  max-width: calc(100vw - 24px);
+  transform: translateX(-50%);
+  transition: transform calc(280ms * var(--reveal-scale, 1)) var(--ease-out);
+}
+.hdr[data-hidden="true"] { transform: translate(-50%, calc(-100% - 24px)); }
+
+.home { display: inline-flex; text-decoration: none; }
+
+.nav { display: none; gap: 2px; }
+.nav a {
+  text-decoration: none;
+  color: var(--muted-small);
+  font-size: 14px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.nav a:hover { color: var(--bone); }
+@media (min-width: 900px) { .nav { display: flex; } }
+
+.long { display: inline; }
+.short { display: none; }
+
+.net {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  padding: 3px;
+  border: 1px solid var(--line-control);
+  border-radius: 999px;
+  font-size: 13px;
+}
+.opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--muted-small);
+}
+.on { background: var(--bone); color: var(--ink); font-weight: 600; }
+.on i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; border: 1px solid var(--ink); }
+.off { cursor: not-allowed; color: var(--muted); }
+.tip {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--bone);
+  color: var(--ink);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.off:hover ~ .tip,
+.off:focus-visible ~ .tip { visibility: visible; opacity: 1; }
+
+@media (max-width: 560px) {
+  .hdr { gap: 8px; padding: 5px 5px 5px 14px; }
+  .opt { padding: 3px 8px; font-size: 12px; }
+  .long { display: none; }
+  .short { display: inline; }
+}
+@media (max-width: 440px) {
+  .hdr { gap: 6px; padding: 4px 4px 4px 12px; }
+  .home span[role="img"] { font-size: 19px !important; }
+  .opt { padding: 3px 7px; font-size: 11px; }
+  .on i { display: none; }
+  .hdr :global(.btn) { padding: 0 11px; min-height: 34px; font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hdr { transition: none; }
+}

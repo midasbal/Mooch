@@ -1,0 +1,23 @@
+.section { border-top: 1px solid var(--line); padding-block: 96px; }
+.title {
+  margin: 0 0 14px;
+  font-size: clamp(2rem, 4.2vw, 3.25rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.035em;
+}
+.lede { margin: 0 0 48px; max-width: 60ch; color: var(--muted); }
+.grid { display: grid; gap: 28px 32px; margin: 0; padding: 0; list-style: none; }
+@media (min-width: 640px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+@media (min-width: 1080px) { .grid { grid-template-columns: repeat(4, 1fr); } }
+.item { display: grid; gap: 10px; align-content: start; padding-top: 18px; border-top: 1px solid var(--line-control); }
+.item h3 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.015em; line-height: 1.2; }
+.item p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); }
+.item a {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--bone);
+  text-underline-offset: 3px;
+}
+.all { margin: 40px 0 0; font-size: 15px; }
+.all a { color: var(--bone); text-underline-offset: 3px; }

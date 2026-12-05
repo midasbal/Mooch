@@ -1,6 +1,6 @@
 "use client";
 
-import { usePreview, type GroteskKey, type MonoKey } from "@/lib/preview";
+import { usePreview, type GroteskKey, type MonoKey } from "@/lib/preview/preview";
 
 const GROTESK: Record<GroteskKey, string> = {
   instrument: "Instrument Sans",

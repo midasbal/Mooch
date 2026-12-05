@@ -2,8 +2,8 @@
 
 import { useRef } from "react";
 import { motion, useMotionValue, useSpring, type MotionValue } from "motion/react";
-import { Section } from "@/components/Section";
-import { usePreview } from "@/lib/preview";
+import { Section } from "@/components/preview/Section";
+import { usePreview } from "@/lib/preview/preview";
 
 // Eight follower orbs on an ellipse around the middle column. Sizes vary so the ring does not look mechanical.
 const FOLLOWERS = [

@@ -1,0 +1,30 @@
+.section { border-top: 1px solid var(--line); padding-block: 96px 112px; overflow-x: clip; }
+.copy { display: grid; justify-items: center; gap: 28px; text-align: center; }
+.statement {
+  margin: 0;
+  font-family: var(--serif);
+  font-weight: 400;
+  font-size: clamp(2.5rem, 6vw, 4.5rem);
+  line-height: 1.02;
+  letter-spacing: -0.02em;
+}
+
+/* The rings. Not pinned: the section scrolls like any other and the leader's path follows how far it has crossed the screen. */
+.rings { position: relative; height: 420px; margin-top: 24px; }
+.still { display: block; width: 100%; height: 100%; }
+.live { position: absolute; inset: 0; }
+.live svg { display: block; }
+.caption { margin: 8px 0 0; text-align: center; font-family: var(--mono); font-size: 12px; color: var(--muted-small); }
+
+.ring { fill: none; }
+.leader { stroke: var(--bone); }
+.follower { stroke: var(--accent); }
+.tether { stroke: var(--line-control); stroke-width: 1.5; stroke-linecap: round; }
+.echo { fill: none; stroke: var(--bone); stroke-width: 1.5; stroke-dasharray: 2 10; transform-box: fill-box; transform-origin: center; animation: turn 40s linear infinite; }
+
+@keyframes turn { to { transform: rotate(360deg); } }
+
+@media (max-width: 700px) {
+  .section { padding-block: 72px 88px; }
+  .rings { height: 380px; }
+}

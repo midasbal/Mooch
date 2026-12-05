@@ -1,52 +1,5 @@
-/* Foundations preview layout and components. No shadows with blur, no filters, no gradients. */
-
-html {
-  scroll-behavior: smooth;
-  background: var(--ink);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto; }
-}
-html[data-motion="reduce"] { scroll-behavior: auto; }
-
-body {
-  margin: 0;
-  background: var(--ink);
-  color: var(--bone);
-  font-family: var(--ui);
-  font-size: 16px;
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-}
-
-:focus-visible {
-  outline: 2px solid var(--bone);
-  outline-offset: 3px;
-}
-
-a { color: inherit; }
-
-.mono { font-family: var(--mono); }
-.tnum { font-variant-numeric: tabular-nums; }
-.serif { font-family: var(--serif); font-weight: 400; }
-.muted { color: var(--muted); }
-.muted-small { color: var(--muted-small); }
-
-.skip {
-  position: fixed;
-  left: 12px;
-  top: -60px;
-  z-index: 100;
-  background: var(--bone);
-  color: var(--ink);
-  padding: 8px 14px;
-  border-radius: 999px;
-}
-.skip:focus { top: 12px; }
-
-.wrap { max-width: 1200px; margin-inline: auto; padding-inline: 24px; }
+/* Preview-only styles. Shared base lives in styles/base.css, the landing's components use CSS Modules.
+   No shadows with blur, no filters, no gradients. Everything here applies under .preview-root or to preview-only class names. */
 
 .section { border-top: 1px solid var(--line); padding-block: 96px; position: relative; }
 .eyebrow {
@@ -65,7 +18,6 @@ a { color: inherit; }
   margin: 0 0 18px;
 }
 .lede { color: var(--muted); max-width: 64ch; margin: 0 0 40px; }
-.small { font-size: 13px; color: var(--muted-small); }
 
 .card {
   background: var(--surface);
@@ -74,26 +26,21 @@ a { color: inherit; }
   padding: 20px;
 }
 
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 18px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 600;
-  text-decoration: none;
-  cursor: pointer;
-  transition: transform 160ms var(--ease-out);
-}
-.btn:hover { transform: translateY(-1px); }
-.btn-accent { background: var(--accent); color: var(--ink); }
-.btn-ghost { background: transparent; color: var(--bone); border-color: var(--line-control); }
-.btn-lg { min-height: 52px; padding: 0 28px; font-size: 16px; }
+/* ---------- the choices the control panel makes ---------- */
+.preview-root[data-accent="orange"] { --accent: #ff6a2b; }
+.preview-root[data-accent="blue"] { --accent: #5b8cff; }
+.preview-root[data-accent="chartreuse"] { --accent: #c6f432; }
+
+.preview-root[data-grotesk="instrument"] { --ui: var(--f-instrument), ui-sans-serif, system-ui, sans-serif; --w-heavy: 700; }
+.preview-root[data-grotesk="hanken"] { --ui: var(--f-hanken), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
+.preview-root[data-grotesk="schibsted"] { --ui: var(--f-schibsted), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
+.preview-root[data-grotesk="geist"] { --ui: var(--f-geist), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
+
+.preview-root[data-mono="geist"] { --mono: var(--f-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace; }
+.preview-root[data-mono="plex"] { --mono: var(--f-plex-mono), ui-monospace, "SFMono-Regular", Menlo, monospace; }
+
+/* the font choice must reach text, because body sets the family before the preview root exists */
+.preview-root { font-family: var(--ui); }
 
 /* ---------- header pill ---------- */
 .hdr {
@@ -124,7 +71,6 @@ a { color: inherit; }
 .hdr nav a:hover { color: var(--bone); }
 @media (min-width: 820px) { .hdr nav { display: flex; } }
 
-.btn { white-space: nowrap; }
 @media (max-width: 480px) {
   .hdr { gap: 8px; padding: 5px 5px 5px 14px; }
   .hdr .logo { font-size: 20px !important; }
@@ -213,7 +159,7 @@ a { color: inherit; }
     calc(100cqw / 12) calc(100cqw / 12);
   background-position: 0 0, 0 0;
 }
-html[data-backdrop="dots"] .bd-dots { display: block; }
+.preview-root[data-backdrop="dots"] .bd-dots { display: block; }
 @container (max-width: 700px) {
   .bd-dots {
     background-size:
@@ -223,33 +169,11 @@ html[data-backdrop="dots"] .bd-dots { display: block; }
 }
 
 .lanes-wrap { display: none; margin-top: 72px; position: relative; }
-html[data-backdrop="lanes"] .lanes-wrap { display: block; }
+.preview-root[data-backdrop="lanes"] .lanes-wrap { display: block; }
 
-/* ---------- lanes ---------- */
+/* ---------- lanes (the drawing itself is components/site/LanesFigure) ---------- */
 .lanes-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .lanes-head .eyebrow { margin: 0; }
-.lanes-body { display: grid; grid-template-columns: 150px 1fr; gap: 0 16px; }
-.lanes-labels { display: grid; grid-template-rows: repeat(3, 64px); }
-.lane-label { display: flex; align-items: center; font-family: var(--mono); font-size: 12px; color: var(--muted-small); }
-.lanes-tracks { position: relative; height: 192px; }
-.lane-line { position: absolute; left: 0; right: 0; height: 1px; background: var(--line-control); }
-.lane-line.l0 { top: 16.667%; }
-.lane-line.l1 { top: 50%; }
-.lane-line.l2 { top: 83.333%; }
-.marker {
-  position: absolute;
-  width: 26px;
-  height: 26px;
-  margin: -13px 0 0 -13px;
-  border-radius: 50%;
-  background: var(--ink);
-  border: 1px solid var(--bone);
-  color: var(--bone);
-  display: grid;
-  place-items: center;
-  font-family: var(--mono);
-  font-size: 12px;
-}
 .steps { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 10px; }
 .steps li { display: grid; grid-template-columns: 26px 1fr; gap: 6px 14px; align-items: start; }
 .steps .n {
@@ -258,6 +182,7 @@ html[data-backdrop="lanes"] .lanes-wrap { display: block; }
 }
 .steps .meta { font-family: var(--mono); font-size: 12px; color: var(--muted-small); display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
 .steps a { color: var(--muted-small); }
+
 
 /* ---------- palette ---------- */
 .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
@@ -287,17 +212,6 @@ html[data-backdrop="lanes"] .lanes-wrap { display: block; }
 .monorow .sz { font-family: var(--mono); font-size: 12px; color: var(--muted-small); }
 .monorow code { font-family: var(--mono); word-break: break-all; }
 .hash-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.copy {
-  font-family: var(--mono);
-  font-size: 12px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-control);
-  background: transparent;
-  color: var(--bone);
-  cursor: pointer;
-}
-.copy:hover { background: var(--bone); color: var(--ink); }
 .numcol { display: grid; grid-template-columns: auto auto; gap: 0 28px; justify-content: start; font-size: clamp(12px, 5vw, 22px); }
 .numcol div { text-align: right; }
 
@@ -315,13 +229,7 @@ html[data-backdrop="lanes"] .lanes-wrap { display: block; }
 }
 .ph .line { display: block; }
 
-/* ---------- logo ---------- */
-.logo { display: inline-flex; position: relative; align-items: baseline; font-family: var(--ui); font-weight: var(--w-heavy); letter-spacing: -0.04em; line-height: 1; white-space: nowrap; color: var(--bone); }
-.logo .o2-a { color: var(--accent); }
-.logo .o2-b { color: transparent; -webkit-text-stroke: 0.06em var(--accent); }
-.logo-c .fo { margin-left: 0.3em; color: var(--accent); }
-.logo-c .tether { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.logo-c .tether line { stroke: var(--muted-small); stroke-linecap: round; }
+/* ---------- logo specimen ---------- */
 .logo-grid { display: grid; grid-template-columns: 56px 90px 140px 270px minmax(560px, 1fr); gap: 0; align-items: end; }
 .logo-grid > * { padding: 18px 10px; border-bottom: 1px solid var(--line); }
 .logo-grid .hdrcell { font-family: var(--mono); font-size: 12px; color: var(--muted-small); align-self: center; }
@@ -424,7 +332,6 @@ html[data-backdrop="lanes"] .lanes-wrap { display: block; }
 
 .footer { border-top: 1px solid var(--line); padding: 40px 0 140px; color: var(--muted-small); font-size: 13px; }
 
-.sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 @media (max-width: 700px) {
   .section { padding-block: 64px; }
@@ -433,9 +340,9 @@ html[data-backdrop="lanes"] .lanes-wrap { display: block; }
 }
 
 /* the accent option currently chosen in the panel, marked in the comparison table */
-html[data-accent="orange"] tr[data-accent-row="orange"] td:first-child,
-html[data-accent="blue"] tr[data-accent-row="blue"] td:first-child,
-html[data-accent="chartreuse"] tr[data-accent-row="chartreuse"] td:first-child {
+.preview-root[data-accent="orange"] tr[data-accent-row="orange"] td:first-child,
+.preview-root[data-accent="blue"] tr[data-accent-row="blue"] td:first-child,
+.preview-root[data-accent="chartreuse"] tr[data-accent-row="chartreuse"] td:first-child {
   box-shadow: inset 3px 0 0 0 var(--bone);
   font-weight: 600;
 }
@@ -452,4 +359,26 @@ html[data-accent="chartreuse"] tr[data-accent-row="chartreuse"] td:first-child {
 .feed-row .mono { overflow-wrap: anywhere; }
 @media (max-width: 520px) {
   .feed-row { grid-template-columns: 1fr; }
+}
+
+/* ---------- marquee animation (preview only; the landing has no marquee) ---------- */
+@keyframes marquee { to { transform: translateX(-50%); } }
+.marquee-inner { display: flex; width: max-content; animation: marquee 38s linear infinite; }
+.marquee:hover .marquee-inner,
+.marquee-block:focus-within .marquee-inner,
+.marquee-block[data-paused="true"] .marquee-inner { animation-play-state: paused; }
+
+/* ---------- motion emulation ---------- */
+:root:has(.preview-root[data-motion="reduce"]) { scroll-behavior: auto; }
+.preview-root[data-motion="reduce"] .reveal,
+.preview-root[data-motion="reduce"] .reveal-soft { animation: none; opacity: 1; filter: none; transform: none; }
+.preview-root[data-motion="reduce"] .draw { animation: none; stroke-dashoffset: 0; }
+.preview-root[data-motion="reduce"] .marquee-inner { animation: none; width: auto; flex-wrap: wrap; }
+.preview-root[data-motion="reduce"] .marquee-inner > [aria-hidden="true"] { display: none; }
+.preview-root[data-motion="reduce"] .lit { animation: none; opacity: 1; }
+.preview-root[data-motion="reduce"] .hdr { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .marquee-inner { animation: none; width: auto; flex-wrap: wrap; }
+  .marquee-inner > [aria-hidden="true"] { display: none; }
+  .hdr { transition: none !important; }
 }

@@ -1,7 +1,7 @@
 /* Tailwind v4 supplies the theme tokens and the base reset. Its utility scanner is off (source(none)):
-   the preview uses its own classes, and a scanner would turn words in comments into unused utility rules.
-   When utilities are adopted, add an explicit @source line for the folders that use them. */
+   the site uses its own classes and CSS Modules, and a scanner would turn words in comments into unused utility rules.
+   When utilities are adopted, add an explicit @source line for the folders that use them, never styles/. */
 @import "tailwindcss" source(none);
 @import "../styles/tokens.css";
+@import "../styles/base.css";
 @import "../styles/motion.css";
-@import "../styles/preview.css";

@@ -1,4 +1,6 @@
-/* Design tokens. Hex values match lib/tokens.ts (design review section 1.3). */
+/* Design tokens. Hex values match lib/preview/tokens.ts (design review section 1.3).
+   Decided: accent signal orange, Schibsted Grotesk, Geist Mono, Instrument Serif, plain ink. The /preview route
+   overrides the accent and the fonts under .preview-root only (styles/preview.css). */
 
 @theme {
   --color-ink: #0b0c0e;
@@ -16,7 +18,7 @@
   --color-sell: #e5484d;
 }
 
-/* Runtime-switchable values reference CSS variables, so utilities follow the control panel. */
+/* Values that can be overridden at runtime reference CSS variables, so utilities would follow the override. */
 @theme inline {
   --color-accent: var(--accent);
   --color-on-accent: var(--ink);
@@ -42,23 +44,14 @@
 
   --accent: #ff6a2b;
 
-  --ui: var(--f-instrument), ui-sans-serif, system-ui, sans-serif;
-  --w-heavy: 700;
+  --ui: var(--f-schibsted), ui-sans-serif, system-ui, sans-serif;
+  --w-heavy: 800;
   --mono: var(--f-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace;
   --serif: var(--f-instrument-serif), Georgia, serif;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-io: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* One knob for every reveal: 1 is the specified speed, 1.5 would be half as fast again. */
+  --reveal-scale: 1;
 }
-
-html[data-accent="orange"] { --accent: #ff6a2b; }
-html[data-accent="blue"] { --accent: #5b8cff; }
-html[data-accent="chartreuse"] { --accent: #c6f432; }
-
-html[data-grotesk="instrument"] { --ui: var(--f-instrument), ui-sans-serif, system-ui, sans-serif; --w-heavy: 700; }
-html[data-grotesk="hanken"] { --ui: var(--f-hanken), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
-html[data-grotesk="schibsted"] { --ui: var(--f-schibsted), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
-html[data-grotesk="geist"] { --ui: var(--f-geist), ui-sans-serif, system-ui, sans-serif; --w-heavy: 800; }
-
-html[data-mono="geist"] { --mono: var(--f-geist-mono), ui-monospace, "SFMono-Regular", Menlo, monospace; }
-html[data-mono="plex"] { --mono: var(--f-plex-mono), ui-monospace, "SFMono-Regular", Menlo, monospace; }

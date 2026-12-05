@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, type ReactNode } from "react";
-import { usePreview } from "@/lib/preview";
+import { usePreview } from "@/lib/preview/preview";
 
 // Remounts its children when the control panel's replay button is pressed, so CSS reveals run again.
 export function Replayable({ children }: { children: ReactNode }) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 export type AccentKey = "orange" | "blue" | "chartreuse";
 export type GroteskKey = "instrument" | "hanken" | "schibsted" | "geist";
@@ -16,15 +16,16 @@ export interface PreviewState {
   motion: MotionKey;
 }
 
+// The decided choices. The panel can still switch away from them on /preview.
 export const DEFAULTS: PreviewState = {
   accent: "orange",
-  grotesk: "instrument",
+  grotesk: "schibsted",
   mono: "geist",
-  backdrop: "dots",
+  backdrop: "plain",
   motion: "system",
 };
 
-const STORAGE_KEY = "mooch-foundations-preview";
+const STORAGE_KEY = "mooch-foundations-preview-v2";
 
 interface Ctx {
   state: PreviewState;
@@ -36,8 +37,7 @@ interface Ctx {
 
 const PreviewContext = createContext<Ctx | null>(null);
 
-function apply(state: PreviewState) {
-  const el = document.documentElement;
+function apply(el: HTMLElement, state: PreviewState) {
   el.dataset.accent = state.accent;
   el.dataset.grotesk = state.grotesk;
   el.dataset.mono = state.mono;
@@ -45,7 +45,9 @@ function apply(state: PreviewState) {
   el.dataset.motion = state.motion;
 }
 
-export function PreviewProvider({ children }: { children: ReactNode }) {
+// The choices are data attributes on one wrapper (.preview-root), not on <html>, so they cannot leak into the landing.
+export function PreviewProvider({ children, fontClasses }: { children: ReactNode; fontClasses: string }) {
+  const root = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<PreviewState>(DEFAULTS);
   const [replay, setReplay] = useState(0);
   const [systemReduced, setSystemReduced] = useState(false);
@@ -61,7 +63,7 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    apply(state);
+    if (root.current) apply(root.current, state);
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
@@ -85,11 +87,30 @@ export function PreviewProvider({ children }: { children: ReactNode }) {
     [state, set, replay, bumpReplay, systemReduced],
   );
 
-  return <PreviewContext.Provider value={value}>{children}</PreviewContext.Provider>;
+  return (
+    <PreviewContext.Provider value={value}>
+      <div
+        ref={root}
+        className={`preview-root ${fontClasses}`}
+        data-accent={DEFAULTS.accent}
+        data-grotesk={DEFAULTS.grotesk}
+        data-mono={DEFAULTS.mono}
+        data-backdrop={DEFAULTS.backdrop}
+        data-motion={DEFAULTS.motion}
+      >
+        {children}
+      </div>
+    </PreviewContext.Provider>
+  );
 }
 
 export function usePreview(): Ctx {
   const ctx = useContext(PreviewContext);
   if (!ctx) throw new Error("usePreview must be used inside PreviewProvider");
   return ctx;
+}
+
+/** Same as usePreview, but returns null outside the provider, so shared components also work on the landing. */
+export function usePreviewOptional(): Ctx | null {
+  return useContext(PreviewContext);
 }

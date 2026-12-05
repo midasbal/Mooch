@@ -1,0 +1,15 @@
+.footer { border-top: 1px solid var(--line); padding: 56px 0 48px; color: var(--muted-small); font-size: 14px; }
+.grid { display: grid; gap: 36px; }
+@media (min-width: 900px) { .grid { grid-template-columns: 1.1fr 1fr 1.6fr; gap: 48px; } }
+.brand { display: grid; gap: 14px; align-content: start; }
+.brand p { margin: 0; max-width: 34ch; }
+.tag { margin: 0 0 12px; font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; }
+.list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.list a { color: var(--bone); text-underline-offset: 3px; }
+.contracts { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
+.contracts li { display: grid; gap: 4px; }
+.name { color: var(--bone); font-weight: 600; }
+.addr { font-family: var(--mono); font-size: 13px; }
+.links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.links a { color: var(--bone); text-underline-offset: 3px; }
+.small { margin: 36px 0 0; display: flex; flex-wrap: wrap; gap: 6px 24px; font-size: 13px; }

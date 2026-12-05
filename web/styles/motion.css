@@ -1,14 +1,38 @@
-/* All animation lives here. The only blur() in the project is the reveal below, at most 8 px (scripts/lint-copy.mjs enforces it). */
+/* Shared animation. The only blur() in the project is the reveal below, at most 8 px (scripts/lint-copy.mjs enforces it).
+   Every duration and delay is multiplied by --reveal-scale (default 1, set in tokens.css). */
 
 @keyframes reveal {
-  from {
+  0% {
     opacity: 0;
     filter: blur(8px);
     transform: translateY(0.35em);
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+  }
+  70% {
+    opacity: 1;
+    filter: blur(2px);
+    transform: translateY(0.06em);
+    animation-timing-function: cubic-bezier(0.33, 1, 0.68, 1);
+  }
+  85% {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0.02em);
+  }
+  100% {
+    opacity: 1;
+    filter: none;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
   }
   to {
     opacity: 1;
-    filter: none;
     transform: translateY(0);
   }
 }
@@ -19,64 +43,53 @@
   }
 }
 
-@keyframes marquee {
-  to {
-    transform: translateX(-50%);
-  }
-}
-
-@keyframes trade-pulse {
-  0% { left: 12%; top: 16.667%; opacity: 0; }
-  3% { opacity: 1; }
-  8% { left: 12%; top: 16.667%; }
-  30% { left: 38%; top: 50%; }
-  34% { left: 38%; top: 50%; }
-  50% { left: 52%; top: 50%; }
-  54% { left: 52%; top: 50%; }
-  80% { left: 86%; top: 83.333%; }
-  100% { left: 86%; top: 83.333%; opacity: 1; }
-}
-
 @keyframes lit {
   from { opacity: 0.35; }
   to { opacity: 1; }
 }
 
+@keyframes turn {
+  to { transform: rotate(360deg); }
+}
+
+/* Hero lines and page headers: blur, fade and rise. 1,200 ms a line, 160 ms between lines. backwards: hold the first
+   frame during the delay, then fall back to the plain style so no filter is left behind. */
 .reveal {
-  /* backwards: hold the first frame during the delay, then fall back to the plain style so no filter is left behind */
-  animation: reveal 900ms var(--ease-out) backwards;
-  animation-delay: calc(var(--i, 0) * 120ms + var(--d, 0ms));
+  animation: reveal calc(1200ms * var(--reveal-scale, 1)) linear backwards;
+  animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
+}
+
+/* Opacity and rise only, for text that is not a headline. */
+.reveal-soft {
+  animation: fade-rise calc(1000ms * var(--reveal-scale, 1)) var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * 160ms * var(--reveal-scale, 1) + var(--d, 0ms) * var(--reveal-scale, 1));
 }
 
 .draw {
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
-  animation: draw 900ms var(--ease-out) forwards;
-  animation-delay: var(--d, 0ms);
+  animation: draw calc(900ms * var(--reveal-scale, 1)) var(--ease-out) forwards;
+  animation-delay: calc(var(--d, 0ms) * var(--reveal-scale, 1));
 }
 
-.marquee-inner {
-  display: flex;
-  width: max-content;
-  animation: marquee 38s linear infinite;
+/* Below the fold: components/site/Reveals.tsx marks elements that start off screen as pre, then in. Elements that are
+   on screen at load, and everything without script, are left visible. */
+[data-rv="pre"] {
+  opacity: 0;
+  transform: translateY(12px);
 }
-
-.marquee:hover .marquee-inner,
-.marquee-block:focus-within .marquee-inner,
-.marquee-block[data-paused="true"] .marquee-inner {
-  animation-play-state: paused;
+[data-rv="in"] {
+  opacity: 1;
+  transform: none;
+  transition:
+    opacity calc(800ms * var(--reveal-scale, 1)) var(--ease-out),
+    transform calc(800ms * var(--reveal-scale, 1)) var(--ease-out);
 }
-
-.pulse {
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  margin: -7px 0 0 -7px;
-  border-radius: 50%;
-  background: var(--accent);
-  left: 12%;
-  top: 16.667%;
-  animation: trade-pulse 7s var(--ease-io) forwards;
+/* Section headings blur in once, like the hero. The animation replaces the transition. */
+[data-reveal="blur"][data-rv="pre"] { transform: none; }
+[data-reveal="blur"][data-rv="in"] {
+  animation: reveal calc(1000ms * var(--reveal-scale, 1)) linear backwards;
+  transition: none;
 }
 
 .lit {
@@ -85,21 +98,12 @@
   animation-delay: var(--at, 0s);
 }
 
-/* Reduced motion, as a user setting and as the control panel's emulation. Final states, no movement. */
+/* Reduced motion: final states, no movement. */
 @media (prefers-reduced-motion: reduce) {
-  .reveal { animation: none; opacity: 1; filter: none; transform: none; }
+  .reveal,
+  .reveal-soft { animation: none; opacity: 1; filter: none; transform: none; }
   .draw { animation: none; stroke-dashoffset: 0; }
-  .marquee-inner { animation: none; width: auto; flex-wrap: wrap; }
-  .marquee-inner > [aria-hidden="true"] { display: none; }
-  .pulse { display: none; }
   .lit { animation: none; opacity: 1; }
-  .hdr { transition: none !important; }
+  [data-rv="pre"],
+  [data-rv="in"] { opacity: 1; transform: none; transition: none; animation: none; }
 }
-
-html[data-motion="reduce"] .reveal { animation: none; opacity: 1; filter: none; transform: none; }
-html[data-motion="reduce"] .draw { animation: none; stroke-dashoffset: 0; }
-html[data-motion="reduce"] .marquee-inner { animation: none; width: auto; flex-wrap: wrap; }
-html[data-motion="reduce"] .marquee-inner > [aria-hidden="true"] { display: none; }
-html[data-motion="reduce"] .pulse { display: none; }
-html[data-motion="reduce"] .lit { animation: none; opacity: 1; }
-html[data-motion="reduce"] .hdr { transition: none !important; }

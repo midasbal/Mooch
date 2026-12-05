@@ -1,5 +1,5 @@
 import { Logo, type LogoVariant } from "@/components/Logo";
-import { Section } from "@/components/Section";
+import { Section } from "@/components/preview/Section";
 
 const SIZES = [16, 24, 48, 160];
 

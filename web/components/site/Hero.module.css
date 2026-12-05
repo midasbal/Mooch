@@ -1,0 +1,48 @@
+.hero { position: relative; padding: 150px 0 88px; }
+
+/* Four explicit lines at wide sizes, one flowing sentence on narrow screens. */
+.hl {
+  font-size: clamp(2.25rem, 6.2vw, 5rem);
+  font-weight: 600;
+  line-height: 1.02;
+  letter-spacing: -0.04em;
+  margin: 0;
+  text-wrap: balance;
+}
+.line { display: inline-block; }
+.muted { color: var(--muted); }
+.last { white-space: nowrap; color: var(--accent); }
+@media (min-width: 700px) {
+  .line { display: block; }
+}
+
+.phrase { position: relative; display: inline-block; white-space: nowrap; }
+/* 370 x 10 viewBox, scaled uniformly by aspect-ratio 37:1, so the stroke keeps its proportions at any text size. */
+.underline {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  bottom: -0.2em;
+  aspect-ratio: 37 / 1;
+  height: auto;
+  overflow: visible;
+  color: var(--accent);
+}
+.underline path { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; }
+
+.sub {
+  max-width: 56ch;
+  margin: 44px 0 0;
+  font-size: clamp(1.0625rem, 1.5vw, 1.25rem);
+  line-height: 1.5;
+  color: var(--bone);
+}
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 32px; }
+.facts { display: grid; gap: 14px; margin-top: 44px; max-width: 70ch; }
+.facts p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted-small); }
+.facts .receipt { display: block; margin-top: 8px; }
+
+@media (max-width: 699px) {
+  .hero { padding: 120px 0 64px; }
+  .sub { margin-top: 32px; }
+}

@@ -1,0 +1,47 @@
+/* The wordmark. The first o is the leader, the second o is the follower. */
+
+.logo {
+  display: inline-flex;
+  position: relative;
+  align-items: baseline;
+  font-family: var(--ui);
+  font-weight: var(--w-heavy);
+  letter-spacing: -0.04em;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--bone);
+}
+.o2a { color: var(--accent); }
+.o2b { color: transparent; -webkit-text-stroke: 0.06em var(--accent); }
+
+/* Variant (c): the second o is offset and joined to the first by a thin tether. --ly and --fy are the vertical offsets of
+   the two o's in em. The hover lag sets them from script; at rest the follower sits slightly lower than the leader.
+   The tether is drawn from them in CSS, so it is in the server HTML and needs no measuring. */
+.c {
+  --ly: 0;
+  --fy: 0.12;
+}
+.lo,
+.fo { display: inline-block; }
+.lo { transform: translateY(calc(var(--ly) * 1em)); }
+.fo {
+  color: var(--accent);
+  transform: translateY(calc(var(--fy) * 1em));
+}
+.gap {
+  display: inline-block;
+  position: relative;
+  width: 0.3em;
+  height: 0;
+}
+.tether {
+  position: absolute;
+  left: -0.03em;
+  top: -0.27em;
+  width: hypot(0.36em, calc((var(--fy) - var(--ly)) * 1em));
+  height: max(1px, 0.035em);
+  border-radius: 999px;
+  background: var(--muted-small);
+  transform-origin: 0 50%;
+  transform: translateY(calc(var(--ly) * 1em)) rotate(atan2(calc((var(--fy) - var(--ly)) * 1em), 0.36em));
+}

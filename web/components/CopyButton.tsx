@@ -2,13 +2,28 @@
 
 import { useEffect, useRef, useState } from "react";
 
-export function CopyButton({ value, label = "Copy" }: { value: string; label?: string }) {
+/** Copies `value`. Shows "Copied" for a moment and says so to screen readers. */
+export function CopyButton({
+  value,
+  label = "Copy",
+  ariaLabel,
+  className = "copy",
+}: {
+  value: string;
+  label?: string;
+  /** what a screen reader hears; defaults to the label plus the value */
+  ariaLabel?: string;
+  className?: string;
+}) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
 
   async function copy() {
     try {
@@ -31,7 +46,7 @@ export function CopyButton({ value, label = "Copy" }: { value: string; label?: s
 
   return (
     <>
-      <button type="button" className="copy" onClick={copy} aria-label={`${label} ${value}`}>
+      <button type="button" className={className} onClick={copy} aria-label={ariaLabel ?? `${label} ${value}`}>
         {copied ? "Copied" : label}
       </button>
       <span className="sr" role="status" aria-live="polite">

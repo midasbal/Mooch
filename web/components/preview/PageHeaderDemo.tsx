@@ -1,5 +1,5 @@
-import { Replayable, ReplayButton } from "@/components/Replayable";
-import { Section } from "@/components/Section";
+import { Replayable, ReplayButton } from "@/components/preview/Replayable";
+import { Section } from "@/components/preview/Section";
 import { vars } from "@/lib/css";
 
 export function PageHeaderDemo() {
